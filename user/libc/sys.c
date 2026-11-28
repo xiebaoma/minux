@@ -1,10 +1,25 @@
 #include <asm/unistd.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <minux/signal.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "syscall_internal.h"
+
+int openat(int dirfd, const char *path, int flags, ...)
+{
+	unsigned int mode = 0;
+
+	if (flags & O_CREAT) {
+		__builtin_va_list ap;
+
+		__builtin_va_start(ap, flags);
+		mode = __builtin_va_arg(ap, unsigned int);
+		__builtin_va_end(ap);
+	}
+	return __syscall_ret(__syscall4(__NR_openat, dirfd, (long)path, flags, mode));
+}
 
 int open(const char *path, int flags, ...)
 {
@@ -17,7 +32,7 @@ int open(const char *path, int flags, ...)
 		mode = __builtin_va_arg(ap, unsigned int);
 		__builtin_va_end(ap);
 	}
-	return __syscall_ret(__syscall4(__NR_openat, AT_FDCWD, (long)path, flags, mode));
+	return openat(AT_FDCWD, path, flags, mode);
 }
 
 ssize_t read(int fd, void *buf, size_t count)
@@ -43,6 +58,28 @@ int dup3(int oldfd, int newfd, int flags)
 int pipe(int fds[2])
 {
 	return __syscall_ret(__syscall2(__NR_pipe2, (long)fds, 0));
+}
+
+int chdir(const char *path)
+{
+	return __syscall_ret(__syscall1(__NR_chdir, (long)path));
+}
+
+int fchdir(int fd)
+{
+	return __syscall_ret(__syscall1(__NR_fchdir, fd));
+}
+
+char *getcwd(char *buf, size_t size)
+{
+	if (__syscall_ret(__syscall2(__NR_getcwd, (long)buf, size)) < 0)
+		return NULL;
+	return buf;
+}
+
+ssize_t getdents64(int fd, void *buf, size_t count)
+{
+	return __syscall_ret(__syscall3(__NR_getdents64, fd, (long)buf, count));
 }
 
 pid_t fork(void)

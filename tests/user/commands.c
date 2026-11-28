@@ -1,4 +1,7 @@
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -65,8 +68,149 @@ static size_t build_shell_script(char *script, char *expected_long)
 	return exp_len | (pos << 16);
 }
 
-int main(void)
+static void test_libc_v13(void)
 {
+	const char bytes[] = { 'a', 0, 'b', 'c', 'b', 0 };
+	char copy[16];
+
+	REQUIRE(memchr(bytes, 0, sizeof(bytes)) == bytes + 1);
+	REQUIRE(memchr(bytes, 'c', sizeof(bytes)) == bytes + 3);
+	REQUIRE(memchr(bytes, 'z', sizeof(bytes)) == NULL);
+	REQUIRE(memchr(NULL, 'a', 0) == NULL);
+	REQUIRE(strchr("abcb", 'b') != NULL && strchr("abcb", 'b')[1] == 'c');
+	REQUIRE(strchr("abcb", '\0') != NULL && *strchr("abcb", '\0') == '\0');
+	REQUIRE(strchr("abcb", 'x') == NULL);
+	REQUIRE(strrchr("abcb", 'b') != NULL && strrchr("abcb", 'b')[1] == '\0');
+	REQUIRE(strrchr("abcb", '\0') != NULL && *strrchr("abcb", '\0') == '\0');
+	REQUIRE(strrchr("abcb", 'x') == NULL);
+	REQUIRE(strncmp("abcdef", "abcxyz", 3) == 0);
+	REQUIRE(strncmp("abcdef", "abcxyz", 4) < 0);
+	REQUIRE(strncmp("ab", "ab", 9) == 0);
+	REQUIRE(strncmp("x", "y", 0) == 0);
+	REQUIRE(strcpy(copy, "minux") == copy && !strcmp(copy, "minux"));
+
+	REQUIRE(environ != NULL && environ[0] == NULL && getenv("PATH") == NULL);
+	char *env_probe[] = { "/test/commands", "envcheck", NULL };
+	char *probe_envp[] = { "GREET=minux", "EMPTY=", "GREETING=other", NULL };
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		execve(env_probe[0], env_probe, probe_envp);
+		_exit(127);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == (55 << 8));
+
+	char cwd[32];
+	errno = 321;
+	REQUIRE(getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, "/") && errno == 321);
+	REQUIRE(getcwd(cwd, 1) == NULL && errno == ERANGE);
+	REQUIRE(getcwd(NULL, sizeof(cwd)) == NULL && errno == EFAULT);
+	REQUIRE(chdir("/no-such") == -1 && errno == ENOENT);
+	REQUIRE(chdir("/init") == -1 && errno == ENOTDIR);
+	errno = 654;
+	REQUIRE(chdir("/disk/bin") == 0 && errno == 654);
+	REQUIRE(getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, "/disk/bin"));
+
+	int tmp_dfd = open("/tmp", O_RDONLY | O_DIRECTORY);
+	REQUIRE(tmp_dfd >= 0);
+	int rel_fd = openat(tmp_dfd, "via-openat", O_CREAT | O_TRUNC | O_RDWR, 0600);
+	REQUIRE(rel_fd >= 0 && write(rel_fd, "ok", 2) == 2 && close(rel_fd) == 0);
+	REQUIRE(fchdir(tmp_dfd) == 0 && getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, "/tmp"));
+	rel_fd = open("via-openat", O_RDONLY);
+	REQUIRE(rel_fd >= 0 && read(rel_fd, copy, 2) == 2 && !memcmp(copy, "ok", 2));
+
+	REQUIRE(opendir("/no-such") == NULL && errno == ENOENT);
+	REQUIRE(opendir("/init") == NULL && errno == ENOTDIR);
+	REQUIRE(fdopendir(-1) == NULL && errno == EBADF);
+	REQUIRE(fdopendir(rel_fd) == NULL && errno == ENOTDIR);
+	REQUIRE(close(rel_fd) == 0);
+
+	errno = 789;
+	DIR *d = opendir("/disk/bin");
+	REQUIRE(d != NULL && dirfd(d) >= 0 && errno == 789);
+	unsigned int seen = 0;
+	struct dirent *ent;
+	errno = 0;
+	while ((ent = readdir(d)) != NULL) {
+		REQUIRE(ent->d_ino != 0);
+		if (!strcmp(ent->d_name, "."))
+			seen |= 1U;
+		else if (!strcmp(ent->d_name, ".."))
+			seen |= 2U;
+		else if (!strcmp(ent->d_name, "child") && ent->d_type == DT_REG)
+			seen |= 4U;
+	}
+	REQUIRE(errno == 0 && seen == 7U);
+	errno = 246;
+	REQUIRE(closedir(d) == 0 && errno == 246);
+
+	DIR *td = fdopendir(tmp_dfd);
+	REQUIRE(td != NULL && dirfd(td) == tmp_dfd);
+	int found_openat = 0;
+	while ((ent = readdir(td)) != NULL) {
+		if (!strcmp(ent->d_name, "via-openat") && ent->d_type == DT_REG)
+			found_openat = 1;
+	}
+	REQUIRE(found_openat == 1 && closedir(td) == 0);
+	REQUIRE(close(tmp_dfd) == -1 && errno == EBADF);
+	REQUIRE(chdir("/") == 0);
+
+	/* PATH 未设置时默认查找 /bin；含斜杠路径不经过 PATH。 */
+	char **saved_env = environ;
+	char *no_path_env[] = { "MINUX=1", NULL };
+	environ = no_path_env;
+	char *slash_missing[] = { "/no-such/hello", NULL };
+	REQUIRE(execvp(slash_missing[0], slash_missing) == -1 && errno == ENOENT);
+	REQUIRE(execvp("", slash_missing) == -1 && errno == ENOENT);
+
+	pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		char *hello_args[] = { "hello", "via default PATH\n", NULL };
+		REQUIRE(dup3(STDERR_FILENO, STDOUT_FILENO, 0) == STDOUT_FILENO);
+		execvp("hello", hello_args);
+		_exit(127);
+	}
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == (37 << 8));
+
+	/* 跳过 ENOENT 与 ENOTDIR，找到 /bin/hello。 */
+	char *search_env[] = { "MINUX=1", "PATH=/no-such:/init:/bin", NULL };
+	environ = search_env;
+	pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		char *hello_args[] = { "hello", "via multi-entry PATH\n", NULL };
+		REQUIRE(dup3(STDERR_FILENO, STDOUT_FILENO, 0) == STDOUT_FILENO);
+		execvp("hello", hello_args);
+		_exit(127);
+	}
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == (37 << 8));
+
+	/* 非 ENOENT/ENOTDIR 错误在全部候选失败后保留返回。 */
+	char *eacces_env[] = { "PATH=/disk:/no-such", NULL };
+	environ = eacces_env;
+	char *bin_args[] = { "bin", NULL };
+	REQUIRE(execvp("bin", bin_args) == -1 && errno == EACCES);
+
+	char *enoexec_env[] = { "PATH=/test:/no-such", NULL };
+	environ = enoexec_env;
+	char *trunc_args[] = { "truncated", NULL };
+	REQUIRE(execvp("truncated", trunc_args) == -1 && errno == ENOEXEC);
+	environ = saved_env;
+}
+
+int main(int argc, char **argv, char **envp)
+{
+	if (argc == 2 && !strcmp(argv[1], "envcheck")) {
+		REQUIRE(environ == envp);
+		REQUIRE(getenv("GREET") != NULL && !strcmp(getenv("GREET"), "minux"));
+		REQUIRE(getenv("EMPTY") != NULL && getenv("EMPTY")[0] == '\0');
+		REQUIRE(getenv("GREETING") != NULL && !strcmp(getenv("GREETING"), "other"));
+		REQUIRE(getenv("GREE") == NULL && getenv("GREET=") == NULL);
+		REQUIRE(getenv("") == NULL && getenv(NULL) == NULL);
+		return 55;
+	}
 	/* /test/truncated 的 4 字节后接含 NUL 的文件，最后一次 read 只返回 1 字节。 */
 	static char joined[4 + 2 * 4096 + 1]; /* 超过管道容量，要求读写两端同时运行。 */
 	char *data = joined + 4;
@@ -116,5 +260,6 @@ int main(void)
 	REQUIRE(read(fd, actual_long, sizeof(actual_long)) == (ssize_t)exp_len);
 	REQUIRE(!memcmp(actual_long, expected_long, exp_len));
 	REQUIRE(read(fd, actual_long, 1) == 0 && close(fd) == 0);
+	test_libc_v13();
 	return 0;
 }

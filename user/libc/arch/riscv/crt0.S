@@ -8,6 +8,8 @@ _start:
     slli    t0, a0, 3
     add     a2, a1, t0
     addi    a2, a2, 8
+    la      t1, environ
+    sd      a2, 0(t1)
     call    main
     tail    _exit               /* a0 已是 main 的返回值。 */
     .size _start, . - _start
