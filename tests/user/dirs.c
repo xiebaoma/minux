@@ -1,0 +1,342 @@
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define REQUIRE(expr) do { if (!(expr)) _exit(__LINE__); } while (0)
+
+struct seen_entry {
+	ino_t ino;
+	unsigned char type;
+	char name[32];
+};
+
+/*
+ * 测试 cwd/chdir/fchdir/getcwd 往返、跨挂载点 .. 以及 fork 父子 cwd 隔离。
+ */
+static void test_cwd_and_fork_isolation(void)
+{
+	char buf[64];
+
+	errno = 111;
+	REQUIRE(getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/") && errno == 111);
+	REQUIRE(chdir("/disk/bin") == 0 && errno == 111);
+	REQUIRE(getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/disk/bin"));
+	REQUIRE(chdir("..") == 0 && getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/disk"));
+	REQUIRE(chdir("..") == 0 && getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/"));
+	REQUIRE(chdir("/disk/..") == 0 && getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/"));
+	REQUIRE(chdir("disk/share/probe") == 0 &&
+		getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/disk/share/probe"));
+	REQUIRE(chdir("../../..") == 0 && getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/"));
+
+	REQUIRE(chdir("/disk/bin") == 0);
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		REQUIRE(getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/disk/bin"));
+		REQUIRE(chdir("/tmp") == 0);
+		REQUIRE(getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/tmp"));
+		_exit(0);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
+	REQUIRE(getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/disk/bin"));
+
+	int root_fd = open("/", O_RDONLY | O_DIRECTORY);
+	REQUIRE(root_fd >= 0);
+	REQUIRE(fchdir(root_fd) == 0 && close(root_fd) == 0);
+	REQUIRE(getcwd(buf, sizeof(buf)) == buf && !strcmp(buf, "/"));
+}
+
+/*
+ * 测试相对路径 open/execve 以及 openat(dirfd, ...)。
+ */
+static void test_relative_open_openat_and_execve(void)
+{
+	char buf[16];
+	int tmp_dfd = open("/tmp", O_RDONLY | O_DIRECTORY);
+	REQUIRE(tmp_dfd >= 0);
+
+	REQUIRE(chdir("/disk/bin") == 0);
+	int elf_fd = open("child", O_RDONLY);
+	REQUIRE(elf_fd >= 0 && read(elf_fd, buf, 4) == 4 && !memcmp(buf, "\177ELF", 4));
+	REQUIRE(close(elf_fd) == 0);
+
+	int pat_fd = open("../share/probe/pattern", O_RDONLY);
+	REQUIRE(pat_fd >= 0 && read(pat_fd, buf, 4) == 4);
+	REQUIRE((unsigned char)buf[0] == 0 && (unsigned char)buf[1] == 17 &&
+		(unsigned char)buf[2] == 34 && (unsigned char)buf[3] == 51);
+	REQUIRE(close(pat_fd) == 0);
+
+	/* cwd 仍在 /disk/bin 时，通过 tmp_dfd 在 /tmp 下创建并读回文件。 */
+	int f = openat(tmp_dfd, "dirs-openat", O_CREAT | O_EXCL | O_RDWR, 0600);
+	REQUIRE(f >= 0 && write(f, "openat-ok", 9) == 9 && close(f) == 0);
+	REQUIRE(open("dirs-openat", O_RDONLY) == -1 && errno == ENOENT);
+	f = openat(tmp_dfd, "dirs-openat", O_RDONLY);
+	REQUIRE(f >= 0 && read(f, buf, 9) == 9 && !memcmp(buf, "openat-ok", 9) && close(f) == 0);
+
+	/* 相对路径忽略不了 dirfd，但绝对路径必须忽略无效 dirfd。 */
+	f = openat(99, "/tmp/dirs-openat", O_RDONLY);
+	REQUIRE(f >= 0 && close(f) == 0);
+
+	/* 在 /disk/bin 下直接用无参相对路径 ./child 执行磁盘程序。 */
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		char *argv[] = { "./child", NULL };
+		execve(argv[0], argv, NULL);
+		_exit(127);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(status == (42 << 8) || status == (73 << 8));
+
+	REQUIRE(close(tmp_dfd) == 0 && chdir("/") == 0);
+}
+
+/*
+ * 在跨块 ext2 目录 (/disk/share/many, 38 项) 与可写 ramfs 目录 (/tmp) 上，
+ * 用恰好容纳单条记录的缓冲区分批调用 getdents64，并与 opendir/readdir 全量结果逐项比对。
+ */
+static void verify_batched_directory(const char *path, size_t expected_min, size_t item_buf_size)
+{
+	struct seen_entry full[44];
+	size_t full_count = 0;
+
+	DIR *dir = opendir(path);
+	REQUIRE(dir != NULL);
+	for (;;) {
+		errno = 0;
+		struct dirent *ent = readdir(dir);
+		if (!ent) {
+			REQUIRE(errno == 0);
+			break;
+		}
+		REQUIRE(full_count < sizeof(full) / sizeof(full[0]));
+		REQUIRE(strlen(ent->d_name) < sizeof(full[0].name));
+		full[full_count].ino = ent->d_ino;
+		full[full_count].type = ent->d_type;
+		strcpy(full[full_count].name, ent->d_name);
+		full_count++;
+	}
+	REQUIRE(closedir(dir) == 0);
+	REQUIRE(full_count >= expected_min);
+	REQUIRE(!strcmp(full[0].name, ".") && full[0].type == DT_DIR);
+	REQUIRE(!strcmp(full[1].name, "..") && full[1].type == DT_DIR);
+
+	int fd = open(path, O_RDONLY | O_DIRECTORY);
+	REQUIRE(fd >= 0);
+	unsigned char raw[64] __attribute__((aligned(8)));
+	REQUIRE(item_buf_size <= sizeof(raw));
+
+	for (size_t i = 0; i < full_count; i++) {
+		size_t cap = i < 2 ? 24 : item_buf_size;
+		ssize_t n = getdents64(fd, raw, cap);
+		const struct minux_dirent64 *d = (const void *)raw;
+
+		/* 每次只允许读回恰好 1 条目录项。 */
+		REQUIRE(n >= 24 && (size_t)n == d->d_reclen);
+		REQUIRE((ino_t)d->d_ino == full[i].ino);
+		REQUIRE(d->d_type == full[i].type);
+		REQUIRE(!strcmp(d->d_name, full[i].name));
+	}
+	REQUIRE(getdents64(fd, raw, sizeof(raw)) == 0);
+	REQUIRE(close(fd) == 0);
+}
+
+static void test_batched_getdents_and_shared_cursor(void)
+{
+	/* /disk/share/many 含 "." + ".." + 36 个 24 字节文件名（reclen = 48），跨越 2 个 ext2 块。 */
+	verify_batched_directory("/disk/share/many", 38, 48);
+
+	/* 在 /tmp 创建若干定长文件名（len = 10，reclen = 32），验证 ramfs 单条分批读取。 */
+	static const char *const tmp_names[] = {
+		"/tmp/batch-item0", "/tmp/batch-item1", "/tmp/batch-item2", "/tmp/batch-item3",
+	};
+	for (size_t i = 0; i < sizeof(tmp_names) / sizeof(tmp_names[0]); i++) {
+		int fd = open(tmp_names[i], O_CREAT | O_TRUNC | O_WRONLY, 0600);
+		REQUIRE(fd >= 0 && close(fd) == 0);
+	}
+	/* 先删掉固定长度以外的测试前序文件影响：/tmp 下已有 dirs-openat (len=11, reclen=32)。 */
+	verify_batched_directory("/tmp", 7, 32);
+
+	/* 验证 fork 共享打开目录 fd 的游标：子进程先读 10 项，父进程接着读完剩余 28 项。 */
+	int fd = open("/disk/share/many", O_RDONLY | O_DIRECTORY);
+	REQUIRE(fd >= 0);
+	unsigned char raw[48] __attribute__((aligned(8)));
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		for (int i = 0; i < 10; i++) {
+			size_t cap = i < 2 ? 24 : 48;
+			ssize_t n = getdents64(fd, raw, cap);
+			const struct minux_dirent64 *d = (const void *)raw;
+			REQUIRE(n == (ssize_t)cap && d->d_reclen == cap);
+		}
+		_exit(0);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
+	size_t remaining = 0;
+	for (;;) {
+		ssize_t n = getdents64(fd, raw, 48);
+		if (n == 0)
+			break;
+		const struct minux_dirent64 *d = (const void *)raw;
+		REQUIRE(n == 48 && d->d_reclen == 48);
+		if (remaining == 0)
+			REQUIRE(!strcmp(d->d_name, "entry-08-multi-block-dir"));
+		remaining++;
+	}
+	REQUIRE(remaining == 28);
+	REQUIRE(close(fd) == 0);
+}
+
+/*
+ * 覆盖错误码：ENOENT、ENOTDIR、ERANGE、EINVAL、EBADF、EISDIR、EFAULT、ENAMETOOLONG。
+ */
+static void test_error_paths(void)
+{
+	char buf[32];
+	char overlong[140];
+
+	memset(overlong, 'a', sizeof(overlong) - 1);
+	overlong[0] = '/';
+	overlong[sizeof(overlong) - 1] = '\0';
+
+	REQUIRE(chdir("/no-such-dir") == -1 && errno == ENOENT);
+	REQUIRE(chdir("") == -1 && errno == ENOENT);
+	REQUIRE(chdir("/init") == -1 && errno == ENOTDIR);
+	REQUIRE(chdir("/init/sub") == -1 && errno == ENOTDIR);
+	REQUIRE(chdir(overlong) == -1 && errno == ENAMETOOLONG);
+	REQUIRE(chdir(NULL) == -1 && errno == EFAULT);
+
+	int reg_fd = open("/init", O_RDONLY);
+	int dir_fd = open("/disk/bin", O_RDONLY | O_DIRECTORY);
+	REQUIRE(reg_fd >= 0 && dir_fd >= 0);
+
+	REQUIRE(fchdir(-1) == -1 && errno == EBADF);
+	REQUIRE(fchdir(99) == -1 && errno == EBADF);
+	REQUIRE(fchdir(reg_fd) == -1 && errno == ENOTDIR);
+
+	REQUIRE(chdir("/disk/bin") == 0);
+	REQUIRE(getcwd(buf, 0) == NULL && errno == ERANGE);
+	REQUIRE(getcwd(buf, 9) == NULL && errno == ERANGE);
+	REQUIRE(getcwd(NULL, sizeof(buf)) == NULL && errno == EFAULT);
+	REQUIRE(chdir("/") == 0);
+
+	REQUIRE(open("/disk/bin", O_WRONLY) == -1 && errno == EISDIR);
+	REQUIRE(open("/tmp", O_RDWR) == -1 && errno == EISDIR);
+	REQUIRE(open("/tmp", O_RDONLY | O_CREAT, 0600) == -1 && errno == EISDIR);
+	REQUIRE(open("/tmp", O_WRONLY | O_TRUNC) == -1 && errno == EISDIR);
+	REQUIRE(open("/init", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR);
+	REQUIRE(open("/tmp/bad-dir-creat", O_RDONLY | O_CREAT | O_DIRECTORY, 0600) == -1 &&
+		errno == EINVAL);
+	REQUIRE(openat(-1, "x", O_RDONLY) == -1 && errno == EBADF);
+	REQUIRE(openat(reg_fd, "x", O_RDONLY) == -1 && errno == ENOTDIR);
+
+	REQUIRE(read(dir_fd, buf, sizeof(buf)) == -1 && errno == EISDIR);
+	REQUIRE(read(dir_fd, buf, 0) == -1 && errno == EISDIR);
+	REQUIRE(write(dir_fd, "x", 1) == -1 && errno == EBADF);
+
+	REQUIRE(getdents64(-1, buf, sizeof(buf)) == -1 && errno == EBADF);
+	REQUIRE(getdents64(reg_fd, buf, sizeof(buf)) == -1 && errno == ENOTDIR);
+	REQUIRE(getdents64(dir_fd, buf, 23) == -1 && errno == EINVAL);
+	REQUIRE(getdents64(dir_fd, NULL, sizeof(buf)) == -1 && errno == EFAULT);
+
+	REQUIRE(close(reg_fd) == 0 && close(dir_fd) == 0);
+}
+
+/*
+ * 测试 execvp 的 PATH 查找、斜杠直达、缺失命令 errno，以及 shell 中 cd/pwd/ls 组合。
+ */
+static void test_execvp_and_shell(void)
+{
+	char **saved = environ;
+	char *args_missing[] = { "no-such-command", NULL };
+	char *slash_missing[] = { "./no-such-command", NULL };
+	char *search_env[] = { "PATH=/absent:/init:/disk/bin:/bin", NULL };
+
+	environ = search_env;
+	REQUIRE(execvp(args_missing[0], args_missing) == -1 && errno == ENOENT);
+	REQUIRE(execvp(slash_missing[0], slash_missing) == -1 && errno == ENOENT);
+
+	/* 经多段 PATH 找到 /disk/bin/child（无参模式返回 42 或 73）。 */
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		char *child_argv[] = { "child", NULL };
+		execvp("child", child_argv);
+		_exit(127);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid);
+	REQUIRE(status == (42 << 8) || status == (73 << 8));
+
+	/* 通过管道运行非交互 shell，验证内建 cd、pwd、ls、PATH 查找与 .. 跨挂载点。 */
+	static const char script[] =
+		"cd /disk/bin\n"
+		"pwd\n"
+		"ls\n"
+		"echo ok\n"
+		"cd /disk/..\n"
+		"pwd\n";
+	static const char expected[] =
+		"/disk/bin\n"
+		"child\n"
+		"ok\n"
+		"/\n";
+	int sfd = open("/tmp/dirs-sh.in", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+	REQUIRE(sfd >= 0 && write(sfd, script, sizeof(script) - 1) == (ssize_t)(sizeof(script) - 1));
+	REQUIRE(close(sfd) == 0);
+
+	pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		int in = open("/tmp/dirs-sh.in", O_RDONLY);
+		int out = open("/tmp/dirs-sh.out", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+		int err = open("/tmp/dirs-sh.err", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+		REQUIRE(in >= 0 && out >= 0 && err >= 0);
+		if (in != STDIN_FILENO) {
+			REQUIRE(dup3(in, STDIN_FILENO, 0) == STDIN_FILENO);
+			close(in);
+		}
+		if (out != STDOUT_FILENO) {
+			REQUIRE(dup3(out, STDOUT_FILENO, 0) == STDOUT_FILENO);
+			close(out);
+		}
+		if (err != STDERR_FILENO) {
+			REQUIRE(dup3(err, STDERR_FILENO, 0) == STDERR_FILENO);
+			close(err);
+		}
+		char *sh_argv[] = { "sh", NULL };
+		char *sh_env[] = { "PATH=/bin", NULL };
+		environ = sh_env;
+		execvp("sh", sh_argv);
+		_exit(127);
+	}
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
+
+	char actual[64];
+	int ofd = open("/tmp/dirs-sh.out", O_RDONLY);
+	REQUIRE(ofd >= 0);
+	ssize_t n = read(ofd, actual, sizeof(actual));
+	REQUIRE(n == (ssize_t)(sizeof(expected) - 1));
+	REQUIRE(!memcmp(actual, expected, sizeof(expected) - 1));
+	REQUIRE(close(ofd) == 0);
+
+	environ = saved;
+}
+
+int main(void)
+{
+	test_cwd_and_fork_isolation();
+	test_relative_open_openat_and_execve();
+	test_batched_getdents_and_shared_cursor();
+	test_error_paths();
+	test_execvp_and_shell();
+	return 0;
+}

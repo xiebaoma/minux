@@ -170,6 +170,35 @@ def main():
         ]:
             if message not in command_output(command):
                 raise RuntimeError(f"missing shell diagnostic for {command!r}")
+
+        if command_output(b"cd /disk/bin"):
+            raise RuntimeError("unexpected output from builtin cd /disk/bin")
+        pwd_out = command_output(b"pwd")
+        if not re.search(rb": exec /bin/pwd\r\n/disk/bin\r\nuser task \d+: exit 0\r\n", pwd_out):
+            raise RuntimeError("pwd did not report /disk/bin")
+        ls_out = command_output(b"ls")
+        if not re.search(rb": exec /bin/ls\r\nchild\r\nuser task \d+: exit 0\r\n", ls_out):
+            raise RuntimeError("ls in /disk/bin did not list exactly child")
+        child_out = command_output(b"./child")
+        if not re.search(rb": exec \./child\r\nuser task \d+: exit " + expected + rb"\r\n", child_out):
+            raise RuntimeError(f"./child did not exit with {expected!r}")
+        echo_ok = command_output(b"echo ok")
+        if not re.search(rb": exec /bin/echo\r\nok\r\nuser task \d+: exit 0\r\n", echo_ok):
+            raise RuntimeError("echo ok via PATH failed inside /disk/bin")
+        cd_err = command_output(b"cd /no-such")
+        if b"sh: cd: /no-such: No such file or directory\r\n" not in cd_err:
+            raise RuntimeError("missing diagnostic for cd /no-such")
+        if b"/disk/bin\r\n" not in command_output(b"pwd"):
+            raise RuntimeError("failed cd altered shell working directory")
+        if command_output(b"cd .."):
+            raise RuntimeError("unexpected output from cd ..")
+        if b"/disk\r\n" not in command_output(b"pwd"):
+            raise RuntimeError("cd .. from /disk/bin did not reach /disk")
+        if command_output(b"cd .."):
+            raise RuntimeError("unexpected output from cd .. at mount root")
+        if not re.search(rb": exec /bin/pwd\r\n/\r\nuser task \d+: exit 0\r\n", command_output(b"pwd")):
+            raise RuntimeError("cd .. across /disk mount did not return to /")
+
         send(b"\x04")
         wait_for(b"user task " + init[1] + b": exit 0\r\n", prompt)
 
@@ -181,8 +210,8 @@ def main():
         summary = re.search(rb"==== (\d+)/(\d+) passed, all OK ====", output)
         if not summary or summary.group(1) != summary.group(2):
             raise RuntimeError("kernel selftests did not all pass")
-        if int(summary.group(1)) < 588:
-            raise RuntimeError("fewer kernel checks ran than the v1.2 RISC-V baseline")
+        if int(summary.group(1)) < 622:
+            raise RuntimeError("fewer kernel checks ran than the v1.3 RISC-V baseline")
         if output.count(TYPED) != 1 or output.count(EDITED_LINE) != 1:
             raise RuntimeError("unexpected TTY echo or edited line")
         if b"timer: 20 ticks" not in output:
@@ -207,6 +236,7 @@ def main():
     print("UART/PLIC, canonical stdin, echo, erase and Ctrl-D integration test passed")
     print("Shell foreground commands, argument parsing and recovery after errors passed")
     print("Shell pipeline, input/output redirection, truncation and error recovery passed")
+    print("Shell cd/pwd/ls, relative ./child, PATH lookup and .. across /disk mount passed")
 
 
 if __name__ == "__main__":

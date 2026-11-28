@@ -24,6 +24,7 @@ extern const char wait_probe_tty[];
 extern const char wait_probe_mmap[];
 extern const char wait_probe_cwd[];
 extern const char wait_probe_getdents[];
+extern const char wait_probe_dirs[];
 
 _Static_assert(WAIT_PROBE_PAGE_BYTES == PAGE_SIZE, "wait probe page size mismatch");
 
@@ -168,6 +169,8 @@ void test_user_wait(void)
 		  "cwd: chdir, fchdir, getcwd, dirfd openat, fork cwd isolation and relative execve" },
 		{ wait_probe_getdents, 0, 0, 0,
 		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
+		{ wait_probe_dirs, 0, 0, 0,
+		  "dirs: libc cwd/fchdir, relative openat/execve, multi-block batched getdents64 and execvp" },
 		{ wait_probe_parent_first, 1, 0, 0,
 		  "wait4: parent blocks before child exits and wakes with its PID and status" },
 		{ wait_probe_child_first, 0, 3, 0,
@@ -188,7 +191,8 @@ void test_user_wait(void)
 		/* 写文件的探针使用独立挂载，卸载后仍可精确核对页数。 */
 		if (cases[i].entry == wait_probe_exec || cases[i].entry == wait_probe_files ||
 		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
-		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents) {
+		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents ||
+		    cases[i].entry == wait_probe_dirs) {
 			int err = rootfs_init(boot_disk);
 			check(!err, "mount private ramfs for the user file probe");
 			if (err)
