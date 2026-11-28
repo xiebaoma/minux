@@ -8,6 +8,73 @@
 #include <minux/string.h>
 #include "test.h"
 
+static void test_path_objects(void)
+{
+	struct path sh, again, pipes, disk, disk_bin, child, pattern, up;
+	struct inode *pattern_inode;
+	char namebuf[32];
+
+	check(!path_walk(NULL, &vfs_root, "/bin/sh", 0, &sh) &&
+	      !path_walk(NULL, &vfs_root, "/bin/sh", 0, &again) &&
+	      sh.mnt == again.mnt && sh.dentry == again.dentry &&
+	      !path_walk(NULL, &vfs_root, "/test/pipes", 0, &pipes),
+	      "vfs: cache positive dentries in the mounted namespace");
+	check(!path_walk(&vfs_root, &vfs_root, "/disk", 0, &disk) &&
+	      disk.mnt != vfs_root.mnt && disk.mnt->parent == vfs_root.mnt &&
+	      disk.dentry == disk.mnt->root,
+	      "vfs: step into child vfsmount at mountpoint");
+	check(!path_walk(&vfs_root, &vfs_root, "/disk/..", 0, &up) &&
+	      up.mnt == vfs_root.mnt && up.dentry == vfs_root.dentry &&
+	      !path_walk(&vfs_root, &vfs_root, "/disk/bin/../..", 0, &up) &&
+	      up.mnt == vfs_root.mnt && up.dentry == vfs_root.dentry,
+	      "vfs: .. crosses mount root back to the parent mount");
+	check(!path_walk(&disk, &vfs_root, "bin", 0, &disk_bin) &&
+	      !path_walk(&disk_bin, &vfs_root, ".", 0, &up) &&
+	      up.mnt == disk_bin.mnt && up.dentry == disk_bin.dentry &&
+	      !path_walk(&disk_bin, &vfs_root, "child", 0, &child) &&
+	      child.mnt == disk_bin.mnt && child.dentry->parent == disk_bin.dentry &&
+	      !path_walk(&disk_bin, &vfs_root, "../..", 0, &up) &&
+	      up.mnt == vfs_root.mnt && up.dentry == vfs_root.dentry &&
+	      !path_walk(&disk_bin, &vfs_root, "../../bin/sh", 0, &up) &&
+	      up.mnt == sh.mnt && up.dentry == sh.dentry &&
+	      !path_walk(&disk_bin, &vfs_root, "../share/probe/pattern", 0, &pattern) &&
+	      !vfs_lookup(root_inode, "/disk/share/probe/pattern", &pattern_inode) &&
+	      pattern.dentry->inode == pattern_inode,
+	      "vfs: resolve relative paths within and across mounts");
+	check(!path_walk(&disk_bin, &disk, "../../..", 0, &up) &&
+	      up.mnt == disk.mnt && up.dentry == disk.dentry,
+	      "vfs: .. stops at the supplied root path");
+	check(path_walk(&sh, &vfs_root, ".", 0, &up) == -ENOTDIR &&
+	      path_walk(&sh, &vfs_root, "sub", 0, &up) == -ENOTDIR &&
+	      path_walk(NULL, &vfs_root, "bin", 0, &up) == -EINVAL &&
+	      path_walk(&vfs_root, &vfs_root, "", 0, &up) == -ENOENT,
+	      "vfs: reject invalid relative start, non-directory start and empty path");
+	check(vfs_path_name(&vfs_root, &vfs_root, namebuf, sizeof(namebuf)) == 1 &&
+	      !strcmp(namebuf, "/") &&
+	      vfs_path_name(&disk, &vfs_root, namebuf, sizeof(namebuf)) == 5 &&
+	      !strcmp(namebuf, "/disk") &&
+	      vfs_path_name(&disk_bin, &vfs_root, namebuf, sizeof(namebuf)) == 9 &&
+	      !strcmp(namebuf, "/disk/bin") &&
+	      vfs_path_name(&child, &vfs_root, namebuf, sizeof(namebuf)) == 15 &&
+	      !strcmp(namebuf, "/disk/bin/child"),
+	      "vfs: reconstruct absolute paths across dentries and mounts");
+	check(vfs_path_name(&disk, &disk, namebuf, sizeof(namebuf)) == 1 &&
+	      !strcmp(namebuf, "/") &&
+	      vfs_path_name(&child, &disk, namebuf, sizeof(namebuf)) == 10 &&
+	      !strcmp(namebuf, "/bin/child") &&
+	      vfs_path_name(&sh, &disk, namebuf, sizeof(namebuf)) == -ENOENT &&
+	      vfs_path_name(&disk_bin, &vfs_root, namebuf, 10) == 9 &&
+	      !strcmp(namebuf, "/disk/bin"),
+	      "vfs: enforce root boundary and exact buffer fit when reconstructing paths");
+	namebuf[0] = '!';
+	check(vfs_path_name(&disk_bin, &vfs_root, namebuf, 9) == -ERANGE &&
+	      namebuf[0] == '!' &&
+	      vfs_path_name(&vfs_root, &vfs_root, namebuf, 1) == -ERANGE &&
+	      namebuf[0] == '!' &&
+	      vfs_path_name(&vfs_root, &vfs_root, NULL, 0) == -ERANGE,
+	      "vfs: reject undersized path buffers without clobbering contents");
+}
+
 void test_rootfs(void)
 {
 	struct inode *node;
@@ -50,6 +117,7 @@ void test_rootfs(void)
 	      "ramfs: EOF, oversized offset and zero length");
 	check(vfs_read_at(&file, 0, buf, 2) == 2 && !memcmp(buf, "\177E", 2),
 	      "ramfs: reads use the supplied offset");
+	test_path_objects();
 }
 
 /* 小型独立样本可精确截断在头、名字、数据或对齐区。 */
@@ -146,6 +214,39 @@ void test_initramfs(void)
 		ramfs_destroy(root);
 	}
 	check(buddy_free_pages() == before, "ramfs: release the whole tree");
+
+	struct inode *sub_inode = NULL;
+	struct path ns_root, mntpt, reg, sub_dir, resolved;
+	char ns_name[16];
+	if (!ramfs_mount(archive, total, &root) && !ramfs_mount(archive, total, &sub_inode)) {
+		err = vfs_mount_root(root, ramfs_destroy, &ns_root);
+		check(!err, "vfs: create private root mount");
+		if (!err) {
+			check(!path_walk(&ns_root, &ns_root, "/d/f", 0, &reg) &&
+			      vfs_mount(&reg, sub_inode, ramfs_destroy) == -ENOTDIR &&
+			      !path_walk(&ns_root, &ns_root, "/d", 0, &mntpt) &&
+			      !vfs_mount(&mntpt, sub_inode, ramfs_destroy) &&
+			      vfs_mount(&mntpt, sub_inode, NULL) == -EEXIST &&
+			      !path_walk(&ns_root, &ns_root, "d/d", 0, &sub_dir) &&
+			      !path_walk(&sub_dir, &ns_root, "f", 0, &resolved) &&
+			      vfs_path_name(&resolved, &ns_root, ns_name, sizeof(ns_name)) == 6 &&
+			      !strcmp(ns_name, "/d/d/f") &&
+			      path_walk(&resolved, &ns_root, "..", 0, &resolved) == -ENOTDIR &&
+			      !path_walk(&sub_dir, &ns_root, "..", 0, &resolved) &&
+			      resolved.mnt != ns_root.mnt &&
+			      resolved.dentry == resolved.mnt->root &&
+			      vfs_path_name(&resolved, &ns_root, ns_name, sizeof(ns_name)) == 2 &&
+			      !strcmp(ns_name, "/d") &&
+			      !path_walk(&resolved, &ns_root, "..", 0, &resolved) &&
+			      resolved.mnt == ns_root.mnt && resolved.dentry == ns_root.dentry,
+			      "vfs: nested mount validation, traversal and ..");
+			vfs_umount_tree(ns_root.mnt);
+		} else {
+			ramfs_destroy(root);
+			ramfs_destroy(sub_inode);
+		}
+	}
+	check(buddy_free_pages() == before, "vfs: umount tree reclaims dentries, mounts and filesystems");
 
 	expect_rejected(archive, 5, -EINVAL, "newc: truncated header");
 	expect_rejected(archive, dir + 111, -EINVAL, "newc: truncated name");

@@ -172,7 +172,7 @@ void test_user_wait(void)
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		struct task_struct *parent;
-		struct inode *saved_root = root_inode;
+		struct path saved_root = vfs_root;
 
 		/* 写文件的探针使用独立挂载，卸载后仍可精确核对页数。 */
 		if (cases[i].entry == wait_probe_exec || cases[i].entry == wait_probe_files ||
@@ -204,9 +204,11 @@ void test_user_wait(void)
 		      observed.runnable_parents == cases[i].runnable_parents &&
 		      observed.orphans == cases[i].orphans,
 		      cases[i].description);
-		if (root_inode != saved_root) {
-			ramfs_destroy(root_inode);
-			root_inode = saved_root;
+		if (vfs_root.mnt != saved_root.mnt) {
+			struct vfsmount *private_mnt = vfs_root.mnt;
+
+			vfs_set_root(&saved_root);
+			vfs_umount_tree(private_mnt);
 		}
 		check(task_current() == boot && buddy_free_pages() == free_before,
 		      "wait4: all process records, address spaces and stacks are reclaimed");
