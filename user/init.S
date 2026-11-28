@@ -26,8 +26,10 @@
 
     .section .rodata
 sh_path: .asciz "/bin/sh"
+sh_env:  .asciz "PATH=/bin"
     .balign 8
 sh_argv: .dword sh_path, 0
+sh_envp: .dword sh_env, 0
 hello_path: .asciz "/bin/hello"
 hello_arg:  .asciz "hello from Minux libc\n"
     .balign 8
@@ -183,7 +185,7 @@ _start:
     bnez a0, .Lfail
     la a0, sh_path
     la a1, sh_argv
-    li a2, 0
+    la a2, sh_envp
     li a7, __NR_execve
     ecall
     j .Lfail

@@ -95,7 +95,7 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
-USER_COMMANDS := hello echo cat sh
+USER_COMMANDS := hello echo cat pwd ls sh
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
 ROOT_DIRS := bin tmp dev disk
 ifeq ($(TEST),1)

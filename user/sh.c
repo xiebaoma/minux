@@ -173,10 +173,77 @@ static const char *parse_line(char *line, struct command cmds[2], int *count)
 	for (int i = 0; i < *count; i++) {
 		if (!cmds[i].argc)
 			return "sh: missing command\n";
-		if (cmds[i].argv[0][0] != '/')
-			return "sh: expected an absolute path\n";
 	}
 	return NULL;
+}
+
+static const char *cd_reason(int err)
+{
+	switch (err) {
+	case ENOENT:
+		return "No such file or directory";
+	case ENOTDIR:
+		return "Not a directory";
+	case ENAMETOOLONG:
+		return "File name too long";
+	case EACCES:
+		return "Permission denied";
+	default:
+		return "cannot change directory";
+	}
+}
+
+static int apply_redirects(const struct command *cmd, int keep_fds)
+{
+	for (size_t i = 0; i < cmd->nredirects; i++) {
+		const struct redirect *r = &cmd->redirects[i];
+		int flags = r->target == STDIN_FILENO ? O_RDONLY : O_WRONLY | O_CREAT | O_TRUNC;
+		int fd = open(r->path, flags, 0666);
+
+		if (fd < 0) {
+			say("sh: cannot open ");
+			say(r->path);
+			say("\n");
+			return -1;
+		}
+		if (keep_fds) {
+			if (fd != r->target) {
+				if (dup3(fd, r->target, 0) < 0) {
+					say("sh: cannot duplicate fd\n");
+					close(fd);
+					return -1;
+				}
+				close(fd);
+			}
+		} else {
+			close(fd);
+		}
+	}
+	return 0;
+}
+
+static int run_cd(const struct command *cmd, int keep_fds)
+{
+	const char *dir;
+
+	if (apply_redirects(cmd, keep_fds) < 0)
+		return 1;
+	if (cmd->argc > 2) {
+		say("sh: cd: too many arguments\n");
+		return 1;
+	}
+	dir = cmd->argc == 2 ? cmd->argv[1] : "/";
+	if (chdir(dir) < 0) {
+		int err = errno;
+
+		say("sh: cd: ");
+		say(dir);
+		say(": ");
+		say(cd_reason(err));
+		say("\n");
+		return 1;
+	}
+	return 0;
 }
 
 /* fd 可能恰好就是目标编号，例如打开文件时标准输出已经关闭。 */
@@ -191,21 +258,13 @@ static void move_fd(int fd, int target)
 	close(fd);
 }
 
-static _Noreturn void exec_command(const struct command *cmd, char **envp)
+static _Noreturn void exec_command(const struct command *cmd)
 {
-	for (size_t i = 0; i < cmd->nredirects; i++) {
-		const struct redirect *r = &cmd->redirects[i];
-		int flags = r->target == STDIN_FILENO ? O_RDONLY : O_WRONLY | O_CREAT | O_TRUNC;
-		int fd = open(r->path, flags, 0666);
-		if (fd < 0) {
-			say("sh: cannot open ");
-			say(r->path);
-			say("\n");
-			_exit(1);
-		}
-		move_fd(fd, r->target);
-	}
-	execve(cmd->argv[0], cmd->argv, envp);
+	if (!strcmp(cmd->argv[0], "cd"))
+		_exit(run_cd(cmd, 1));
+	if (apply_redirects(cmd, 1) < 0)
+		_exit(1);
+	execvp(cmd->argv[0], cmd->argv);
 	if (errno == E2BIG) {
 		say("sh: argument list too long\n");
 		_exit(126);
@@ -216,7 +275,7 @@ static _Noreturn void exec_command(const struct command *cmd, char **envp)
 	_exit(127);
 }
 
-static void run_line(char *line, char **envp)
+static void run_line(char *line)
 {
 	struct command cmds[2] = { 0 };
 	int count = 0;
@@ -227,6 +286,10 @@ static void run_line(char *line, char **envp)
 	}
 	if (!count)
 		goto out;
+	if (count == 1 && !strcmp(cmds[0].argv[0], "cd")) {
+		run_cd(&cmds[0], 0);
+		goto out;
+	}
 
 	int ends[2];
 	if (count == 2 && pipe(ends) < 0) {
@@ -251,7 +314,7 @@ static void run_line(char *line, char **envp)
 					move_fd(ends[0], STDIN_FILENO);
 				}
 			}
-			exec_command(&cmds[i], envp);
+			exec_command(&cmds[i]);
 		}
 		children[started++] = pid;
 	}
@@ -267,10 +330,8 @@ out:
 	free_commands(cmds);
 }
 
-int main(int argc, char **argv, char **envp)
+int main(void)
 {
-	(void)argc;
-	(void)argv;
 	for (;;) {
 		char *line = NULL;
 
@@ -284,7 +345,7 @@ int main(int argc, char **argv, char **envp)
 			return 1;
 		}
 		if (result == 1) {
-			run_line(line, envp);
+			run_line(line);
 			free(line);
 		}
 	}

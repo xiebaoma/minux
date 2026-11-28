@@ -7,6 +7,8 @@ _start:
     andi t0, sp, 15
     bnez t0, .Lfail
     ld t0, 0(sp)
+    li t1, 1
+    beq t0, t1, .Lno_args
     li t1, 2
     beq t0, t1, .Largs
     li t1, 3
@@ -29,6 +31,14 @@ _start:
     bne t1, t2, .Lfail
     ld t0, 24(s0)
     bnez t0, .Lfail
+    j .Lbss
+.Lno_args:
+    /* 无参数直接运行时（如 shell 中执行 ./child）只校验栈帧与 BSS 后返回盘上退出码。 */
+    ld t1, 8(sp)
+    beqz t1, .Lfail
+    ld t1, 16(sp)
+    bnez t1, .Lfail
+.Lbss:
     la t0, scratch
     lw t1, 0(t0)
     bnez t1, .Lfail
@@ -37,6 +47,9 @@ _start:
     lw t1, 0(t0)
     bnez t1, .Lfail
     mv s1, t0
+    ld t0, 0(sp)
+    li t1, 1
+    beq t0, t1, .Lsuccess
     ld t1, 24(sp)
     beqz t1, .Lsuccess          /* 两参数调用仍只验证装载与退出。 */
     li a0, 0
