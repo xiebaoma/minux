@@ -1,4 +1,5 @@
 #include <asm/unistd.h>
+#include <minux/dirent.h>
 #include <minux/errno.h>
 #include <minux/fcntl.h>
 #include <minux/fdtable.h>
@@ -848,6 +849,213 @@ wait_probe_cwd:
     ecall
     j       .Lfail
 
+    .globl wait_probe_getdents
+wait_probe_getdents:
+    addi    sp, sp, -272
+    li      a0, 99
+    mv      a1, sp
+    li      a2, 64
+    li      a7, __NR_getdents64
+    ecall
+    expect_result -EBADF
+
+    fd_open .Linit_path, O_RDONLY
+    expect_result 0
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 64
+    li      a7, __NR_getdents64
+    ecall
+    expect_result -ENOTDIR
+    li      a0, 0
+    li      a7, __NR_close
+    ecall
+    expect_result 0
+
+    fd_open .Ldisk_bin, O_RDONLY|O_DIRECTORY
+    expect_result 0
+    li      a0, 0
+    li      a1, 0
+    li      a2, 64
+    li      a7, __NR_getdents64
+    ecall
+    expect_result -EFAULT
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 23
+    li      a7, __NR_getdents64
+    ecall
+    expect_result -EINVAL
+
+    /* 逐条分批读取 /disk/bin："." (24B)、".." (24B)、"child" (32B)。 */
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 24
+    li      a7, __NR_getdents64
+    ecall
+    expect_result 24
+    ld      t0, 0(sp)
+    beqz    t0, .Lfail
+    lhu     t0, 16(sp)
+    li      t1, 24
+    bne     t0, t1, .Lfail
+    lbu     t0, 18(sp)
+    li      t1, DT_DIR
+    bne     t0, t1, .Lfail
+    lbu     t0, 19(sp)
+    li      t1, '.'
+    bne     t0, t1, .Lfail
+    lbu     t0, 20(sp)
+    bnez    t0, .Lfail
+
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 24
+    li      a7, __NR_getdents64
+    ecall
+    expect_result 24
+    ld      t0, 0(sp)
+    li      t1, 2
+    bne     t0, t1, .Lfail
+    lbu     t0, 18(sp)
+    li      t1, DT_DIR
+    bne     t0, t1, .Lfail
+    lbu     t0, 19(sp)
+    li      t1, '.'
+    bne     t0, t1, .Lfail
+    lbu     t0, 20(sp)
+    bne     t0, t1, .Lfail
+    lbu     t0, 21(sp)
+    bnez    t0, .Lfail
+
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 24
+    li      a7, __NR_getdents64
+    ecall
+    expect_result -EINVAL
+
+    /* fork 后子进程与父进程共享打开目录的游标。 */
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lgetdents_child
+    mv      s0, a0
+    addi    t2, sp, 256
+    wait4   s0, t2
+    bne     a0, s0, .Lfail
+    lw      t0, 256(sp)
+    bnez    t0, .Lfail
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 32
+    li      a7, __NR_getdents64
+    ecall
+    expect_result 0
+    li      a0, 0
+    li      a7, __NR_close
+    ecall
+    expect_result 0
+
+    fd_open .Lslash_dir, O_RDONLY|O_DIRECTORY
+    expect_result 0
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 256
+    li      a7, __NR_getdents64
+    ecall
+    blez    a0, .Lfail
+    mv      s1, a0
+    li      s2, 0
+    li      s3, 0
+.Lscan_root:
+    add     s4, sp, s2
+    ld      t0, 0(s4)
+    beqz    t0, .Lfail
+    lhu     t1, 16(s4)
+    li      t2, 24
+    bltu    t1, t2, .Lfail
+    andi    t2, t1, 7
+    bnez    t2, .Lfail
+    sub     t2, s1, s2
+    bgtu    t1, t2, .Lfail
+    lbu     t0, 19(s4)
+    li      t2, 'd'
+    bne     t0, t2, .Lcheck_init
+    lbu     t0, 20(s4)
+    li      t2, 'i'
+    bne     t0, t2, .Lcheck_init
+    lbu     t0, 21(s4)
+    li      t2, 's'
+    bne     t0, t2, .Lcheck_init
+    lbu     t0, 22(s4)
+    li      t2, 'k'
+    bne     t0, t2, .Lcheck_init
+    lbu     t0, 23(s4)
+    bnez    t0, .Lcheck_init
+    lbu     t0, 18(s4)
+    li      t2, DT_DIR
+    bne     t0, t2, .Lfail
+    ori     s3, s3, 1
+    j       .Lnext_ent
+.Lcheck_init:
+    lbu     t0, 19(s4)
+    li      t2, 'i'
+    bne     t0, t2, .Lnext_ent
+    lbu     t0, 20(s4)
+    li      t2, 'n'
+    bne     t0, t2, .Lnext_ent
+    lbu     t0, 21(s4)
+    li      t2, 'i'
+    bne     t0, t2, .Lnext_ent
+    lbu     t0, 22(s4)
+    li      t2, 't'
+    bne     t0, t2, .Lnext_ent
+    lbu     t0, 23(s4)
+    bnez    t0, .Lnext_ent
+    lbu     t0, 18(s4)
+    li      t2, DT_REG
+    bne     t0, t2, .Lfail
+    ori     s3, s3, 2
+.Lnext_ent:
+    add     s2, s2, t1
+    bltu    s2, s1, .Lscan_root
+    li      t0, 3
+    bne     s3, t0, .Lfail
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 256
+    li      a7, __NR_getdents64
+    ecall
+    expect_result 0
+    j       .Ldone
+
+.Lgetdents_child:
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 32
+    li      a7, __NR_getdents64
+    ecall
+    expect_result 32
+    lhu     t0, 16(sp)
+    li      t1, 32
+    bne     t0, t1, .Lfail
+    lbu     t0, 18(sp)
+    li      t1, DT_REG
+    bne     t0, t1, .Lfail
+    lbu     t0, 19(sp)
+    li      t1, 'c'
+    bne     t0, t1, .Lfail
+    lbu     t0, 23(sp)
+    li      t1, 'd'
+    bne     t0, t1, .Lfail
+    lbu     t0, 24(sp)
+    bnez    t0, .Lfail
+    li      a0, 0
+    j       .Lexit
+
 wait_probe_parent_orphans:
     probe_action WAIT_PROBE_SPAWN_EXITED
     blez    a0, .Lfail
@@ -885,6 +1093,7 @@ wait_probe_fault:
 .Lchild_path: .asciz "/disk/bin/child"
 .Ldisk_bin: .asciz "/disk/bin"
 .Ldisk_up: .asciz "/disk/.."
+.Lslash_dir: .asciz "/"
 .Ltmp_dir: .asciz "/tmp"
 .Ldot: .asciz "."
 .Lempty_str: .asciz ""

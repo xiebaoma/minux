@@ -1,4 +1,5 @@
 #include <minux/bug.h>
+#include <minux/container_of.h>
 #include <minux/errno.h>
 #include <minux/fcntl.h>
 #include <minux/fs.h>
@@ -463,6 +464,59 @@ int vfs_open_path(const struct path *start, const struct path *root, const char 
 		return -EINVAL;
 	irq = spin_lock_irqsave(&fs_lock);
 	err = open_locked(start, root, path, flags, true, out);
+	spin_unlock_irqrestore(&fs_lock, irq);
+	return err;
+}
+
+struct vfs_iter_wrap {
+	struct dir_context ctx;
+	const struct path *dir;
+	struct dir_context *inner;
+};
+
+static bool vfs_iter_actor(struct dir_context *ctx, const char *name, size_t len,
+			   size_t next_pos, u64 ino, unsigned char type)
+{
+	struct vfs_iter_wrap *wrap = container_of(ctx, struct vfs_iter_wrap, ctx);
+	const struct path *dir = wrap->dir;
+
+	if ((len == 1 && name[0] == '.') ||
+	    (len == 2 && name[0] == '.' && name[1] == '.')) {
+		type = DT_DIR;
+	} else if (dir->mnt) {
+		struct vfsmount *sub;
+
+		list_for_each_entry(sub, &dir->mnt->mounts, child) {
+			if (sub->mountpoint->parent == dir->dentry &&
+			    sub->mountpoint->namelen == len &&
+			    !memcmp(sub->mountpoint->name, name, len)) {
+				type = DT_DIR;
+				break;
+			}
+		}
+	}
+	wrap->inner->pos = ctx->pos;
+	return wrap->inner->actor(wrap->inner, name, len, next_pos, ino, type);
+}
+
+int vfs_iterate(struct file *file, struct dir_context *ctx)
+{
+	struct vfs_iter_wrap wrap;
+	unsigned long irq;
+	int err;
+
+	if (!file || !ctx || !ctx->actor)
+		return -EINVAL;
+	if (!file->inode || !file->inode->lookup || !file->inode->iterate)
+		return -ENOTDIR;
+	wrap = (struct vfs_iter_wrap){
+		.ctx = { .pos = ctx->pos, .actor = vfs_iter_actor },
+		.dir = &file->path,
+		.inner = ctx,
+	};
+	irq = spin_lock_irqsave(&fs_lock);
+	err = file->inode->iterate(file->inode, &wrap.ctx);
+	ctx->pos = wrap.ctx.pos;
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return err;
 }

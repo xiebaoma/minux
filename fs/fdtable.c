@@ -1,12 +1,16 @@
+#include <minux/container_of.h>
 #include <minux/errno.h>
 #include <minux/fcntl.h>
 #include <minux/fs.h>
 #include <minux/limits.h>
 #include <minux/slab.h>
+#include <minux/stddef.h>
 #include <minux/string.h>
 #include <minux/syscall.h>
 #include <minux/task.h>
 #include <minux/uaccess.h>
+
+_Static_assert(offsetof(struct minux_dirent64, d_name) == 19, "minux_dirent64 ABI layout");
 
 /* 每张表只由所属任务修改。不同进程的槽位可引用同一个打开文件。 */
 static void file_get(struct file *file)
@@ -230,6 +234,79 @@ long sys_getcwd(uintptr_t buf, size_t size)
 	if (copy_to_user(buf, kbuf, (size_t)len + 1))
 		return -EFAULT;
 	return len + 1;
+}
+
+struct getdents_state {
+	struct dir_context ctx;
+	uintptr_t u_buf;
+	size_t remaining;
+	size_t written;
+	int err;
+};
+
+static bool filldir64(struct dir_context *ctx, const char *name, size_t len,
+		      size_t next_pos, u64 ino, unsigned char type)
+{
+	struct getdents_state *st = container_of(ctx, struct getdents_state, ctx);
+	size_t header_len = offsetof(struct minux_dirent64, d_name);
+	size_t reclen;
+	u8 rec[280];
+	struct minux_dirent64 *d = (void *)rec;
+
+	if (len > sizeof(rec) - header_len - 8) {
+		st->err = -EINVAL;
+		return false;
+	}
+	reclen = (header_len + len + 1 + 7) & ~7UL;
+	if (reclen > st->remaining) {
+		if (!st->written)
+			st->err = -EINVAL;
+		return false;
+	}
+	memset(rec, 0, reclen);
+	d->d_ino = ino;
+	d->d_off = (long long)next_pos;
+	d->d_reclen = (u16)reclen;
+	d->d_type = type;
+	memcpy(d->d_name, name, len);
+	if (copy_to_user_exact(st->u_buf + st->written, rec, reclen)) {
+		if (!st->written)
+			st->err = -EFAULT;
+		return false;
+	}
+	st->written += reclen;
+	st->remaining -= reclen;
+	return true;
+}
+
+long sys_getdents64(int fd, uintptr_t dirent, size_t count)
+{
+	struct file *file = fd_get_file(fd);
+	unsigned long irq;
+	int err;
+
+	if (!file)
+		return -EBADF;
+	if (!file->inode || !file->inode->lookup || !file->inode->iterate)
+		return -ENOTDIR;
+	if (count > LONG_MAX)
+		return -EINVAL;
+
+	irq = spin_lock_irqsave(&file->pos_lock);
+	struct getdents_state st = {
+		.ctx = { .pos = file->pos, .actor = filldir64 },
+		.u_buf = dirent,
+		.remaining = count,
+	};
+	err = vfs_iterate(file, &st.ctx);
+	file->pos = st.ctx.pos;
+	spin_unlock_irqrestore(&file->pos_lock, irq);
+
+	if (st.written)
+		return (long)st.written;
+	if (err)
+		return err;
+	return st.err;
 }
 
 static ssize_t read_to_user(struct file *file, uintptr_t addr, void *buf, size_t count)

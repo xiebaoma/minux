@@ -16,12 +16,62 @@ struct ramfs_node {
 	char name[];						//柔性数组成员，把文件名直接放在 ramfs_node 结构体末尾，而不是另分配一个名字缓冲区。名字长度保存在 namelen 中。
 };
 
+static u64 next_ramfs_ino;
+
+static u64 alloc_ramfs_ino(void)
+{
+	return __atomic_add_fetch(&next_ramfs_ino, 1, __ATOMIC_RELAXED);
+}
+
+static unsigned char mode_to_dt(unsigned int mode)
+{
+	switch (mode & S_IFMT) {
+	case S_IFDIR:
+		return DT_DIR;
+	case S_IFCHR:
+		return DT_CHR;
+	case S_IFREG:
+		return DT_REG;
+	default:
+		return DT_UNKNOWN;
+	}
+}
+
 static struct ramfs_node *find_child(const struct ramfs_node *dir, const char *name, size_t len)
 {
 	for (struct ramfs_node *n = dir->children; n; n = n->next)
 		if (n->namelen == len && !memcmp(n->name, name, len))
 			return n;
 	return NULL;
+}
+
+static int ramfs_iterate(const struct inode *inode, struct dir_context *ctx)
+{
+	const struct ramfs_node *dir = container_of(inode, struct ramfs_node, inode);
+
+	if (ctx->pos == 0) {
+		if (!ctx->actor(ctx, ".", 1, 1, inode->ino, DT_DIR))
+			return 0;
+		ctx->pos = 1;
+	}
+	if (ctx->pos == 1) {
+		u64 parent_ino = dir->parent ? dir->parent->inode.ino : inode->ino;
+
+		if (!ctx->actor(ctx, "..", 2, 2, parent_ino, DT_DIR))
+			return 0;
+		ctx->pos = 2;
+	}
+
+	const struct ramfs_node *child = dir->children;
+	for (size_t skip = ctx->pos - 2; child && skip; skip--)
+		child = child->next;
+	for (; child; child = child->next) {
+		if (!ctx->actor(ctx, child->name, child->namelen, ctx->pos + 1,
+				child->inode.ino, mode_to_dt(child->inode.mode)))
+			return 0;
+		ctx->pos++;
+	}
+	return 0;
 }
 
 static int ramfs_lookup(const struct inode *dir, const char *name, size_t len,
@@ -100,24 +150,31 @@ static struct ramfs_node *add_child(struct ramfs_node *dir, const char *name, si
 				    bool directory, const struct stream_operations *stream)
 {
 	struct ramfs_node *node = kzalloc(sizeof(*node) + len);
+	struct ramfs_node **tail;
 
 	if (!node)
 		return NULL;
 	node->parent = dir;
+	node->inode.ino = alloc_ramfs_ino();
 	if (directory) {
+		node->inode.mode = S_IFDIR;
 		node->inode.lookup = ramfs_lookup;
+		node->inode.iterate = ramfs_iterate;
 		node->inode.create = ramfs_create;
 	} else if (stream) {
+		node->inode.mode = S_IFCHR;
 		node->inode.stream = stream;
 	} else {
+		node->inode.mode = S_IFREG;
 		node->inode.read = ramfs_read;
 		node->inode.write = ramfs_write;
 		node->inode.truncate = ramfs_truncate;
 	}
 	memcpy(node->name, name, len);
 	node->namelen = len;
-	node->next = dir->children;
-	dir->children = node;
+	for (tail = &dir->children; *tail; tail = &(*tail)->next)
+		;
+	*tail = node;
 	return node;
 }
 
@@ -213,7 +270,10 @@ int ramfs_mount(const void *archive, size_t size, struct inode **out)
 
 	if (!root)
 		return -ENOMEM;
+	root->inode.ino = alloc_ramfs_ino();
+	root->inode.mode = S_IFDIR;
 	root->inode.lookup = ramfs_lookup;
+	root->inode.iterate = ramfs_iterate;
 	root->inode.create = ramfs_create;
 	err = initramfs_unpack(root, archive, size);
 	if (err) {
