@@ -2,22 +2,37 @@
 
 ## 启动和挂载
 
-分页后，平台层探测启动盘并把 `struct block_device` 交给通用启动代码。`rootfs_init(disk)` 将内嵌的 newc 归档展开成 ramfs 目录树，注册控制台设备。有启动盘时，它将该盘的 ext2 根 inode 挂到 `/disk`。路径查找经过这个挂载点后使用 ext2 的目录操作，`/disk/..` 返回 ramfs 根。`/init` 在进入 shell 前需要执行 `/disk/bin/child` 并回收其退出状态。`make run` 默认挂载构建生成的 `build/disk.ext2`。[根文件系统初始化](../init/rootfs.c) · [用户态启动过程](../user/init.S)
+分页后，平台层探测启动盘并把 `struct block_device` 交给通用启动代码。`rootfs_init(disk)` 将内嵌的 newc 归档展开成 ramfs，通过 `vfs_mount_root()` 建立根挂载，并在 `/dev` 下注册控制台设备。有启动盘时，它将该盘的只读 ext2 根通过 `vfs_mount()` 挂到 `/disk`。路径查找到达挂载点时进入子 `vfsmount`，在挂载根遇到 `..` 时退回父挂载的挂载点再取父目录，因此 `/disk/..` 回到 `/`。`/init` 在进入 shell 前执行 `/disk/bin/child` 并回收其退出状态，随后带着 `PATH=/bin` 启动 `/bin/sh`。`make run` 默认挂载构建生成的 `build/disk.ext2`。[根文件系统初始化](../init/rootfs.c) · [用户态启动过程](../user/init.S)
 
 | 路径 | 来源和用途 |
 |---|---|
 | `/init` | initramfs 中的 ELF，由内核启动 |
+| `/bin` | initramfs 中的命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`） |
 | `/tmp` | 可写 ramfs，保存本次启动创建的文件 |
 | `/dev/console` | 串口 TTY，连接初始进程的标准输入、输出和错误 |
-| `/disk/bin/child` | 只读 ext2 中的 ELF，由子进程调用 `execve` 执行 |
+| `/disk/bin/child` | 只读 ext2 中的 ELF，可由 `/init` 或交互式 shell 执行 |
 
-## VFS、文件描述符与管道
+## VFS 路径、工作目录与目录枚举
 
-与 Linux 的打开文件语义一致，Minux 将文件身份、打开位置和进程内编号分别放在三处。挂载持有 `struct inode`，每次打开得到一个记录访问模式和偏移的 `struct file`，进程的 fd 表按编号保存指向它的引用。系统调用通过 `uaccess` 传递用户缓冲区，ELF 加载器则通过 `vfs_read_at` 按段的文件偏移直接读入内核缓冲区。[VFS 接口](../include/minux/fs.h) · [fd 表实现](../fs/fdtable.c)
+与 Linux 的 VFS 分层一致，Minux 将名字层次、挂载关系、文件身份和打开状态拆开保存：[VFS 接口](../include/minux/fs.h) · [VFS 实现](../fs/vfs.c)
 
-每进程有 16 个 fd 槽，`openat` 分配最低可用编号。支持普通文件的 `O_RDONLY`、`O_WRONLY`、`O_RDWR`、`O_CREAT`、`O_EXCL` 和可写打开时的 `O_TRUNC`。绝对路径忽略 `dirfd`，相对路径仅支持 `AT_FDCWD`，当前工作目录固定为 `/`。创建时接受 `mode` 参数，权限检查留待后续版本。
+- `struct inode` 只描述文件本身（`ino`、`mode`、大小及读写/查找/遍历回调），由所属文件系统实例持有。
+- `struct dentry` 将名字绑定到 `inode` 并维护父子关系。与 `inode` 生命周期一致，正向查找命中或新建文件时分配的 `dentry` 在挂载期间常驻缓存，随 `vfs_umount_tree()` 统一释放。
+- `struct vfsmount` 表示一次挂载，记录该实例的根 `dentry`、父挂载、挂载点 `dentry` 及子挂载链表；`struct path { mnt, dentry }` 表示名字空间中的具体位置。
+- `task_struct` 持有 `struct fs_struct { root, pwd }`。初始用户任务将两者都设为 `vfs_root`（`/`），`fork` 按值复制给子进程，`execve` 保持不变。
 
-普通文件的 `read` 和 `write` 按实际传输量推进偏移。独立打开各有自己的位置，fork 继承的 fd 共享位置，exec 保留 fd，close 和进程退出释放引用。归档文件首次写入时复制到可写内存，重启后恢复归档内容。
+`vfs_path_at()` 与 `user_path_at()` 统一服务 `openat`、`chdir` 和 `execve`：绝对路径从任务的 `root` 开始并忽略 `dirfd`；相对路径在 `AT_FDCWD` 时从 `pwd` 开始，否则从 `dirfd` 对应的已打开目录 `file->path` 开始（无效 `fd` 返回 `-EBADF`，非目录 `fd` 返回 `-ENOTDIR`）。`..` 不会越过任务的 `root`。`execve` 仅接受可读普通文件，目录或流设备返回 `-EACCES`。
+
+系统调用继续沿用 Linux RV64 编号与负错误码约定：[fd 表与目录系统调用](../fs/fdtable.c)
+
+- `chdir(pathname)`（49）/ `fchdir(fd)`（50）：将当前任务的 `pwd` 更新为目标目录；不存在返回 `-ENOENT`，非目录返回 `-ENOTDIR`，无效 `fd` 返回 `-EBADF`。
+- `getcwd(buf, size)`（17）：经 `vfs_path_name()` 从 `pwd` 沿 `dentry` 与挂载链反向拼出相对 `root` 的绝对路径；超出 `root` 范围返回 `-ENOENT`，缓冲区不足返回 `-ERANGE`，成功写回以 `NUL` 结尾的路径并返回包含 `NUL` 的字节长度。
+- `openat(dirfd, pathname, flags, mode)`（56）：每进程有 16 个 fd 槽，分配最低可用编号。支持普通文件的 `O_RDONLY`、`O_WRONLY`、`O_RDWR`、`O_CREAT`、`O_EXCL`、可写打开时的 `O_TRUNC`，以及只读打开目录和 `O_DIRECTORY`（`0200000`）。可写、截断或带 `O_CREAT` 打开目录返回 `-EISDIR`，对非目录指定 `O_DIRECTORY` 返回 `-ENOTDIR`，`O_DIRECTORY | O_CREAT` 返回 `-EINVAL`。创建时接受 `mode` 参数，权限检查留待后续版本。
+- `getdents64(fd, dirent, count)`（61）：要求 `fd` 为已打开目录（否则返回 `-EBADF` 或 `-ENOTDIR`）。`ramfs` 采用尾插子项并以序号为游标，先合成 `.` 与 `..` 再输出子项，枚举中途新建文件不会扰乱已遍历位置；`ext2` 复用 `next_dirent()` 以目录内字节偏移为游标，跳过空槽并将磁盘文件类型映射为 `DT_*`。`vfs_iterate()` 确保 `.`、`..` 和挂载点子项（如 `/` 下的 `disk`）均报告为 `DT_DIR`。内核按 8 字节对齐填充 `struct minux_dirent64`（与 Linux `linux_dirent64` 布局一致），清零对齐尾字节；连首条记录都放不下时返回 `-EINVAL` 且不推进游标，读至末尾返回 `0`。游标保存在 `file->pos`，`fork` 共享的目录 `fd` 共享游标。
+
+普通文件的 `read` 和 `write` 按实际传输量推进偏移；对已打开目录调用 `read` 返回 `-EISDIR`。独立打开各有自己的位置，`fork` 继承的 `fd` 共享位置，`execve` 保留 `fd`，`close` 和进程退出释放引用。归档文件首次写入时复制到可写内存，重启后恢复归档内容。当前 `VFS_PATH_MAX`（128 字节，含结尾 `NUL`）同时约束传入路径和 `getcwd` 输出长度；`fs_lock` 为关本地中断自旋锁，ext2 目录查找与遍历在持锁期间轮询扇区。
+
+## 标准流、复制与管道
 
 内核在首次调度 `/init` 之前打开 `/dev/console`，将 fd 0 设为只读，将 fd 1 和 fd 2 设为只写。启动日志中的 `minux: hello through pipe` 是子进程写入匿名管道、父进程从管道读回后通过 `write(1, …)` 输出的内容。
 
@@ -25,7 +40,7 @@
 
 `pipe2(fds, 0)` 返回读端和写端。每条管道有 4096 字节的环形缓冲区，读空、写满时通过等待队列睡眠。最多 4096 字节的单次写入会等待足够空间。最后一个写端关闭后，读端先读完剩余数据，再返回 0。最后一个读端关闭后，写入返回 `-EPIPE`。当前仅支持阻塞模式。
 
-shell 为前台管道启动两个子进程。左侧接管道写端作为标准输出，右侧接读端作为标准输入，各自关闭多余的 fd，再从左到右应用本命令的文件重定向。父进程关闭自己的管道两端，回收两个子进程后才显示提示符。
+shell 支持内建 `cd [dir]`（无参数回到 `/`）以及经 `execvp` 按 `PATH` 查找外部命令，并为前台管道启动两个子进程。左侧接管道写端作为标准输出，右侧接读端作为标准输入，各自关闭多余的 fd，再从左到右应用本命令的文件重定向。父进程关闭自己的管道两端，回收两个子进程后才显示提示符。
 
 ## 串口按行输入
 
@@ -35,7 +50,7 @@ Ctrl-D 提交当前行，读者只收到此前输入的字节。空行首的 Ctr
 
 ## 从 ext2 文件偏移到扇区
 
-路径查找从根 inode 2 开始。每一级目录通过目录项取得下一级 inode 号，根据块组描述符找到对应的 inode 表。普通文件的前 12 个逻辑块直接从 inode 取块号，后续块号从一级间接块读取。驱动把一次跨块请求拆开，读满调用者请求的字节数或到达文件尾。普通文件中块号为零的区域读作零。默认 1 KiB 块的镜像可寻址 12 + 256 个数据块，单文件上限为 268 KiB。双重、三重间接块、符号链接和磁盘写入均在 v0.7 范围之外。[只读 ext2 实现](../fs/ext2.c)
+路径查找和目录遍历从根 inode 2 开始。每一级目录通过 `next_dirent()` 校验并读取目录项，根据块组描述符找到对应的 inode 表。普通文件的前 12 个逻辑块直接从 inode 取块号，后续块号从一级间接块读取。驱动把一次跨块请求拆开，读满调用者请求的字节数或到达文件尾。普通文件中块号为零的区域读作零。默认 1 KiB 块的镜像可寻址 12 + 256 个数据块，单文件上限为 268 KiB。双重、三重间接块、符号链接和磁盘写入均不在当前范围内。[只读 ext2 实现](../fs/ext2.c)
 
 通用层提供直接读 `blk_read` 和缓存读 `blk_read_cached`，参数为起始扇区、扇区数和内核缓冲区。每台设备有 8 个直接映射的扇区缓存槽。整个范围在发出 I/O 前检查。零长度读可从盘尾开始，后端在多扇区读取中途出错时，前面成功读取的数据可能已复制。容量和镜像内容在挂载期间应保持固定。
 
@@ -47,6 +62,6 @@ RISC-V 平台从设备树收集启用的 virtio-mmio 窗口，驱动选取第一
 
 ## 测试镜像与验收
 
-宿主机使用 `mke2fs`、`debugfs` 和 `e2fsck` 生成并校验 2 MiB 镜像，固定块大小、inode 数量和大小、UUID、时间戳及文件系统特性。测试文件 `/disk/share/probe/pattern` 长 17 KiB 加 37 字节，内核自测按已知字节模式校验跨直接块和一级间接块的读取，并检查短读、EOF、只读错误和损坏目录项。[镜像生成脚本](../tools/mkext2.py) · [ext2 自测](../tests/test_ext2.c)
+宿主机使用 `mke2fs`、`debugfs` 和 `e2fsck` 生成并校验 2 MiB 镜像，固定块大小、inode 数量和大小、UUID、时间戳及文件系统特性。测试文件 `/disk/share/probe/pattern` 长 17 KiB 加 37 字节，`/disk/share/many` 含 36 个定长文件（连同 `.` 和 `..` 共 38 项，跨越两个 1 KiB 目录块）。内核自测校验跨直接块和一级间接块读取、跨块目录单条分批遍历、短读、EOF、只读错误和损坏目录项，用户态 `/test/dirs` 进一步核对单条目 `getdents64` 分批读取、`opendir`/`readdir` 缓冲区重填、`fork` 工作目录隔离与共享目录游标。[镜像生成脚本](../tools/mkext2.py) · [ext2 自测](../tests/test_ext2.c) · [目录用户态测试](../tests/user/dirs.c)
 
-`make test` 用同一个自测内核分别启动两张盘。每次均核对磁盘子进程的 PID、执行路径和父进程回收的状态。更换磁盘后父进程观察到的退出码由 42 变为 73。串口测试还覆盖前台命令、`cat` 的行编辑和 Ctrl-D、管道两端的退出、重定向截断和读回，以及出错后重新显示提示符。[串口验收脚本](../tests/test_uart_irq.py)
+`make test` 用同一个自测内核分别启动两张盘。每次均核对磁盘子进程的 PID、执行路径和父进程回收的状态。更换磁盘后，`/init` 与交互式 shell 中执行 `./child` 观察到的退出码均由 42 变为 73。串口测试同时覆盖 `cd`、`pwd`、`ls`、`PATH` 命令查找、跨 `/disk` 挂载点的 `cd ..`、`cat` 的行编辑和 Ctrl-D、管道两端的退出、重定向截断和读回，以及出错后重新显示提示符。[串口验收脚本](../tests/test_uart_irq.py)

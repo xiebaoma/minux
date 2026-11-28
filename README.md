@@ -2,7 +2,7 @@
 
 Minux 是一个面向 RISC-V 64 的类 Unix 宏内核。它参照 Linux 的内核架构，使用 Linux RISC-V 系统调用 ABI 的一个子集运行自带的用户态程序。
 
-**v1.2 支持用户态匿名映射、堆分配与 errno。** 当前支持 RISC-V 64，通过 OpenSBI 在 QEMU `virt` 上以单 hart 启动。内核提供 Sv39 虚拟内存、私有匿名 `mmap`/`munmap`、抢占式调度、用户进程和 VFS，用户环境包含串口 TTY、带 `errno` 与堆分配器的 libc、shell、`echo` 和 `cat`。
+**v1.3 支持 VFS 路径对象、当前工作目录与命令查找。** 当前支持 RISC-V 64，通过 OpenSBI 在 QEMU `virt` 上以单 hart 启动。内核提供 Sv39 虚拟内存、私有匿名 `mmap`/`munmap`、抢占式调度、用户进程以及带 `dentry`/`vfsmount`、工作目录和 `getdents64` 的 VFS；用户环境包含串口 TTY、带 `errno`、堆分配器、目录遍历与 `execvp` 的 libc，以及支持内建 `cd` 的 shell、`echo`、`cat`、`pwd` 和 `ls`。
 
 ## 设计目标
 
@@ -36,14 +36,15 @@ cd minux
 make run
 ```
 
-出现 `minux$ ` 提示符后，可以输入下面两行。第二行应输出 `hello Minux`。
+出现 `minux$ ` 提示符后，可以输入下面三行。最后一行应输出 `hello Minux`。
 
 ```text
-/bin/echo hello Minux | /bin/cat > /tmp/hello
-/bin/cat < /tmp/hello
+cd /tmp
+echo hello Minux | cat > hello
+cat < hello
 ```
 
-shell 通过绝对路径执行前台命令，支持一条连接两个命令的管道，以及 `<` 和 `>` 重定向。`/tmp` 中的文件只保留到本次运行结束，`/disk` 是只读 ext2。按 `Ctrl-A` 后再按 `x` 退出 QEMU。
+shell 内建 `cd`，默认通过 `PATH=/bin` 或相对/绝对路径执行前台命令，支持一条连接两个命令的管道，以及 `<` 和 `>` 重定向。`/tmp` 中的文件只保留到本次运行结束，`/disk` 是只读 ext2。按 `Ctrl-A` 后再按 `x` 退出 QEMU。
 
 | 命令 | 说明 |
 |---|---|
@@ -58,9 +59,9 @@ shell 通过绝对路径执行前台命令，支持一条连接两个命令的�
 
 ## 测试
 
-`make test` 先检查默认和显式架构选择、测试对象隔离及未知架构报错，再用同一个自测内核分别启动两张 ext2 测试盘。两轮都应报告 `588/588 passed, all OK`，并分别回收磁盘子程序的退出码 42 和 73。集成测试还会检查串口行编辑、Ctrl-D、长命令行、前台进程、管道、文件重定向和错误恢复。命令返回 0 表示完整回归通过。
+`make test` 先检查默认和显式架构选择、测试对象隔离及未知架构报错，再用同一个自测内核分别启动两张 ext2 测试盘。两轮都应报告 `622/622 passed, all OK`，并分别回收磁盘子程序的退出码 42 和 73。集成测试还会检查串口行编辑、Ctrl-D、长命令行、`cd`/`pwd`/`ls`、经 `PATH` 查找命令与相对路径执行、前台进程、管道、文件重定向和错误恢复。命令返回 0 表示完整回归通过。
 
-RISC-V 配置从 `arch/riscv/tests/` 选择 Sv39 测试和四个汇编探针。内核依次执行启动自测、rootfs 自测和开中断后的运行时自测。v1.2 在 v1.0 基线上扩充了 Sv39 解除映射、VMA 拆分、用户态 `mmap`/堆分配和长命令行检查，两轮均通过 22 组、588 项内核自测。[v1.0 基线](docs/BASELINE-v1.0.md)
+RISC-V 配置从 `arch/riscv/tests/` 选择 Sv39 测试和四个汇编探针。内核依次执行启动自测、rootfs 自测和开中断后的运行时自测。v1.3 在 v1.2 基线上扩充了 `dentry`/`vfsmount` 路径解析、工作目录切换、跨块目录 `getdents64` 分批遍历、libc 目录与 `execvp` 接口以及 shell 目录导航检查，两轮均通过 22 组、622 项内核自测。[v1.0 基线](docs/BASELINE-v1.0.md)
 
 ## 目录结构
 
@@ -73,13 +74,13 @@ arch/riscv/            架构相关代码
 include/minux/         内核通用头文件（types.h、string.h ...）
 block/                 只读扇区接口和固定容量缓存
 drivers/virtio/        virtio-mmio 传输与 virtio-blk 读请求
-fs/                    VFS 路径查找、fd 表、可写 ramfs、只读 ext2、newc 归档解析、控制台设备和管道
+fs/                    VFS 路径与挂载、目录遍历、fd 表、可写 ramfs、只读 ext2、newc 归档、控制台和管道
 init/                  通用初始化（start_kernel）
 kernel/                核心子系统（printk、panic、任务与调度）
 lib/                   通用库函数（string、vsprintf）
 mm/                    启动内存表、buddy、slab、虚拟地址空间管理
-user/                  /init、hello、echo、cat、sh（启动归档）和 /disk/bin/child（ext2）
-  libc/                用户态头文件、启动入口、系统调用封装、errno 和堆分配器
+user/                  /init、hello、echo、cat、pwd、ls、sh（启动归档）和 /disk/bin/child（ext2）
+  libc/                用户态头文件、启动入口、系统调用封装、errno、堆分配器、环境与目录接口
 tests/                 内核自测和 QEMU 串口集成测试
 docs/                  文件系统、内存管理、调度、FDT、异常与中断设计文档及路线图
 ```
