@@ -1,7 +1,9 @@
 #ifndef _MINUX_FS_H
 #define _MINUX_FS_H
 
+#include <minux/dirent.h>
 #include <minux/list.h>
+#include <minux/stat.h>
 #include <minux/types.h>
 #include <minux/spinlock.h>
 
@@ -9,6 +11,12 @@
 #define VFS_PATH_MAX 128
 
 struct file;
+struct dir_context {
+	size_t pos;
+	bool (*actor)(struct dir_context *ctx, const char *name, size_t len,
+		      size_t next_pos, u64 ino, unsigned char type);
+};
+
 /* 流设备和管道直接与用户缓冲区传输，不使用普通文件的位置锁。 */
 struct stream_operations {
 	ssize_t (*read)(struct file *file, uintptr_t buf, size_t count);
@@ -19,10 +27,13 @@ struct stream_operations {
 /* 只描述文件本身；名字与层次关系由 dentry 表达。 */
 struct inode {
 	const struct stream_operations *stream;
+	u64 ino;
+	unsigned int mode;
 	size_t size;
-	/* 目录提供 lookup，普通文件提供 read。节点在挂载期间保持有效。 */
+	/* 目录提供 lookup 和 iterate，普通文件提供 read。节点在挂载期间保持有效。 */
 	int (*lookup)(const struct inode *dir, const char *name, size_t len,
 		      struct inode **out);
+	int (*iterate)(const struct inode *dir, struct dir_context *ctx);
 	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out);
 	void (*truncate)(struct inode *node);
 	ssize_t (*write)(struct inode *node, size_t offset, const void *buf, size_t count);
@@ -109,6 +120,8 @@ int user_path_at(int dirfd, uintptr_t u_path, int flags, struct path *out);
 /* 按给定的起点和根打开文件或只读目录（支持 O_DIRECTORY），成功时初始化 *out。 */
 int vfs_open_path(const struct path *start, const struct path *root, const char *path,
 		  int flags, struct file *out);
+/* 从 ctx->pos 开始枚举已打开的目录，挂载点子项统一报告为 DT_DIR。 */
+int vfs_iterate(struct file *file, struct dir_context *ctx);
 
 /*
  * 兼容接口：只接受绝对路径。root 是当前根 inode 时使用常驻名字空间；

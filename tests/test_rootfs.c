@@ -1,4 +1,5 @@
 #include <minux/buddy.h>
+#include <minux/container_of.h>
 #include <minux/errno.h>
 #include <minux/fcntl.h>
 #include <minux/page.h>
@@ -7,6 +8,120 @@
 #include <minux/sprintf.h>
 #include <minux/string.h>
 #include "test.h"
+
+struct recorded_entry {
+	char name[16];
+	u64 ino;
+	unsigned char type;
+};
+
+struct collect_state {
+	struct dir_context ctx;
+	struct recorded_entry entries[16];
+	size_t count;
+	size_t stop_at;
+};
+
+static bool collect_actor(struct dir_context *ctx, const char *name, size_t len,
+			  size_t next_pos, u64 ino, unsigned char type)
+{
+	struct collect_state *st = container_of(ctx, struct collect_state, ctx);
+
+	(void)next_pos;
+	if (st->count >= st->stop_at || st->count >= sizeof(st->entries) / sizeof(st->entries[0]) ||
+	    len >= sizeof(st->entries[0].name))
+		return false;
+	memcpy(st->entries[st->count].name, name, len);
+	st->entries[st->count].name[len] = '\0';
+	st->entries[st->count].ino = ino;
+	st->entries[st->count].type = type;
+	st->count++;
+	return true;
+}
+
+static bool same_entries(const struct collect_state *a, const struct collect_state *b)
+{
+	if (a->count != b->count)
+		return false;
+	for (size_t i = 0; i < a->count; i++) {
+		if (a->entries[i].ino != b->entries[i].ino ||
+		    a->entries[i].type != b->entries[i].type ||
+		    strcmp(a->entries[i].name, b->entries[i].name))
+			return false;
+	}
+	return true;
+}
+
+static const struct recorded_entry *find_recorded(const struct collect_state *st, const char *name)
+{
+	for (size_t i = 0; i < st->count; i++)
+		if (!strcmp(st->entries[i].name, name))
+			return &st->entries[i];
+	return NULL;
+}
+
+static void test_iterate_rootfs(void)
+{
+	struct file dir, dev_dir, reg, tty;
+	struct inode *init_inode, *tty_inode;
+	struct collect_state all = { .ctx = { .actor = collect_actor }, .stop_at = 16 };
+	struct collect_state batched = { .ctx = { .actor = collect_actor } };
+	struct collect_state dev_entries = { .ctx = { .actor = collect_actor }, .stop_at = 8 };
+	size_t cursor = 0;
+
+	check(!vfs_open_path(&vfs_root, &vfs_root, "/init", O_RDONLY, &reg) &&
+	      !vfs_open_path(&vfs_root, &vfs_root, "/dev/console", O_RDONLY, &tty) &&
+	      vfs_iterate(&reg, &all.ctx) == -ENOTDIR &&
+	      vfs_iterate(&tty, &all.ctx) == -ENOTDIR,
+	      "vfs: iterate rejects regular files and character devices with ENOTDIR");
+
+	if (vfs_open_path(&vfs_root, &vfs_root, "/", O_RDONLY | O_DIRECTORY, &dir)) {
+		check(false, "ramfs: open root directory for iteration");
+		return;
+	}
+	check(!vfs_iterate(&dir, &all.ctx) && all.count >= 6 &&
+	      !strcmp(all.entries[0].name, ".") && all.entries[0].type == DT_DIR &&
+	      all.entries[0].ino == root_inode->ino &&
+	      !strcmp(all.entries[1].name, "..") && all.entries[1].type == DT_DIR &&
+	      all.entries[1].ino == root_inode->ino,
+	      "ramfs: synthesize . and .. ahead of children");
+	const struct recorded_entry *disk_ent = find_recorded(&all, "disk");
+	const struct recorded_entry *init_ent = find_recorded(&all, "init");
+	check(disk_ent && disk_ent->type == DT_DIR && disk_ent->ino != 0 &&
+	      init_ent && init_ent->type == DT_REG &&
+	      !vfs_lookup(root_inode, "/init", &init_inode) &&
+	      S_ISREG(init_inode->mode) && init_ent->ino == init_inode->ino,
+	      "ramfs: report mountpoint as directory and match regular file ino");
+
+	for (unsigned int guard = 0; guard < 20; guard++) {
+		size_t before_count = batched.count;
+
+		batched.ctx.pos = cursor;
+		batched.stop_at = before_count + 1;
+		if (vfs_iterate(&dir, &batched.ctx)) {
+			batched.count = 0;
+			break;
+		}
+		cursor = batched.ctx.pos;
+		if (batched.count == before_count)
+			break;
+	}
+	size_t eof_before = batched.count;
+	batched.ctx.pos = cursor;
+	batched.stop_at = eof_before + 1;
+	check(same_entries(&all, &batched) &&
+	      !vfs_iterate(&dir, &batched.ctx) && batched.count == eof_before,
+	      "ramfs: single-entry batched iteration matches full listing and stops at EOF");
+
+	check(!vfs_open_path(&vfs_root, &vfs_root, "/dev", O_RDONLY | O_DIRECTORY, &dev_dir) &&
+	      !vfs_iterate(&dev_dir, &dev_entries.ctx) &&
+	      !vfs_lookup(root_inode, "/dev/console", &tty_inode) &&
+	      S_ISCHR(tty_inode->mode) &&
+	      find_recorded(&dev_entries, "console") &&
+	      find_recorded(&dev_entries, "console")->type == DT_CHR &&
+	      find_recorded(&dev_entries, "console")->ino == tty_inode->ino,
+	      "ramfs: report stream device entries as DT_CHR");
+}
 
 static void test_path_objects(void)
 {
@@ -133,6 +248,7 @@ void test_rootfs(void)
 	check(vfs_read_at(&file, 0, buf, 2) == 2 && !memcmp(buf, "\177E", 2),
 	      "ramfs: reads use the supplied offset");
 	test_path_objects();
+	test_iterate_rootfs();
 }
 
 /* 小型独立样本可精确截断在头、名字、数据或对齐区。 */
@@ -205,6 +321,24 @@ static void test_writable_tree(struct inode *root)
 		      vfs_write_at(&other, 0, "n", 1) == 1 &&
 		      vfs_read_at(&reader, 0, buf, 1) == 1 && buf[0] == 'n',
 		      "ramfs: created inode owns its name and remains visible across opens");
+	}
+
+	struct path priv_root;
+	if (!vfs_mount_root(root, NULL, &priv_root)) {
+		struct file dir, tail_file;
+		struct collect_state mid = { .ctx = { .actor = collect_actor }, .stop_at = 2 };
+
+		check(!vfs_open_path(&priv_root, &priv_root, "/d", O_RDONLY | O_DIRECTORY, &dir) &&
+		      !vfs_iterate(&dir, &mid.ctx) && mid.count == 2 && mid.ctx.pos == 2 &&
+		      !vfs_open_path(&priv_root, &priv_root, "/d/tail",
+				     O_CREAT | O_EXCL | O_RDWR, &tail_file) &&
+		      !(mid.stop_at = 8, vfs_iterate(&dir, &mid.ctx)) &&
+		      mid.count == 5 &&
+		      !strcmp(mid.entries[2].name, "f") &&
+		      !strcmp(mid.entries[3].name, "new") &&
+		      !strcmp(mid.entries[4].name, "tail"),
+		      "ramfs: tail insertion keeps cursor stable when creating files mid-iteration");
+		vfs_umount_tree(priv_root.mnt);
 	}
 }
 

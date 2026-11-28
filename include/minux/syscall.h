@@ -15,6 +15,7 @@ long sys_chdir(uintptr_t pathname);
 long sys_fchdir(int fd);
 long sys_openat(int dirfd, uintptr_t pathname, int flags, unsigned int mode);
 long sys_pipe2(uintptr_t pipefd, int flags);
+long sys_getdents64(int fd, uintptr_t dirent, size_t count);
 long sys_read(int fd, uintptr_t buf, size_t count);
 long sys_write(int fd, uintptr_t buf, size_t count);
 long sys_close(int fd);

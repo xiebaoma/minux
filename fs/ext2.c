@@ -139,35 +139,94 @@ static ssize_t ext2_read(const struct inode *inode, size_t offset, void *buf, si
 
 static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out);
 
-static int ext2_lookup(const struct inode *inode, const char *name, size_t len, struct inode **out)
+static unsigned char ext2_dt(u8 ft)
+{
+	static const unsigned char map[] = {
+		[1] = DT_REG,
+		[2] = DT_DIR,
+		[3] = DT_CHR,
+		[4] = DT_BLK,
+		[5] = DT_FIFO,
+		[6] = DT_SOCK,
+		[7] = DT_LNK,
+	};
+
+	return ft < sizeof(map) ? map[ft] : DT_UNKNOWN;
+}
+
+struct ext2_dirent {
+	u32 ino;
+	u16 rec_len;
+	u16 name_len;
+	unsigned char type;
+	char name[255];
+};
+
+/* 跳过已删除的空槽，停在下一条有效目录项起点；到达末尾返回 0，找到返回 1。 */
+static int next_dirent(const struct inode *inode, size_t *pos, struct ext2_dirent *out)
 {
 	struct ext2_node *dir = container_of(inode, struct ext2_node, inode);
 	struct ext2_fs *fs = dir->fs;
 
-	for (size_t pos = 0; pos < inode->size;) {
-		u8 header[8], entry_name[255];
-		size_t left = fs->block_size - pos % fs->block_size;
-		if (left < sizeof(header) || inode->size - pos < sizeof(header))
+	while (*pos < inode->size) {
+		u8 header[8];
+		size_t left = fs->block_size - *pos % fs->block_size;
+
+		if (left < sizeof(header) || inode->size - *pos < sizeof(header))
 			return -EIO;
-		ssize_t n = ext2_read(inode, pos, header, sizeof(header));
+		ssize_t n = ext2_read(inode, *pos, header, sizeof(header));
 		if (n != sizeof(header))
 			return n < 0 ? (int)n : -EIO;
 		u32 ino = get32(header);
 		u16 rec = get16(header + 4);
 		u16 namesize = fs->filetype ? header[6] : get16(header + 6);
-		if (rec < sizeof(header) || (rec & 3) || rec > left || rec > inode->size - pos ||
-		    namesize > sizeof(entry_name) || namesize > rec - sizeof(header) || ino > fs->inodes)
+		if (rec < sizeof(header) || (rec & 3) || rec > left || rec > inode->size - *pos ||
+		    namesize > sizeof(out->name) || namesize > rec - sizeof(header) ||
+		    ino > fs->inodes || (ino && !namesize))
 			return -EIO;
-		if (ino && namesize == len) {
-			n = ext2_read(inode, pos + sizeof(header), entry_name, len);
-			if (n != (ssize_t)len)
-				return n < 0 ? (int)n : -EIO;
-			if (!memcmp(name, entry_name, len))
-				return load_inode(fs, ino, out);
+		if (!ino) {
+			*pos += rec;
+			continue;
 		}
-		pos += rec;
+		n = ext2_read(inode, *pos + sizeof(header), out->name, namesize);
+		if (n != (ssize_t)namesize)
+			return n < 0 ? (int)n : -EIO;
+		out->ino = ino;
+		out->rec_len = rec;
+		out->name_len = namesize;
+		out->type = fs->filetype ? ext2_dt(header[7]) : DT_UNKNOWN;
+		return 1;
 	}
-	return -ENOENT;
+	return 0;
+}
+
+static int ext2_lookup(const struct inode *inode, const char *name, size_t len, struct inode **out)
+{
+	struct ext2_node *dir = container_of(inode, struct ext2_node, inode);
+	struct ext2_dirent de;
+	size_t pos = 0;
+	int rc;
+
+	while ((rc = next_dirent(inode, &pos, &de)) > 0) {
+		if (de.name_len == len && !memcmp(name, de.name, len))
+			return load_inode(dir->fs, de.ino, out);
+		pos += de.rec_len;
+	}
+	return rc < 0 ? rc : -ENOENT;
+}
+
+static int ext2_iterate(const struct inode *inode, struct dir_context *ctx)
+{
+	struct ext2_dirent de;
+	int rc;
+
+	while ((rc = next_dirent(inode, &ctx->pos, &de)) > 0) {
+		if (!ctx->actor(ctx, de.name, de.name_len, ctx->pos + de.rec_len,
+				de.ino, de.type))
+			return 0;
+		ctx->pos += de.rec_len;
+	}
+	return rc;
 }
 
 static int read_inode(struct ext2_fs *fs, u32 ino, u8 raw[128])
@@ -204,7 +263,8 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 	int err = read_inode(fs, ino, raw);
 	if (err)
 		return err;
-	u16 type = get16(raw + I_MODE) & TYPE_MASK;
+	u16 mode = get16(raw + I_MODE);
+	u16 type = mode & TYPE_MASK;
 	u32 size = get32(raw + I_SIZE);
 	if (type != TYPE_DIR && type != TYPE_REG)
 		return -ENOTSUP;
@@ -220,11 +280,15 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 		return -ENOMEM;
 	node->ino = ino;
 	node->fs = fs;
+	node->inode.ino = ino;
+	node->inode.mode = mode;
 	node->inode.size = size;
-	if (type == TYPE_DIR)
+	if (type == TYPE_DIR) {
 		node->inode.lookup = ext2_lookup;
-	else
+		node->inode.iterate = ext2_iterate;
+	} else {
 		node->inode.read = ext2_read;
+	}
 	for (unsigned int i = 0; i <= EXT2_DIRECT_BLOCKS; i++)
 		node->block[i] = get32(raw + I_BLOCK + i * 4);
 	node->next = fs->nodes;

@@ -12,8 +12,6 @@
 #include "user_wait_probe.h"
 
 #define WAIT_PROBE_CODE      0x10000UL
-#define WAIT_PROBE_STACK     (WAIT_PROBE_CODE + PAGE_SIZE)
-#define WAIT_PROBE_STACK_TOP (WAIT_PROBE_STACK + PAGE_SIZE)
 
 extern const char wait_probe_start[], wait_probe_end[];
 extern const char wait_probe_parent_first[], wait_probe_child_first[];
@@ -25,6 +23,7 @@ extern const char wait_probe_commands[];
 extern const char wait_probe_tty[];
 extern const char wait_probe_mmap[];
 extern const char wait_probe_cwd[];
+extern const char wait_probe_getdents[];
 
 _Static_assert(WAIT_PROBE_PAGE_BYTES == PAGE_SIZE, "wait probe page size mismatch");
 
@@ -38,22 +37,29 @@ static struct {
 static struct task_struct *create_wait_probe(const char *entry)
 {
 	const size_t code_size = (uintptr_t)wait_probe_end - (uintptr_t)wait_probe_start;
+	const uintptr_t code_end = WAIT_PROBE_CODE + pfn_up(code_size) * PAGE_SIZE;
+	const uintptr_t stack_top = code_end + PAGE_SIZE;
 	const uintptr_t pc = WAIT_PROBE_CODE + ((uintptr_t)entry - (uintptr_t)wait_probe_start);
 	struct mm_struct *mm = mm_alloc();
 	struct task_struct *task;
-	struct page *code;
 
 	if (!mm)
 		return NULL;
-	if (code_size > PAGE_SIZE ||
-	    !mm_add_vma(mm, WAIT_PROBE_CODE, WAIT_PROBE_STACK, VM_READ | VM_EXEC) ||
-	    !mm_add_vma(mm, WAIT_PROBE_STACK, WAIT_PROBE_STACK_TOP, VM_READ | VM_WRITE))
+	if (!code_size ||
+	    !mm_add_vma(mm, WAIT_PROBE_CODE, code_end, VM_READ | VM_EXEC) ||
+	    !mm_add_vma(mm, code_end, stack_top, VM_READ | VM_WRITE))
 		goto fail;
-	code = mm_populate_page(mm, WAIT_PROBE_CODE);
-	if (!code || !mm_populate_page(mm, WAIT_PROBE_STACK))
+	for (size_t off = 0; off < code_size; off += PAGE_SIZE) {
+		struct page *code = mm_populate_page(mm, WAIT_PROBE_CODE + off);
+		size_t chunk = code_size - off < PAGE_SIZE ? code_size - off : PAGE_SIZE;
+
+		if (!code)
+			goto fail;
+		memcpy(page_address(code), wait_probe_start + off, chunk);
+	}
+	if (!mm_populate_page(mm, code_end))
 		goto fail;
-	memcpy(page_address(code), wait_probe_start, code_size);
-	task = task_create_user(mm, pc, WAIT_PROBE_STACK_TOP);
+	task = task_create_user(mm, pc, stack_top);
 	if (task)
 		return task;
 fail:
@@ -160,6 +166,8 @@ void test_user_wait(void)
 		  "mmap: raw/libc errno, COW across fork, VMA split SIGSEGV, heap churn and page reclaim" },
 		{ wait_probe_cwd, 0, 0, 0,
 		  "cwd: chdir, fchdir, getcwd, dirfd openat, fork cwd isolation and relative execve" },
+		{ wait_probe_getdents, 0, 0, 0,
+		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
 		{ wait_probe_parent_first, 1, 0, 0,
 		  "wait4: parent blocks before child exits and wakes with its PID and status" },
 		{ wait_probe_child_first, 0, 3, 0,
@@ -180,7 +188,7 @@ void test_user_wait(void)
 		/* 写文件的探针使用独立挂载，卸载后仍可精确核对页数。 */
 		if (cases[i].entry == wait_probe_exec || cases[i].entry == wait_probe_files ||
 		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
-		    cases[i].entry == wait_probe_cwd) {
+		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents) {
 			int err = rootfs_init(boot_disk);
 			check(!err, "mount private ramfs for the user file probe");
 			if (err)

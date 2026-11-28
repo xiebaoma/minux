@@ -1,5 +1,6 @@
 #include <minux/block.h>
 #include <minux/buddy.h>
+#include <minux/container_of.h>
 #include <minux/errno.h>
 #include <minux/ext2.h>
 #include <minux/fcntl.h>
@@ -46,17 +47,61 @@ static int faulty_read(struct block_device *dev, u64 sector, void *dst)
 	return 0;
 }
 
+static bool noop_actor(struct dir_context *ctx, const char *name, size_t len,
+		       size_t next_pos, u64 ino, unsigned char type)
+{
+	(void)ctx;
+	(void)name;
+	(void)len;
+	(void)next_pos;
+	(void)ino;
+	(void)type;
+	return true;
+}
+
+struct ext2_ent {
+	char name[16];
+	u64 ino;
+	unsigned char type;
+};
+
+struct ext2_collect {
+	struct dir_context ctx;
+	struct ext2_ent entries[8];
+	size_t count;
+	size_t stop_at;
+};
+
+static bool ext2_collect_actor(struct dir_context *ctx, const char *name, size_t len,
+			       size_t next_pos, u64 ino, unsigned char type)
+{
+	struct ext2_collect *st = container_of(ctx, struct ext2_collect, ctx);
+
+	(void)next_pos;
+	if (st->count >= st->stop_at || st->count >= sizeof(st->entries) / sizeof(st->entries[0]) ||
+	    len >= sizeof(st->entries[0].name))
+		return false;
+	memcpy(st->entries[st->count].name, name, len);
+	st->entries[st->count].name[len] = '\0';
+	st->entries[st->count].ino = ino;
+	st->entries[st->count].type = type;
+	st->count++;
+	return true;
+}
+
 static void test_bad_metadata(void)
 {
 	for (fault = BAD_MAGIC; fault <= BAD_DIRENT; fault++) {
 		struct inode *root = NULL, *bin;
+		struct dir_context ctx = { .actor = noop_actor };
 		u64 before = buddy_free_pages();
 		memset(&overlay, 0, sizeof(overlay));
 		overlay.read_sector = faulty_read;
 		overlay.sectors = boot_disk->sectors;
 		int err = ext2_mount(&overlay, &root);
 		if (fault == BAD_DIRENT)
-			check(!err && vfs_lookup(root, "/bin", &bin) == -EIO,
+			check(!err && vfs_lookup(root, "/bin", &bin) == -EIO &&
+			      root->iterate(root, &ctx) == -EIO,
 			      "ext2: reject zero-length directory entry");
 		else
 			check(err == (fault == BAD_MAGIC ? -EINVAL : -ENOTSUP) && !root,
@@ -90,5 +135,48 @@ void test_ext2(void)
 	      "ext2: directory semantics and .. across the mount");
 	check(vfs_open(root_inode, "/bin/child", &f) == -ENOENT &&
 	      !vfs_open(root_inode, "/disk/bin/child", &f), "ext2: executable exists only on disk");
+
+	struct file disk_dir, bin_dir;
+	struct ext2_collect full = { .ctx = { .actor = ext2_collect_actor }, .stop_at = 8 };
+	struct ext2_collect step = { .ctx = { .actor = ext2_collect_actor } };
+	struct ext2_collect bin_list = { .ctx = { .actor = ext2_collect_actor }, .stop_at = 8 };
+	size_t pos = 0;
+	bool match = false;
+	if (!vfs_open_path(&vfs_root, &vfs_root, "/disk", O_RDONLY | O_DIRECTORY, &disk_dir)) {
+		if (!vfs_iterate(&disk_dir, &full.ctx)) {
+			for (unsigned int guard = 0; guard < 16; guard++) {
+				size_t prev = step.count;
+
+				step.ctx.pos = pos;
+				step.stop_at = prev + 1;
+				if (vfs_iterate(&disk_dir, &step.ctx))
+					break;
+				pos = step.ctx.pos;
+				if (step.count == prev)
+					break;
+			}
+			match = full.count == step.count && full.count >= 4;
+			for (size_t i = 0; match && i < full.count; i++)
+				match = full.entries[i].ino == step.entries[i].ino &&
+					full.entries[i].type == step.entries[i].type &&
+					!strcmp(full.entries[i].name, step.entries[i].name);
+		}
+	}
+	step.ctx.pos = pos;
+	step.stop_at = step.count + 1;
+	check(match && S_ISDIR(disk_dir.inode->mode) && disk_dir.inode->ino == 2 &&
+	      !strcmp(full.entries[0].name, ".") && full.entries[0].ino == 2 &&
+	      full.entries[0].type == DT_DIR &&
+	      !strcmp(full.entries[1].name, "..") && full.entries[1].ino == 2 &&
+	      full.entries[1].type == DT_DIR &&
+	      !vfs_iterate(&disk_dir, &step.ctx) && step.count == full.count,
+	      "ext2: batched directory iteration matches full listing and ends at EOF");
+	check(!vfs_open_path(&vfs_root, &vfs_root, "/disk/bin", O_RDONLY | O_DIRECTORY, &bin_dir) &&
+	      !vfs_iterate(&bin_dir, &bin_list.ctx) && bin_list.count == 3 &&
+	      !strcmp(bin_list.entries[2].name, "child") &&
+	      bin_list.entries[2].type == DT_REG &&
+	      bin_list.entries[2].ino == f.inode->ino && S_ISREG(f.inode->mode),
+	      "ext2: report directory and regular file ino and d_type");
+
 	test_bad_metadata();
 }
