@@ -60,14 +60,14 @@ static bool noop_actor(struct dir_context *ctx, const char *name, size_t len,
 }
 
 struct ext2_ent {
-	char name[16];
+	char name[32];
 	u64 ino;
 	unsigned char type;
 };
 
 struct ext2_collect {
 	struct dir_context ctx;
-	struct ext2_ent entries[8];
+	struct ext2_ent entries[40];
 	size_t count;
 	size_t stop_at;
 };
@@ -177,6 +177,41 @@ void test_ext2(void)
 	      bin_list.entries[2].type == DT_REG &&
 	      bin_list.entries[2].ino == f.inode->ino && S_ISREG(f.inode->mode),
 	      "ext2: report directory and regular file ino and d_type");
+
+	struct file many_dir;
+	struct inode *first_many, *last_many;
+	struct ext2_collect many_full = { .ctx = { .actor = ext2_collect_actor }, .stop_at = 40 };
+	struct ext2_collect many_step = { .ctx = { .actor = ext2_collect_actor } };
+	size_t many_pos = 0;
+	bool many_ok = false;
+	if (!vfs_open_path(&vfs_root, &vfs_root, "/disk/share/many", O_RDONLY | O_DIRECTORY, &many_dir) &&
+	    !vfs_iterate(&many_dir, &many_full.ctx)) {
+		for (unsigned int guard = 0; guard < 44; guard++) {
+			size_t prev = many_step.count;
+
+			many_step.ctx.pos = many_pos;
+			many_step.stop_at = prev + 1;
+			if (vfs_iterate(&many_dir, &many_step.ctx))
+				break;
+			many_pos = many_step.ctx.pos;
+			if (many_step.count == prev)
+				break;
+		}
+		many_ok = many_dir.inode->size >= 2048 &&
+			  many_full.count == 38 && many_step.count == 38;
+		for (size_t i = 0; many_ok && i < many_full.count; i++)
+			many_ok = many_full.entries[i].ino == many_step.entries[i].ino &&
+				  many_full.entries[i].type == many_step.entries[i].type &&
+				  !strcmp(many_full.entries[i].name, many_step.entries[i].name);
+	}
+	check(many_ok &&
+	      !vfs_lookup(root_inode, "/disk/share/many/entry-00-multi-block-dir", &first_many) &&
+	      !vfs_lookup(root_inode, "/disk/share/many/entry-35-multi-block-dir", &last_many) &&
+	      !strcmp(many_full.entries[2].name, "entry-00-multi-block-dir") &&
+	      many_full.entries[2].ino == first_many->ino &&
+	      !strcmp(many_full.entries[37].name, "entry-35-multi-block-dir") &&
+	      many_full.entries[37].ino == last_many->ino,
+	      "ext2: iterate and lookup across a multi-block directory");
 
 	test_bad_metadata();
 }

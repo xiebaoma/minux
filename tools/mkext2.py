@@ -9,6 +9,7 @@ import tempfile
 
 UUID = "6d696e75-7800-4000-8000-000000000007"
 STAMP = "1700000000"
+MANY_COUNT = 36
 
 
 def tool(name):
@@ -21,6 +22,15 @@ def tool(name):
         if path.is_file():
             return str(path)
     raise SystemExit(f"{name} is required; install e2fsprogs")
+
+
+def normalize_inode(commands, name, mode=None):
+    if mode is not None:
+        commands.append(f"set_inode_field {name} mode {mode}")
+    for field in ("uid", "gid"):
+        commands.append(f"set_inode_field {name} {field} 0")
+    for field in ("ctime", "atime", "mtime"):
+        commands.append(f"set_inode_field {name} {field} @{STAMP}")
 
 
 def build(output, child, tail):
@@ -36,15 +46,17 @@ def build(output, child, tail):
         shutil.copyfile(child, work / "child")
         (work / "pattern").write_bytes(bytes((i * 17 + i // 1024) & 255
                                              for i in range(17 * 1024 + 37)))
-        commands = ["mkdir bin", "mkdir share", "mkdir share/probe",
-                    "write child bin/child", "write pattern share/probe/pattern",
-                    "set_inode_field bin/child mode 0100755",
-                    "set_inode_field share/probe/pattern mode 0100644"]
-        for name in ("bin/child", "share/probe/pattern"):
-            for field in ("uid", "gid"):
-                commands.append(f"set_inode_field {name} {field} 0")
-            for field in ("ctime", "atime", "mtime"):
-                commands.append(f"set_inode_field {name} {field} @{STAMP}")
+        (work / "empty").write_bytes(b"")
+        commands = ["mkdir bin", "mkdir share", "mkdir share/probe", "mkdir share/many",
+                    "write child bin/child", "write pattern share/probe/pattern"]
+        for directory in ("bin", "share", "share/probe", "share/many"):
+            normalize_inode(commands, directory)
+        normalize_inode(commands, "bin/child", "0100755")
+        normalize_inode(commands, "share/probe/pattern", "0100644")
+        for i in range(MANY_COUNT):
+            entry = f"share/many/entry-{i:02d}-multi-block-dir"
+            commands.append(f"write empty {entry}")
+            normalize_inode(commands, entry, "0100644")
         commands.extend(["dump bin/child check-child", "dump share/probe/pattern check-pattern"])
         subprocess.run([tool("debugfs"), "-w", "-f", "-", str(image)], cwd=work,
                        input="\n".join(commands) + "\n", text=True, env=env, check=True)

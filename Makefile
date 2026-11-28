@@ -99,7 +99,7 @@ USER_COMMANDS := hello echo cat pwd ls sh
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
 ROOT_DIRS := bin tmp dev disk
 ifeq ($(TEST),1)
-ROOT_FILES += test/truncated test/pipes test/commands test/mmap
+ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs
 ROOT_DIRS += test
 endif
 
@@ -111,7 +111,8 @@ USER_LIBDIR := $(BUILD)/user/libc
 USER_CRT := $(BUILD)/$(ARCH_CRT_SRC:.S=.o)
 USER_SYSCALLS := $(BUILD)/$(ARCH_SYSCALLS_SRC:.S=.o)
 USER_OBJS := $(addprefix $(BUILD)/user/,$(addsuffix .o,$(USER_COMMANDS)))
-USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
+USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o \
+                       $(BUILD)/tests/user/dirs.o
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
              $(USER_LIBDIR)/string.o $(USER_LIBDIR)/malloc.o \
              $(USER_LIBDIR)/env.o $(USER_LIBDIR)/dirent.o
@@ -127,7 +128,7 @@ $(ROOTDIR)/bin/%: $(BUILD)/user/%.o $(USER_CRT) $(USER_LIBDIR)/libc.a $(USER_LDS
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(USER_CRT) $< $(USER_LIBDIR)/libc.a
 
-$(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap: $(ROOTDIR)/test/%: $(BUILD)/tests/user/%.o $(USER_CRT) $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+$(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs: $(ROOTDIR)/test/%: $(BUILD)/tests/user/%.o $(USER_CRT) $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(USER_CRT) $< $(USER_LIBDIR)/libc.a
 
