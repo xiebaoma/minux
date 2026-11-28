@@ -137,7 +137,7 @@ static ssize_t ext2_read(const struct inode *inode, size_t offset, void *buf, si
 	return done;
 }
 
-static int load_inode(struct ext2_fs *fs, u32 ino, struct inode *parent, struct inode **out);
+static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out);
 
 static int ext2_lookup(const struct inode *inode, const char *name, size_t len, struct inode **out)
 {
@@ -163,7 +163,7 @@ static int ext2_lookup(const struct inode *inode, const char *name, size_t len, 
 			if (n != (ssize_t)len)
 				return n < 0 ? (int)n : -EIO;
 			if (!memcmp(name, entry_name, len))
-				return load_inode(fs, ino, &dir->inode, out);
+				return load_inode(fs, ino, out);
 		}
 		pos += rec;
 	}
@@ -191,14 +191,12 @@ static int read_inode(struct ext2_fs *fs, u32 ino, u8 raw[128])
 			  raw, 128);
 }
 
-static int load_inode(struct ext2_fs *fs, u32 ino, struct inode *parent, struct inode **out)
+static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 {
 	u8 raw[128];
 
 	for (struct ext2_node *n = fs->nodes; n; n = n->next) {
 		if (n->ino == ino) {
-			if (n->inode.lookup && parent != n->inode.parent)
-				return -EIO;
 			*out = &n->inode;
 			return 0;
 		}
@@ -222,7 +220,6 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode *parent, struct 
 		return -ENOMEM;
 	node->ino = ino;
 	node->fs = fs;
-	node->inode.parent = parent;
 	node->inode.size = size;
 	if (type == TYPE_DIR)
 		node->inode.lookup = ext2_lookup;
@@ -294,7 +291,7 @@ int ext2_mount(struct block_device *dev, struct inode **out)
 	fs->dev = dev;
 	int err = superblock(fs);
 	if (!err)
-		err = load_inode(fs, EXT2_ROOT_INO, NULL, &root);
+		err = load_inode(fs, EXT2_ROOT_INO, &root);
 	if (!err && !root->lookup)
 		err = -EIO;
 	if (err)
