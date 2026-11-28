@@ -59,10 +59,17 @@ struct path {
 	struct dentry *dentry;
 };
 
+/* 任务持有的根目录与当前工作目录，fork 时按值继承。 */
+struct fs_struct {
+	struct path root;
+	struct path pwd;
+};
+
 /* inode 由挂载持有；fd 表持有打开文件的引用，fork 后共享 pos。 */
 struct file {
 	const struct stream_operations *stream;
 	void *private_data;
+	struct path path;
 	struct inode *inode;
 	size_t pos;
 	unsigned int refs;
@@ -96,6 +103,12 @@ int path_walk(const struct path *start, const struct path *root, const char *pat
 	      struct path *out);
 /* 写出 path 相对 root 的绝对路径，返回不含结尾 NUL 的长度；空间不足返回 -ERANGE。 */
 int vfs_path_name(const struct path *path, const struct path *root, char *buf, size_t size);
+/* 按当前任务的 root/pwd 或 dirfd 解析路径；dirfd 非目录返回 -ENOTDIR，无效返回 -EBADF。 */
+int vfs_path_at(int dirfd, const char *path, int flags, struct path *out);
+int user_path_at(int dirfd, uintptr_t u_path, int flags, struct path *out);
+/* 按给定的起点和根打开文件或只读目录（支持 O_DIRECTORY），成功时初始化 *out。 */
+int vfs_open_path(const struct path *start, const struct path *root, const char *path,
+		  int flags, struct file *out);
 
 /*
  * 兼容接口：只接受绝对路径。root 是当前根 inode 时使用常驻名字空间；

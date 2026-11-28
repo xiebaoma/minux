@@ -95,11 +95,17 @@ static int build_stack(struct exec_image *img, const char *const argv[], const c
 static int prepare_image(const char *path, const char *const argv[], const char *const envp[],
 			 struct exec_image *img)
 {
+	struct path resolved;
+	struct inode *node;
 	struct file file;
-	int err = vfs_open(root_inode, path, &file);
+	int err = vfs_path_at(AT_FDCWD, path, 0, &resolved);
 
 	if (err)
 		return err;
+	node = resolved.dentry->inode;
+	if (node->lookup || node->stream || !node->read)
+		return -EACCES;
+	file = (struct file){ .path = resolved, .inode = node, .access = O_RDONLY, .refs = 1 };
 	err = elf_load(&file, &img->mm, &img->pc);
 	if (err)
 		return err;
@@ -124,7 +130,7 @@ int start_init_process(void)
 		if (err)
 			goto fail;
 	}
-	/* 首次派发前移交 stdin/stdout/stderr，此后沿用普通 fd 生命周期。 */
+	/* 首次派发前移交根目录、当前工作目录与标准流，此后沿用普通生命周期。 */
 	unsigned long irq = arch_local_irq_save();
 	task = task_create_user(img.mm, img.pc, img.sp);
 	if (!task) {
@@ -132,6 +138,7 @@ int start_init_process(void)
 		err = -ENOMEM;
 		goto fail;
 	}
+	task->fs = (struct fs_struct){ .root = vfs_root, .pwd = vfs_root };
 	task->files = files;
 	pr_info("user task %d: start /init\n", task->pid);
 	arch_local_irq_restore(irq);

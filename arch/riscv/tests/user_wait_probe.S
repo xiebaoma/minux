@@ -671,6 +671,183 @@ wait_probe_mmap:
     ld      t0, 0(s1)
     j       .Lfail
 
+    .globl wait_probe_cwd
+wait_probe_cwd:
+    addi    sp, sp, -80
+    li      a0, 0
+    li      a1, 16
+    li      a7, __NR_getcwd
+    ecall
+    expect_result -EFAULT
+    mv      a0, sp
+    li      a1, 1
+    li      a7, __NR_getcwd
+    ecall
+    expect_result -ERANGE
+    mv      a0, sp
+    li      a1, 16
+    li      a7, __NR_getcwd
+    ecall
+    expect_result 2
+    lhu     t0, 0(sp)
+    li      t1, 0x002f
+    bne     t0, t1, .Lfail
+
+    li      a0, 1
+    li      a7, __NR_chdir
+    ecall
+    expect_result -EFAULT
+    la      a0, .Lempty_str
+    li      a7, __NR_chdir
+    ecall
+    expect_result -ENOENT
+    la      a0, .Lmissing
+    li      a7, __NR_chdir
+    ecall
+    expect_result -ENOENT
+    la      a0, .Linit_path
+    li      a7, __NR_chdir
+    ecall
+    expect_result -ENOTDIR
+    la      a0, .Ldisk_bin
+    li      a7, __NR_chdir
+    ecall
+    expect_result 0
+    mv      a0, sp
+    li      a1, 9
+    li      a7, __NR_getcwd
+    ecall
+    expect_result -ERANGE
+    mv      a0, sp
+    li      a1, 10
+    li      a7, __NR_getcwd
+    ecall
+    expect_result 10
+    lbu     t0, 6(sp)
+    li      t1, 'b'
+    bne     t0, t1, .Lfail
+    lbu     t0, 9(sp)
+    bnez    t0, .Lfail
+
+    fd_open .Ldot, O_WRONLY
+    expect_result -EISDIR
+    fd_open .Linit_path, O_RDONLY|O_DIRECTORY
+    expect_result -ENOTDIR
+    fd_open .Ltmp_dir, O_RDONLY|O_CREAT|O_DIRECTORY
+    expect_result -EINVAL
+    fd_open .Ltmp_dir, O_RDONLY|O_DIRECTORY
+    expect_result 0
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 1
+    li      a7, __NR_read
+    ecall
+    expect_result -EISDIR
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 0
+    li      a7, __NR_read
+    ecall
+    expect_result -EISDIR
+    li      a0, 0
+    mv      a1, sp
+    li      a2, 1
+    li      a7, __NR_write
+    ecall
+    expect_result -EBADF
+
+    fd_open .Lrel_name, O_CREAT|O_EXCL|O_RDWR, 0
+    expect_result 1
+    li      a0, 1
+    li      a7, __NR_fchdir
+    ecall
+    expect_result -ENOTDIR
+    li      a0, 9
+    li      a7, __NR_fchdir
+    ecall
+    expect_result -EBADF
+    li      a0, 1
+    li      a7, __NR_close
+    ecall
+    expect_result 0
+    fd_open .Lrel_name, O_RDONLY
+    expect_result -ENOENT
+
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lcwd_child
+    mv      s0, a0
+    wait4   s0, sp
+    bne     a0, s0, .Lfail
+    lw      t0, 0(sp)
+    li      t1, (42 << 8)
+    beq     t0, t1, .Lcwd_reaped
+    li      t1, (73 << 8)
+    bne     t0, t1, .Lfail
+.Lcwd_reaped:
+    mv      a0, sp
+    li      a1, 16
+    li      a7, __NR_getcwd
+    ecall
+    expect_result 10
+    lbu     t0, 6(sp)
+    li      t1, 'b'
+    bne     t0, t1, .Lfail
+    j       .Ldone
+
+.Lcwd_child:
+    mv      a0, sp
+    li      a1, 16
+    li      a7, __NR_getcwd
+    ecall
+    expect_result 10
+    li      a0, 0
+    li      a7, __NR_fchdir
+    ecall
+    expect_result 0
+    mv      a0, sp
+    li      a1, 16
+    li      a7, __NR_getcwd
+    ecall
+    expect_result 5
+    fd_open .Lrel_name, O_RDONLY
+    expect_result 1
+    la      a0, .Ldisk_up
+    li      a7, __NR_chdir
+    ecall
+    expect_result 0
+    mv      a0, sp
+    li      a1, 16
+    li      a7, __NR_getcwd
+    ecall
+    expect_result 2
+    la      a0, .Ldisk_bin
+    li      a7, __NR_chdir
+    ecall
+    expect_result 0
+    la      a0, .Ldot
+    li      a1, 0
+    li      a2, 0
+    li      a7, __NR_execve
+    ecall
+    expect_result -EACCES
+    la      a0, .Lrel_child
+    la      t0, .Larg_42
+    la      t1, .Lenv_minux
+    sd      a0, 32(sp)
+    sd      t0, 40(sp)
+    sd      zero, 48(sp)
+    sd      t1, 56(sp)
+    sd      zero, 64(sp)
+    addi    a1, sp, 32
+    addi    a2, sp, 56
+    li      a7, __NR_execve
+    ecall
+    j       .Lfail
+
 wait_probe_parent_orphans:
     probe_action WAIT_PROBE_SPAWN_EXITED
     blez    a0, .Lfail
@@ -706,4 +883,13 @@ wait_probe_fault:
 .Lempty_stdin: .asciz "/tmp/empty-stdin"
 .Linit_path: .asciz "/init"
 .Lchild_path: .asciz "/disk/bin/child"
+.Ldisk_bin: .asciz "/disk/bin"
+.Ldisk_up: .asciz "/disk/.."
+.Ltmp_dir: .asciz "/tmp"
+.Ldot: .asciz "."
+.Lempty_str: .asciz ""
+.Lrel_name: .asciz "rel"
+.Lrel_child: .asciz "./child"
+.Larg_42: .asciz "42"
+.Lenv_minux: .asciz "MINUX=1"
 wait_probe_end:

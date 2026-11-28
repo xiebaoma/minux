@@ -73,6 +73,21 @@ static void test_path_objects(void)
 	      namebuf[0] == '!' &&
 	      vfs_path_name(&vfs_root, &vfs_root, NULL, 0) == -ERANGE,
 	      "vfs: reject undersized path buffers without clobbering contents");
+
+	struct file dir_file, reg_file;
+	check(!vfs_open_path(&vfs_root, &vfs_root, "/disk/bin", O_RDONLY, &dir_file) &&
+	      dir_file.path.mnt == disk_bin.mnt && dir_file.path.dentry == disk_bin.dentry &&
+	      !vfs_open_path(&disk, &vfs_root, "bin", O_RDONLY | O_DIRECTORY, &dir_file) &&
+	      vfs_read_at(&dir_file, 0, namebuf, 1) == -EISDIR &&
+	      vfs_write_at(&dir_file, 0, "x", 1) == -EBADF &&
+	      vfs_open_path(&vfs_root, &vfs_root, "/disk/bin", O_WRONLY, &dir_file) == -EISDIR &&
+	      vfs_open_path(&vfs_root, &vfs_root, "/tmp", O_RDWR, &dir_file) == -EISDIR &&
+	      vfs_open_path(&vfs_root, &vfs_root, "/tmp", O_RDONLY | O_CREAT, &dir_file) == -EISDIR &&
+	      vfs_open_path(&vfs_root, &vfs_root, "/init", O_RDONLY | O_DIRECTORY, &reg_file) == -ENOTDIR &&
+	      vfs_open_path(&vfs_root, &vfs_root, "/tmp/no-dir", O_RDONLY | O_CREAT | O_DIRECTORY,
+			    &reg_file) == -EINVAL &&
+	      vfs_open_path(&vfs_root, &vfs_root, "/tmp/no-dir", O_RDONLY, &reg_file) == -ENOENT,
+	      "vfs: open directories read-only and enforce O_DIRECTORY and EISDIR");
 }
 
 void test_rootfs(void)
