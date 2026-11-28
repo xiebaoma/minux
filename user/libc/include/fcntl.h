@@ -4,5 +4,6 @@
 #include <minux/fcntl.h>
 
 int open(const char *path, int flags, ...);
+int openat(int dirfd, const char *path, int flags, ...);
 
 #endif

@@ -113,7 +113,8 @@ USER_SYSCALLS := $(BUILD)/$(ARCH_SYSCALLS_SRC:.S=.o)
 USER_OBJS := $(addprefix $(BUILD)/user/,$(addsuffix .o,$(USER_COMMANDS)))
 USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
-             $(USER_LIBDIR)/string.o $(USER_LIBDIR)/malloc.o
+             $(USER_LIBDIR)/string.o $(USER_LIBDIR)/malloc.o \
+             $(USER_LIBDIR)/env.o $(USER_LIBDIR)/dirent.o
 
 $(USER_OBJS) $(USER_CRT) $(LIBC_OBJS) $(USER_TEST_LIBC_OBJS): CFLAGS := $(USER_CFLAGS)
 $(USER_SYSCALLS) $(USER_LIBDIR)/sys.o: CPPFLAGS += -I$(ARCH_DIR)/include
