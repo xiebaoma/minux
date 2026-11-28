@@ -110,7 +110,9 @@ def main():
         prompt = wait_for(PROMPT, wait_for(b"user task " + echo_pid + b": exit 0\r\n", long_out))
 
         send(b"echo hello\n")
-        prompt = wait_for(PROMPT, wait_for(b"sh: expected an absolute path\r\n", prompt))
+        echo_pid, echo_start = wait_for_child_exec(b"/bin/echo", prompt, init[1])
+        hello = wait_for(b"hello\r\n", echo_start)
+        prompt = wait_for(PROMPT, wait_for(b"user task " + echo_pid + b": exit 0\r\n", hello))
         send(b"/bin/echo" + b" x" * 32 + b"\n")
         too_many = wait_for(b"sh: argument list too long\r\n", prompt)
         prompt = wait_for(PROMPT, wait_for(b": exit 126\r\n", too_many))
