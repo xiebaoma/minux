@@ -24,6 +24,7 @@ extern const char wait_probe_exec[], wait_probe_exec_errors[], wait_probe_files[
 extern const char wait_probe_commands[];
 extern const char wait_probe_tty[];
 extern const char wait_probe_mmap[];
+extern const char wait_probe_cwd[];
 
 _Static_assert(WAIT_PROBE_PAGE_BYTES == PAGE_SIZE, "wait probe page size mismatch");
 
@@ -157,6 +158,8 @@ void test_user_wait(void)
 		  "fork: repeated user clone, store, kernel copy and wait preserve private stacks and PIDs" },
 		{ wait_probe_mmap, 0, 0, 0,
 		  "mmap: raw/libc errno, COW across fork, VMA split SIGSEGV, heap churn and page reclaim" },
+		{ wait_probe_cwd, 0, 0, 0,
+		  "cwd: chdir, fchdir, getcwd, dirfd openat, fork cwd isolation and relative execve" },
 		{ wait_probe_parent_first, 1, 0, 0,
 		  "wait4: parent blocks before child exits and wakes with its PID and status" },
 		{ wait_probe_child_first, 0, 3, 0,
@@ -176,7 +179,8 @@ void test_user_wait(void)
 
 		/* 写文件的探针使用独立挂载，卸载后仍可精确核对页数。 */
 		if (cases[i].entry == wait_probe_exec || cases[i].entry == wait_probe_files ||
-		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap) {
+		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
+		    cases[i].entry == wait_probe_cwd) {
 			int err = rootfs_init(boot_disk);
 			check(!err, "mount private ramfs for the user file probe");
 			if (err)

@@ -403,37 +403,97 @@ int vfs_lookup(struct inode *root, const char *path, struct inode **out)
 	return err;
 }
 
-int vfs_open_flags(struct inode *root, const char *path, int flags, struct file *out)
+static int check_open_flags(int flags, bool allow_dir)
 {
+	int allowed = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | (allow_dir ? O_DIRECTORY : 0);
+	int access = flags & O_ACCMODE;
+
+	if ((flags & ~allowed) || access == O_ACCMODE ||
+	    ((flags & O_TRUNC) && access == O_RDONLY) ||
+	    ((flags & (O_DIRECTORY | O_CREAT)) == (O_DIRECTORY | O_CREAT)))
+		return -EINVAL;
+	return 0;
+}
+
+static int open_locked(const struct path *start, const struct path *root,
+		       const char *path, int flags, bool allow_dir, struct file *out)
+{
+	struct path resolved;
 	struct inode *node;
 	int access = flags & O_ACCMODE;
-	unsigned long irq;
-	int err;
+	int err = check_open_flags(flags, allow_dir);
 
-	if ((flags & ~(O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC)) || access == O_ACCMODE ||
-	    ((flags & O_TRUNC) && access == O_RDONLY))
-		return -EINVAL;
-	irq = spin_lock_irqsave(&fs_lock);
-	err = lookup_compat_locked(root, path, flags & (O_CREAT | O_EXCL), &node);
 	if (err)
-		goto out;
+		return err;
+	err = walk_locked(start, root, path, flags & (O_CREAT | O_EXCL), &resolved);
+	if (err)
+		return err;
+	node = resolved.dentry->inode;
 	if (node->lookup) {
-		err = -EISDIR;
-		goto out;
+		if (!allow_dir || access != O_RDONLY || (flags & (O_CREAT | O_TRUNC)))
+			return -EISDIR;
+		*out = (struct file){ .path = resolved, .inode = node, .access = O_RDONLY, .refs = 1 };
+		return 0;
 	}
+	if (flags & O_DIRECTORY)
+		return -ENOTDIR;
 	if (node->stream) {
 		if ((access != O_WRONLY && !node->stream->read) ||
-		    (access != O_RDONLY && !node->stream->write)) {
-			err = -EACCES;
-			goto out;
-		}
+		    (access != O_RDONLY && !node->stream->write))
+			return -EACCES;
 	} else if ((access != O_RDONLY && !node->write) || ((flags & O_TRUNC) && !node->truncate)) {
-		err = -EROFS;
-		goto out;
+		return -EROFS;
 	}
 	if ((flags & O_TRUNC) && node->truncate)
 		node->truncate(node);
-	*out = (struct file){ .inode = node, .stream = node->stream, .access = access, .refs = 1 };
+	*out = (struct file){
+		.path = resolved, .inode = node, .stream = node->stream,
+		.access = access, .refs = 1,
+	};
+	return 0;
+}
+
+int vfs_open_path(const struct path *start, const struct path *root, const char *path,
+		  int flags, struct file *out)
+{
+	unsigned long irq;
+	int err;
+
+	if (!out)
+		return -EINVAL;
+	irq = spin_lock_irqsave(&fs_lock);
+	err = open_locked(start, root, path, flags, true, out);
+	spin_unlock_irqrestore(&fs_lock, irq);
+	return err;
+}
+
+int vfs_open_flags(struct inode *root, const char *path, int flags, struct file *out)
+{
+	struct path tmp_root;
+	unsigned long irq;
+	int err;
+
+	err = check_open_flags(flags, false);
+	if (err)
+		return err;
+	if (!root || !out)
+		return -EINVAL;
+	if (!path || !*path)
+		return -ENOENT;
+	if (*path != '/')
+		return -EINVAL;
+	irq = spin_lock_irqsave(&fs_lock);
+	if (vfs_root.mnt && root == vfs_root.dentry->inode) {
+		err = open_locked(&vfs_root, &vfs_root, path, flags, false, out);
+		goto out;
+	}
+	err = vfs_mount_root(root, NULL, &tmp_root);
+	if (err)
+		goto out;
+	err = open_locked(&tmp_root, &tmp_root, path, flags, false, out);
+	if (!err)
+		out->path = (struct path){ 0 };
+	umount_tree_locked(tmp_root.mnt);
 out:
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return err;
@@ -454,6 +514,8 @@ ssize_t vfs_read_at(const struct file *file, size_t offset, void *buf, size_t co
 		n = -EBADF;
 	else if (file->stream)
 		n = -ESPIPE;
+	else if (node->lookup)
+		n = -EISDIR;
 	else if (count && offset < node->size) {
 		if (count > node->size - offset)
 			count = node->size - offset;
@@ -473,6 +535,8 @@ ssize_t vfs_write_at(struct file *file, size_t offset, const void *buf, size_t c
 		n = -EBADF;
 	else if (file->stream)
 		n = -ESPIPE;
+	else if (node->lookup)
+		n = -EISDIR;
 	else if (count)
 		n = node->write(node, offset, buf, count);
 	spin_unlock_irqrestore(&fs_lock, irq);

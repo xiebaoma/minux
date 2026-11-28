@@ -184,8 +184,12 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 	}
 
 	task->mm = mm;
-	if (current_task->mm)
+	if (current_task->mm) {
 		task->parent = current_task;
+		task->fs = current_task->fs;
+	} else {
+		task->fs = (struct fs_struct){ .root = vfs_root, .pwd = vfs_root };
+	}
 	task->context = arch_init_user_thread(task_stack_top(task), task_start,
 					     user_pc, user_sp);
 	task_publish(task);
@@ -211,6 +215,7 @@ int task_fork(const struct pt_regs *regs)
 		goto out;
 	}
 	child->context = arch_init_fork_thread(task_stack_top(child), task_start, regs);
+	child->fs = current_task->fs;
 	fdtable_inherit(&child->files, &current_task->files);
 	child->parent = current_task;
 	pid = next_user_pid++;

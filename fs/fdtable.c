@@ -44,11 +44,61 @@ void fdtable_release(struct fdtable *table)
 	}
 }
 
-static struct file *fd_get_file(int fd)
+struct file *fd_get_file(int fd)
 {
 	if (fd < 0 || fd >= FD_MAX)
 		return NULL;
 	return task_current()->files.slots[fd];
+}
+
+static int resolve_task_base(int dirfd, const char *path, struct path *start, struct path *root)
+{
+	const struct fs_struct *fs = &task_current()->fs;
+
+	*root = fs->root.mnt ? fs->root : vfs_root;
+	if (!root->mnt)
+		return -EINVAL;
+	if (path[0] == '/') {
+		*start = *root;
+		return 0;
+	}
+	if (dirfd == AT_FDCWD) {
+		*start = fs->pwd.mnt ? fs->pwd : *root;
+		return 0;
+	}
+	struct file *dir = fd_get_file(dirfd);
+
+	if (!dir)
+		return -EBADF;
+	if (!dir->inode || !dir->inode->lookup || !dir->path.mnt)
+		return -ENOTDIR;
+	*start = dir->path;
+	return 0;
+}
+
+int vfs_path_at(int dirfd, const char *path, int flags, struct path *out)
+{
+	struct path start, root;
+	int err;
+
+	if (!path || !out)
+		return -EINVAL;
+	if (!path[0])
+		return -ENOENT;
+	err = resolve_task_base(dirfd, path, &start, &root);
+	if (err)
+		return err;
+	return path_walk(&start, &root, path, flags, out);
+}
+
+int user_path_at(int dirfd, uintptr_t u_path, int flags, struct path *out)
+{
+	char path[VFS_PATH_MAX];
+	long err = copy_string_from_user(path, u_path, sizeof(path));
+
+	if (err < 0)
+		return err == -E2BIG ? -ENAMETOOLONG : (int)err;
+	return vfs_path_at(dirfd, path, flags, out);
 }
 
 long sys_dup3(int oldfd, int newfd, int flags)
@@ -80,14 +130,23 @@ long sys_close(int fd)
 	return 0;
 }
 
-int file_open(const char *path, int flags, struct file **out)
+int file_open_at(int dirfd, const char *path, int flags, struct file **out)
 {
-	struct file *file = kmalloc(sizeof(*file));
+	struct path start, root;
+	struct file *file;
 	int err;
 
+	if (!path || !out)
+		return -EINVAL;
+	if (!path[0])
+		return -ENOENT;
+	err = resolve_task_base(dirfd, path, &start, &root);
+	if (err)
+		return err;
+	file = kmalloc(sizeof(*file));
 	if (!file)
 		return -ENOMEM;
-	err = vfs_open_flags(root_inode, path, flags, file);
+	err = vfs_open_path(&start, &root, path, flags, file);
 	if (err)
 		kfree(file);
 	else
@@ -95,10 +154,17 @@ int file_open(const char *path, int flags, struct file **out)
 	return err;
 }
 
+int file_open(const char *path, int flags, struct file **out)
+{
+	return file_open_at(AT_FDCWD, path, flags, out);
+}
+
 long sys_openat(int dirfd, uintptr_t pathname, int flags, unsigned int mode)
 {
 	struct fdtable *table = &task_current()->files;
+	struct path start, root;
 	char path[VFS_PATH_MAX];
+	struct file *file;
 	int fd;
 	long err = copy_string_from_user(path, pathname, sizeof(path));
 
@@ -107,22 +173,63 @@ long sys_openat(int dirfd, uintptr_t pathname, int flags, unsigned int mode)
 		return err == -E2BIG ? -ENAMETOOLONG : err;
 	if (!path[0])
 		return -ENOENT;
-	if (path[0] != '/') {
-		/* 此阶段 cwd 固定为根目录，fd 表中没有目录句柄。 */
-		if (dirfd != AT_FDCWD)
-			return fd_get_file(dirfd) ? -ENOTDIR : -EBADF;
-		if ((size_t)err == sizeof(path))
-			return -ENAMETOOLONG;
-		memmove(path + 1, path, err);
-		path[0] = '/';
-	}
+	err = resolve_task_base(dirfd, path, &start, &root);
+	if (err)
+		return err;
 	/* 把可能失败的 fd 分配放在创建或截断文件之前。 */
 	for (fd = 0; fd < FD_MAX && table->slots[fd]; fd++)
 		;
 	if (fd == FD_MAX)
 		return -EMFILE;
-	err = file_open(path, flags, &table->slots[fd]);
-	return err ? err : fd;
+	file = kmalloc(sizeof(*file));
+	if (!file)
+		return -ENOMEM;
+	err = vfs_open_path(&start, &root, path, flags, file);
+	if (err) {
+		kfree(file);
+		return err;
+	}
+	table->slots[fd] = file;
+	return fd;
+}
+
+long sys_chdir(uintptr_t pathname)
+{
+	struct path path;
+	int err = user_path_at(AT_FDCWD, pathname, 0, &path);
+
+	if (err)
+		return err;
+	if (!path.dentry->inode->lookup)
+		return -ENOTDIR;
+	task_current()->fs.pwd = path;
+	return 0;
+}
+
+long sys_fchdir(int fd)
+{
+	struct file *file = fd_get_file(fd);
+
+	if (!file)
+		return -EBADF;
+	if (!file->inode || !file->inode->lookup || !file->path.mnt)
+		return -ENOTDIR;
+	task_current()->fs.pwd = file->path;
+	return 0;
+}
+
+long sys_getcwd(uintptr_t buf, size_t size)
+{
+	const struct fs_struct *fs = &task_current()->fs;
+	char kbuf[VFS_PATH_MAX];
+	size_t limit = size < sizeof(kbuf) ? size : sizeof(kbuf);
+	int len = vfs_path_name(&fs->pwd, &fs->root, kbuf, limit);
+
+	if (len < 0)
+		return len;
+	if (copy_to_user(buf, kbuf, (size_t)len + 1))
+		return -EFAULT;
+	return len + 1;
 }
 
 static ssize_t read_to_user(struct file *file, uintptr_t addr, void *buf, size_t count)
@@ -157,6 +264,8 @@ static long file_io(int fd, uintptr_t addr, size_t count, bool write)
 		return -EBADF;
 	if (count > LONG_MAX)
 		return -EINVAL;
+	if (file->inode && file->inode->lookup)
+		return -EISDIR;
 	if (!count)
 		return 0;
 	if (file->stream) {
