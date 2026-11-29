@@ -187,6 +187,7 @@ long sys_execve(uintptr_t filename, uintptr_t argv, uintptr_t envp, struct pt_re
 	flags = arch_local_irq_save();
 	old = task->mm;
 	task->mm = img.mm;
+	task->did_exec = true;
 	arch_pgd_activate(img.mm->pgd);
 	arch_setup_user_regs(regs, img.pc, img.sp);
 	mm_destroy(old);

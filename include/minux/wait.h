@@ -20,6 +20,11 @@ static inline void init_wait_queue(struct wait_queue *queue)
  */
 // 让当前task_struct睡眠，知道指定条件成立
 void wait_event(struct wait_queue *queue, bool (*ready)(void *), void *arg);
+/*
+ * 可中断睡眠：每次检查 ready 为假后，若当前任务存在未屏蔽且未忽略的待处理信号，
+ * 立即停止等待并返回 -EINTR；条件满足时返回 0。
+ */
+int wait_event_interruptible(struct wait_queue *queue, bool (*ready)(void *), void *arg);
 
 /* 发布条件后调用，将所有等待者按入队次序移到就绪队列。可在中断中调用。 */
 void wake_up_all(struct wait_queue *queue);

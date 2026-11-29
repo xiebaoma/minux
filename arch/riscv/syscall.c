@@ -30,6 +30,10 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_close(regs->x[10]);
 	case __NR_exit:
 		sys_exit((int)regs->x[10]);
+	case __NR_setpgid:
+		return sys_setpgid((int)regs->x[10], (int)regs->x[11]);
+	case __NR_getpgid:
+		return sys_getpgid((int)regs->x[10]);
 	case __NR_getpid:
 		return sys_getpid();
 	case __NR_munmap:

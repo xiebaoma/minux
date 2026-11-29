@@ -1,5 +1,7 @@
 #include <minux/buddy.h>
+#include <minux/errno.h>
 #include <minux/irq.h>
+#include <minux/signal.h>
 #include <minux/task.h>
 #include <minux/wait.h>
 #include "test.h"
@@ -220,6 +222,123 @@ static void test_wait_queue(void)
 	check(buddy_free_pages() == free_before, "wait: exiting waiters return their stack pages");
 }
 
+struct intr_wait_probe {
+	struct wait_queue queue;
+	bool ready;
+	int first_ret;
+	int second_ret;
+	int immediate_ret;
+	unsigned int step;
+};
+
+static bool intr_wait_ready(void *arg)
+{
+	const struct intr_wait_probe *probe = arg;
+
+	return probe->ready;
+}
+
+static void intr_wait_entry(void *arg)
+{
+	struct intr_wait_probe *probe = arg;
+	unsigned long enabled = arch_local_irq_save();
+	unsigned long disabled = arch_local_irq_save();
+
+	/* 首次进入睡眠，由观察线程测试忽略/屏蔽信号与有效信号唤醒。 */
+	probe->step = 1;
+	probe->first_ret = wait_event_interruptible(&probe->queue, intr_wait_ready, probe);
+	check(arch_local_irq_save() == disabled,
+	      "wait: interruptible wake-up preserves the caller's IRQ state");
+
+	/* 待处理信号尚未清除时再次等待，应立即返回 -EINTR 而不入睡。 */
+	probe->step = 2;
+	probe->immediate_ret = wait_event_interruptible(&probe->queue, intr_wait_ready, probe);
+
+	/* 清除待处理信号后再次睡眠，等待正常条件唤醒。 */
+	task_current()->sig_pending = 0;
+	probe->step = 3;
+	probe->second_ret = wait_event_interruptible(&probe->queue, intr_wait_ready, probe);
+	probe->step = 4;
+	arch_local_irq_restore(enabled);
+}
+
+static void unintr_wait_entry(void *arg)
+{
+	struct wait_probe *probe = arg;
+
+	wait_event(&probe->queue, wait_probe_ready, probe);
+	probe->woken++;
+}
+
+static void test_wait_interruptible(void)
+{
+	struct intr_wait_probe probe = { .first_ret = 99, .second_ret = 99, .immediate_ret = 99 };
+	struct wait_probe unintr = { 0 };
+	struct task_struct *intr_task, *unintr_task;
+	const u64 sig_bit = 1ULL << 1; /* 信号 2（SIGINT）对应位。 */
+	u64 free_before = buddy_free_pages();
+
+	init_wait_queue(&probe.queue);
+	init_wait_queue(&unintr.queue);
+	intr_task = task_create(intr_wait_entry, &probe);
+	unintr_task = task_create(unintr_wait_entry, &unintr);
+	check(intr_task && unintr_task, "wait: create interruptible and uninterruptible waiters");
+	if (!intr_task || !unintr_task) {
+		task_destroy(intr_task);
+		task_destroy(unintr_task);
+		return;
+	}
+
+	task_idle_once();
+	check(probe.step == 1 && intr_task->state == TASK_INTERRUPTIBLE &&
+	      unintr_task->state == TASK_BLOCKED,
+	      "wait: interruptible and uninterruptible tasks enter distinct sleep states");
+
+	/* SIGCHLD 默认忽略，显式 SIG_IGN 或 sig_blocked 均不得以 -EINTR 打断睡眠。 */
+	intr_task->sig_pending = (1ULL << (SIGCHLD - 1)) | sig_bit;
+	intr_task->sig_ignore = sig_bit;
+	task_wake_interruptible(intr_task);
+	task_idle_once();
+	check(probe.step == 1 && intr_task->state == TASK_INTERRUPTIBLE,
+	      "wait: ignored signals do not interrupt TASK_INTERRUPTIBLE");
+
+	intr_task->sig_ignore = 0;
+	intr_task->sig_blocked = sig_bit;
+	task_wake_interruptible(intr_task);
+	task_idle_once();
+	check(probe.step == 1 && intr_task->state == TASK_INTERRUPTIBLE,
+	      "wait: blocked signals do not interrupt TASK_INTERRUPTIBLE");
+
+	/* 不可中断等待即使存在可执行待处理信号或被虚假唤醒，也不得提前返回。 */
+	unintr_task->sig_pending = sig_bit;
+	task_wake_interruptible(unintr_task);
+	wake_up_all(&unintr.queue);
+	task_idle_once();
+	check(unintr.woken == 0 && unintr_task->state == TASK_BLOCKED,
+	      "wait: pending signals do not interrupt TASK_BLOCKED");
+
+	/* 解除屏蔽并唤醒可中断等待者，应收到 -EINTR，随后无阻塞返回第二次 -EINTR 并进入第三步睡眠。 */
+	intr_task->sig_blocked = 0;
+	task_wake_interruptible(intr_task);
+	task_idle_once();
+	check(probe.first_ret == -EINTR && probe.immediate_ret == -EINTR &&
+	      probe.step == 3 && intr_task->state == TASK_INTERRUPTIBLE,
+	      "wait: actionable signal wakes sleeper with -EINTR and short-circuits re-entry");
+
+	/* 条件已满足时，即使同时存在待处理信号也优先完成等待并返回 0。 */
+	intr_task->sig_pending = sig_bit;
+	probe.ready = true;
+	unintr.ready = true;
+	wake_up_all(&probe.queue);
+	wake_up_all(&unintr.queue);
+	task_idle_once();
+	check(probe.step == 4 && probe.second_ret == 0 && unintr.woken == 1 &&
+	      list_empty(&probe.queue.tasks) && list_empty(&unintr.queue.tasks),
+	      "wait: satisfied conditions wake both interruptible and uninterruptible waiters");
+	check(buddy_free_pages() == free_before,
+	      "wait: interruptible test reclaims all task stacks");
+}
+
 void test_sched(void)
 {
 	struct task_struct *boot = task_current();
@@ -259,4 +378,5 @@ void test_sched(void)
 	/* 启动任务从这里开始承担 idle 角色。 */
 	test_idle_dispatch();
 	test_wait_queue();
+	test_wait_interruptible();
 }
