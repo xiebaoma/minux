@@ -1,7 +1,10 @@
 #ifndef MINUX_UAPI_ERRNO_H
 #define MINUX_UAPI_ERRNO_H
 
+#define EPERM 1
 #define ENOENT 2
+#define ESRCH 3
+#define EINTR 4
 #define EIO 5
 #define E2BIG 7
 #define ENOEXEC 8
@@ -18,6 +21,7 @@
 #define EISDIR 21
 #define EINVAL 22
 #define EMFILE 24
+#define ENOTTY 25
 #define EFBIG 27
 #define ESPIPE 29
 #define EROFS 30

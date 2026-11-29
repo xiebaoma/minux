@@ -12,6 +12,16 @@ long sys_getpid(void)
 	return task_current()->pid;
 }
 
+long sys_setpgid(int pid, int pgid)
+{
+	return task_setpgid(pid, pgid);
+}
+
+long sys_getpgid(int pid)
+{
+	return task_getpgid(pid);
+}
+
 void sys_exit(int code)
 {
 	pr_info("user task %d: exit %d\n", task_current()->pid, code & 0xff);
@@ -29,7 +39,7 @@ long sys_wait4(int pid, uintptr_t status_addr, int options, uintptr_t rusage_add
 {
 	int status, child_pid;
 
-	if ((pid <= 0 && pid != -1) || (options & ~WNOHANG) || rusage_addr)
+	if ((options & ~WNOHANG) || rusage_addr)
 		return -EINVAL;
 
 	child_pid = task_wait_child(pid, options & WNOHANG, &status);

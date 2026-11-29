@@ -25,6 +25,7 @@ extern const char wait_probe_mmap[];
 extern const char wait_probe_cwd[];
 extern const char wait_probe_getdents[];
 extern const char wait_probe_dirs[];
+extern const char wait_probe_pgrp[];
 
 _Static_assert(WAIT_PROBE_PAGE_BYTES == PAGE_SIZE, "wait probe page size mismatch");
 
@@ -103,7 +104,7 @@ long selftest_user_wait(unsigned long action)
 	case WAIT_PROBE_CHILD_STARTED:
 		if (!parent)
 			observed.orphans++;
-		else if (parent->state == TASK_BLOCKED)
+		else if (parent->state == TASK_BLOCKED || parent->state == TASK_INTERRUPTIBLE)
 			observed.blocked_parents++;
 		else if (parent->state == TASK_RUNNABLE)
 			observed.runnable_parents++;
@@ -171,6 +172,8 @@ void test_user_wait(void)
 		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
 		{ wait_probe_dirs, 0, 0, 0,
 		  "dirs: libc cwd/fchdir, relative openat/execve, multi-block batched getdents64 and execvp" },
+		{ wait_probe_pgrp, 0, 0, 0,
+		  "pgrp: setpgid/getpgid errors, fork inheritance, execve EACCES and group wait4" },
 		{ wait_probe_parent_first, 1, 0, 0,
 		  "wait4: parent blocks before child exits and wakes with its PID and status" },
 		{ wait_probe_child_first, 0, 3, 0,

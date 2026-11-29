@@ -13,6 +13,8 @@
 #define __NR_read           63
 #define __NR_write          64
 #define __NR_exit           93
+#define __NR_setpgid        154
+#define __NR_getpgid        155
 #define __NR_getpid         172
 #define __NR_munmap         215
 #define __NR_clone          220

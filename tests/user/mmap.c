@@ -34,7 +34,8 @@ static void test_errno_abi(void)
 
 	REQUIRE(pipe(NULL) == -1 && errno == EFAULT);
 	REQUIRE(waitpid(-1, NULL, 0) == -1 && errno == ECHILD);
-	REQUIRE(waitpid(-2, NULL, 0) == -1 && errno == EINVAL);
+	REQUIRE(waitpid(-2, NULL, 0) == -1 && errno == ECHILD);
+	REQUIRE(waitpid(-1, NULL, 2) == -1 && errno == EINVAL);
 	REQUIRE(execve(args[0], args, NULL) == -1 && errno == ENOENT);
 
 	REQUIRE(mmap(NULL, 0, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED &&

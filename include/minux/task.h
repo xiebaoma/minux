@@ -19,6 +19,7 @@ enum task_state {
 	TASK_RUNNING,
 	TASK_RUNNABLE,
 	TASK_BLOCKED,
+	TASK_INTERRUPTIBLE,
 	TASK_DEAD,
 	TASK_ZOMBIE, /* 执行资源已释放，等待父进程回收。 */
 };
@@ -26,7 +27,10 @@ enum task_state {
 struct task_struct {
 	enum task_state state;
 	int pid; 								/* 用户任务的进程号，内核线程使用 0。 */
+	int pgid;								/* 用户任务的进程组号，内核线程使用 0。 */
+	bool did_exec;							/* 自 fork 后是否已成功执行 execve。 */
 	struct list_head run_list; 				/* 就绪队列和等待队列共用此节点。 */
+	struct list_head task_node;				/* 全局用户任务链表节点，直至描述符释放。 */
 	struct arch_thread_context *context; 	/* 架构保存在内核栈上的切换现场。 */
 	struct page *stack_page;				//指向内核栈分配块的首个页描述符。Minux 为每个新线程分配 4 个连续页，共 16 KiB。创建时用 page_address() 从描述符取得栈底地址，销毁时用它把整块页还给 buddy 分配器。
 	void (*entry)(void *);					//线程入口函数指针。指向一个接收 void * 参数、返回类型为 void 的函数。
@@ -38,6 +42,9 @@ struct task_struct {
 	struct wait_queue child_wait;			//父任务等待子任务退出时使用的等待队列；子任务退出后会唤醒它。
 	struct fs_struct fs;					//任务的根目录与当前工作目录。
 	struct fdtable files;					//文件描述符列表
+	u64 sig_pending;						/* 待处理信号位图。 */
+	u64 sig_ignore;							/* 显式设为 SIG_IGN 的信号位图。 */
+	u64 sig_blocked;						/* 当前屏蔽的信号位图。 */
 	int exit_status;						//保存子任务的退出状态，供父任务通过 wait4 读取。
 };
 
@@ -64,8 +71,13 @@ int task_fork(const struct pt_regs *regs);
 bool task_destroy(struct task_struct *task);
 /* 切走并释放执行资源，将编码后的状态留给仍在的父进程。 */
 void task_exit_current(int status) __noreturn;
-/* 等待并回收当前任务的指定子进程，pid 为 -1 时匹配任意子进程。 */
+/* 等待并回收当前任务的匹配子进程（pid>0 指定进程，-1 任意，0 同组，<-1 指定进程组）。 */
 int task_wait_child(int pid, bool nohang, int *status);
+int task_setpgid(int pid, int pgid);
+int task_getpgid(int pid);
+bool task_pgid_exists(int pgid);
+bool task_has_actionable_signal(const struct task_struct *task);
+void task_wake_interruptible(struct task_struct *task);
 
 /* 单 hart，调用者须在普通内核上下文关闭本地中断后主动切换。 */
 void task_switch(struct task_struct *next);

@@ -5,40 +5,38 @@
 #include <minux/limits.h>
 #include <minux/mm.h>
 #include <minux/page.h>
-#include <minux/paging.h>
+#include <minux/signal.h>
 #include <minux/slab.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
 #include <minux/wait.h>
+#include "task_internal.h"
 
-static struct task_struct boot_task;
-static struct task_struct *current_task;
-/* 启动任务进入 idle 循环后，仅在没有其他任务可运行时接手。 */
-static struct task_struct *idle_task;
+LIST_HEAD(user_tasks);
 static unsigned int next_user_pid = 1;
-/* 本地中断关闭时访问，按 FIFO 排列等待运行的普通任务。 */
-static LIST_HEAD(run_queue);
-/* 单 hart 上，接手的任务会在再次调度前回收这个已退出的任务。 */
-static struct task_struct *dead_task;
 
-static void init_task_lists(struct task_struct *task)
+void init_task_lists(struct task_struct *task)
 {
 	INIT_LIST_HEAD(&task->run_list);
+	INIT_LIST_HEAD(&task->task_node);
 	INIT_LIST_HEAD(&task->children);
 	INIT_LIST_HEAD(&task->sibling);
 	init_wait_queue(&task->child_wait);
 }
 
-void task_init(void)
+u64 task_actionable_signals(const struct task_struct *task)
 {
-	boot_task.state = TASK_RUNNING;
-	init_task_lists(&boot_task);
-	current_task = &boot_task;
+	u64 ignored;
+
+	if (!task)
+		return 0;
+	ignored = task->sig_ignore | (1ULL << (SIGCHLD - 1));
+	return task->sig_pending & ~task->sig_blocked & ~ignored;
 }
 
-struct task_struct *task_current(void)
+bool task_has_actionable_signal(const struct task_struct *task)
 {
-	return current_task;
+	return task_actionable_signals(task) != 0;
 }
 
 static void *task_stack_top(const struct task_struct *task)
@@ -70,34 +68,35 @@ static void detach_children(struct task_struct *parent)
 
 	list_for_each_entry_safe(child, next, &parent->children, sibling) {
 		detach_child(child);
-		if (child->state == TASK_ZOMBIE)
+		if (child->state == TASK_ZOMBIE) {
+			list_del_init(&child->task_node);
 			kfree(child);
+		}
 	}
 }
 
-static void finish_task_switch(void)
+void task_reap_dead(struct task_struct *task)
 {
-	struct task_struct *task = dead_task;
-
-	if (!task)
-		return;
-	dead_task = NULL;
 	detach_children(task);
 	task_release_resources(task);
 	if (task->parent) {
 		task->state = TASK_ZOMBIE;
 		wake_up_all(&task->parent->child_wait);
 	} else {
+		list_del_init(&task->task_node);
 		kfree(task);
 	}
 }
 
 void task_exit_current(int status)
 {
+	struct task_struct *current;
+
 	arch_local_irq_save();
-	BUG_ON(current_task == &boot_task || current_task->state != TASK_RUNNING);
-	current_task->exit_status = status;
-	current_task->state = TASK_DEAD;
+	current = task_current();
+	BUG_ON(current == &boot_task || current->state != TASK_RUNNING);
+	current->exit_status = status;
+	current->state = TASK_DEAD;
 	schedule();
 	BUG();
 }
@@ -138,10 +137,11 @@ static void task_publish(struct task_struct *task)
 {
 	unsigned long flags = arch_local_irq_save();
 
+	if (task->pid > 0)
+		list_add_tail(&task->task_node, &user_tasks);
 	if (task->parent)
 		list_add_tail(&task->sibling, &task->parent->children);
-	task->state = TASK_RUNNABLE;
-	list_add_tail(&task->run_list, &run_queue);
+	task_enqueue_runnable_locked(task);
 	arch_local_irq_restore(flags);
 }
 
@@ -164,6 +164,7 @@ struct task_struct *task_create(void (*entry)(void *), void *arg)
 struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 				     uintptr_t user_sp)
 {
+	struct task_struct *current = task_current();
 	struct task_struct *task;
 	unsigned long flags;
 
@@ -184,10 +185,12 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 	}
 
 	task->mm = mm;
-	if (current_task->mm) {
-		task->parent = current_task;
-		task->fs = current_task->fs;
+	if (current->mm) {
+		task->parent = current;
+		task->pgid = current->pgid;
+		task->fs = current->fs;
 	} else {
+		task->pgid = task->pid;
 		task->fs = (struct fs_struct){ .root = vfs_root, .pwd = vfs_root };
 	}
 	task->context = arch_init_user_thread(task_stack_top(task), task_start,
@@ -199,6 +202,7 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 int task_fork(const struct pt_regs *regs)
 {
 	unsigned long flags = arch_local_irq_save();
+	struct task_struct *current = task_current();
 	struct task_struct *child;
 	int pid = -EAGAIN;
 
@@ -208,16 +212,19 @@ int task_fork(const struct pt_regs *regs)
 	child = task_alloc();
 	if (!child)
 		goto out;
-	child->mm = mm_dup(current_task->mm);
+	child->mm = mm_dup(current->mm);
 	if (!child->mm) {
 		task_release_resources(child);
 		kfree(child);
 		goto out;
 	}
 	child->context = arch_init_fork_thread(task_stack_top(child), task_start, regs);
-	child->fs = current_task->fs;
-	fdtable_inherit(&child->files, &current_task->files);
-	child->parent = current_task;
+	child->fs = current->fs;
+	fdtable_inherit(&child->files, &current->files);
+	child->parent = current;
+	child->pgid = current->pgid;
+	child->sig_ignore = current->sig_ignore;
+	child->sig_blocked = current->sig_blocked;
 	pid = next_user_pid++;
 	child->pid = pid;
 	task_publish(child);
@@ -237,7 +244,8 @@ bool task_destroy(struct task_struct *task)
 		arch_local_irq_restore(flags);
 		return false;
 	}
-	list_del(&task->run_list);
+	list_del_init(&task->run_list);
+	list_del_init(&task->task_node);
 	task->state = TASK_DEAD;
 	detach_children(task);
 	if (task->parent) {
@@ -252,13 +260,121 @@ bool task_destroy(struct task_struct *task)
 	return true;
 }
 
+struct task_struct *task_find_by_pid_locked(int pid)
+{
+	struct task_struct *task;
+
+	if (pid <= 0)
+		return NULL;
+	list_for_each_entry(task, &user_tasks, task_node) {
+		if (task->pid == pid)
+			return task;
+	}
+	return NULL;
+}
+
+bool task_pgid_exists_locked(int pgid)
+{
+	struct task_struct *task;
+
+	if (pgid <= 0)
+		return false;
+	list_for_each_entry(task, &user_tasks, task_node) {
+		if (task->pgid == pgid)
+			return true;
+	}
+	return false;
+}
+
+bool task_pgid_exists(int pgid)
+{
+	unsigned long flags = arch_local_irq_save();
+	bool exists = task_pgid_exists_locked(pgid);
+
+	arch_local_irq_restore(flags);
+	return exists;
+}
+
+int task_setpgid(int pid, int pgid)
+{
+	struct task_struct *current = task_current();
+	struct task_struct *target;
+	unsigned long flags;
+	int err = 0;
+
+	if (pid < 0 || pgid < 0)
+		return -EINVAL;
+	if (!current->mm)
+		return -ESRCH;
+
+	flags = arch_local_irq_save();
+	if (!pid)
+		pid = current->pid;
+	if (!pgid)
+		pgid = pid;
+	target = task_find_by_pid_locked(pid);
+	if (!target || (target != current && target->parent != current)) {
+		err = -ESRCH;
+		goto out;
+	}
+	if (target != current && target->did_exec) {
+		err = -EACCES;
+		goto out;
+	}
+	if (pgid != target->pid && !task_pgid_exists_locked(pgid)) {
+		err = -EPERM;
+		goto out;
+	}
+	if (target->pgid != pgid) {
+		target->pgid = pgid;
+		if (target->parent)
+			wake_up_all(&target->parent->child_wait);
+	}
+out:
+	arch_local_irq_restore(flags);
+	return err;
+}
+
+int task_getpgid(int pid)
+{
+	struct task_struct *current = task_current();
+	struct task_struct *target;
+	unsigned long flags;
+	int result;
+
+	if (pid < 0)
+		return -EINVAL;
+	if (!current->mm)
+		return -ESRCH;
+
+	flags = arch_local_irq_save();
+	if (!pid) {
+		result = current->pgid;
+	} else {
+		target = task_find_by_pid_locked(pid);
+		result = target ? target->pgid : -ESRCH;
+	}
+	arch_local_irq_restore(flags);
+	return result;
+}
+
 struct child_wait {
-	struct task_struct *parent;		//要检查哪个父任务的子任务链表。
-	struct task_struct *zombie;		//如果找到了已退出的子任务，记录它，供 task_wait_child() 回收。
-	int pid;						//要等哪个子任务；`-1` 表示任意子任务。
-	bool nohang;					//是否不阻塞，立即返回。
-	bool matched;					//是否找到了符合 pid 的子任务。
+	struct task_struct *parent;
+	struct task_struct *zombie;
+	int pid;
+	long target_pgid;
+	bool nohang;
+	bool matched;
 };
+
+static bool child_matches_wait(const struct task_struct *child, const struct child_wait *wait)
+{
+	if (wait->pid > 0)
+		return child->pid == wait->pid;
+	if (wait->pid == -1)
+		return true;
+	return (long)child->pgid == wait->target_pgid;
+}
 
 static bool child_wait_ready(void *arg)
 {
@@ -267,7 +383,7 @@ static bool child_wait_ready(void *arg)
 
 	wait->matched = false;
 	list_for_each_entry(child, &wait->parent->children, sibling) {
-		if (wait->pid != -1 && child->pid != wait->pid)
+		if (!child_matches_wait(child, wait))
 			continue;
 		wait->matched = true;
 		if (child->state == TASK_ZOMBIE) {
@@ -278,17 +394,25 @@ static bool child_wait_ready(void *arg)
 	return !wait->matched || wait->nohang;
 }
 
-//让当前任务等待并回收自己的子任务
 int task_wait_child(int pid, bool nohang, int *status)
 {
 	unsigned long flags = arch_local_irq_save();
-	struct child_wait wait = { .parent = current_task, .pid = pid, .nohang = nohang };
-	int result;
+	struct task_struct *parent = task_current();
+	struct child_wait wait = {
+		.parent = parent,
+		.pid = pid,
+		.target_pgid = pid == 0 ? parent->pgid : -(long)pid,
+		.nohang = nohang,
+	};
+	int err, result;
 
-	wait_event(&wait.parent->child_wait, child_wait_ready, &wait);
-	if (wait.zombie) {
+	err = wait_event_interruptible(&parent->child_wait, child_wait_ready, &wait);
+	if (err) {
+		result = err;
+	} else if (wait.zombie) {
 		result = wait.zombie->pid;
 		*status = wait.zombie->exit_status;
+		list_del_init(&wait.zombie->task_node);
 		detach_child(wait.zombie);
 		kfree(wait.zombie);
 	} else {
@@ -296,90 +420,4 @@ int task_wait_child(int pid, bool nohang, int *status)
 	}
 	arch_local_irq_restore(flags);
 	return result;
-}
-
-void task_switch(struct task_struct *next)
-{
-	struct task_struct *prev = current_task;
-
-	BUG_ON(!prev || !next);
-	if (prev == next)
-		return;
-	BUG_ON(next->state != TASK_RUNNABLE || !next->context);
-
-	if (next != idle_task)
-		list_del_init(&next->run_list);
-	if (prev->state == TASK_DEAD) {
-		dead_task = prev;
-	} else if (prev->state == TASK_RUNNING) {
-		prev->state = TASK_RUNNABLE;
-		if (prev != idle_task)
-			list_add_tail(&prev->run_list, &run_queue);
-	}
-	next->state = TASK_RUNNING;
-	current_task = next;
-	//切到用户任务就启用该任务的页表，切到内核线程就恢复内核页表
-	if (prev->mm != next->mm)
-		arch_pgd_activate(next->mm ? next->mm->pgd : NULL);
-	arch_switch_to(&prev->context, next->context);
-	finish_task_switch();
-}
-
-static void schedule_irq_disabled(void)
-{
-	if (!list_empty(&run_queue)) {
-		task_switch(list_first_entry(&run_queue, struct task_struct, run_list));
-	} else if (current_task->state != TASK_RUNNING) {
-		BUG_ON(!idle_task);
-		task_switch(idle_task);
-	}
-}
-
-void schedule(void)
-{
-	unsigned long flags = arch_local_irq_save();
-
-	schedule_irq_disabled();
-	arch_local_irq_restore(flags);
-}
-
-void task_idle_once(void)
-{
-	unsigned long flags = arch_local_irq_save();
-
-	BUG_ON(current_task != &boot_task);
-	idle_task = &boot_task;
-	/* 关中断检查队列，待处理中断可以唤醒 CPU，恢复总开关后再处理。 */
-	if (list_empty(&run_queue))
-		arch_wait_for_interrupt();
-	else
-		schedule_irq_disabled();
-	arch_local_irq_restore(flags);
-}
-
-void wait_event(struct wait_queue *queue, bool (*ready)(void *), void *arg)
-{
-	unsigned long flags = arch_local_irq_save();
-	struct task_struct *task = current_task;
-
-	while (!ready(arg)) {
-		BUG_ON(!idle_task || task == idle_task);
-		task->state = TASK_BLOCKED;
-		list_add_tail(&task->run_list, &queue->tasks);
-		schedule_irq_disabled();
-	}
-	arch_local_irq_restore(flags);
-}
-
-void wake_up_all(struct wait_queue *queue)
-{
-	unsigned long flags = arch_local_irq_save();
-	struct task_struct *task, *next;
-
-	list_for_each_entry_safe(task, next, &queue->tasks, run_list) {
-		list_del(&task->run_list);
-		task->state = TASK_RUNNABLE;
-		list_add_tail(&task->run_list, &run_queue);
-	}
-	arch_local_irq_restore(flags);
 }

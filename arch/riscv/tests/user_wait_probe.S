@@ -30,6 +30,7 @@
     .globl wait_probe_parent_fault, wait_probe_parent_orphans
     .globl wait_probe_fork, wait_probe_fork_oom, wait_probe_exec_errors
     .globl wait_probe_exec
+    .globl wait_probe_pgrp
     .globl wait_probe_child, wait_probe_fault
 wait_probe_start:
 wait_probe_parent_first:
@@ -1061,6 +1062,194 @@ wait_probe_getdents:
     bnez    t0, .Lfail
     li      a0, 0
     j       .Lexit
+
+wait_probe_pgrp:
+    addi    sp, sp, -32
+    li      a7, __NR_getpid
+    ecall
+    blez    a0, .Lfail
+    mv      s0, a0              /* s0 = 父进程自身 PID 与初始 PGID。 */
+
+    li      a0, 0
+    li      a7, __NR_getpgid
+    ecall
+    bne     a0, s0, .Lfail
+    mv      a0, s0
+    li      a7, __NR_getpgid
+    ecall
+    bne     a0, s0, .Lfail
+
+    li      a0, -1
+    li      a7, __NR_getpgid
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+    li      a0, 0x7ffff
+    li      a7, __NR_getpgid
+    ecall
+    li      t0, -ESRCH
+    bne     a0, t0, .Lfail
+
+    li      a0, -1
+    li      a1, 0
+    li      a7, __NR_setpgid
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+    li      a0, 0
+    li      a1, -1
+    li      a7, __NR_setpgid
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+    li      a0, 0x7ffff
+    li      a1, 0
+    li      a7, __NR_setpgid
+    ecall
+    li      t0, -ESRCH
+    bne     a0, t0, .Lfail
+    li      a0, 0
+    li      a1, 0x7ffff
+    li      a7, __NR_setpgid
+    ecall
+    li      t0, -EPERM
+    bne     a0, t0, .Lfail
+
+    /* 派生 c1 与 c2：继承父 PGID，再由父进程建组 s1 并将 c2 并入该组。 */
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lpgrp_c1
+    mv      s1, a0
+
+    mv      a0, s1
+    li      a7, __NR_getpgid
+    ecall
+    bne     a0, s0, .Lfail
+    mv      a0, s1
+    li      a1, 0
+    li      a7, __NR_setpgid
+    ecall
+    bnez    a0, .Lfail
+    mv      a0, s1
+    li      a7, __NR_getpgid
+    ecall
+    bne     a0, s1, .Lfail
+
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lpgrp_c2
+    mv      s2, a0
+
+    mv      a0, s2
+    mv      a1, s1
+    li      a7, __NR_setpgid
+    ecall
+    bnez    a0, .Lfail
+    mv      a0, s2
+    li      a7, __NR_getpgid
+    ecall
+    bne     a0, s1, .Lfail
+
+    /* 两个子进程均已离开父进程组，按 pid=0 等待同组子进程应立即返回 -ECHILD。 */
+    li      s3, 0
+    wait4   s3, sp
+    li      t0, -ECHILD
+    bne     a0, t0, .Lfail
+
+    neg     s3, s1
+    wait4   s3, sp
+    bne     a0, s1, .Lfail
+    lw      t0, 0(sp)
+    li      t1, (11 << 8)
+    bne     t0, t1, .Lfail
+
+    /* 组长 c1 已回收后，c2 仍持有该 PGID，但查询 c1 本身应返回 -ESRCH。 */
+    mv      a0, s1
+    li      a7, __NR_getpgid
+    ecall
+    li      t0, -ESRCH
+    bne     a0, t0, .Lfail
+    mv      a0, s2
+    li      a7, __NR_getpgid
+    ecall
+    bne     a0, s1, .Lfail
+
+    wait4   s3, sp
+    bne     a0, s2, .Lfail
+    lw      t0, 0(sp)
+    li      t1, (22 << 8)
+    bne     t0, t1, .Lfail
+
+    wait4   s3, sp
+    li      t0, -ECHILD
+    bne     a0, t0, .Lfail
+
+    /* 组内成员全部回收后，该 PGID 不再存在，不得再并入。 */
+    li      a0, 0
+    mv      a1, s1
+    li      a7, __NR_setpgid
+    ecall
+    li      t0, -EPERM
+    bne     a0, t0, .Lfail
+
+    /* 派生 c3：父进程阻塞在 wait4(0) 时 c3 自建进程组并 execve，唤醒父进程返回 -ECHILD。 */
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lpgrp_c3
+    mv      s3, a0
+
+    li      s4, 0
+    wait4   s4, sp
+    li      t0, -ECHILD
+    bne     a0, t0, .Lfail
+
+    /* c3 已完成 execve，父进程再修改其 PGID 应返回 -EACCES。 */
+    mv      a0, s3
+    mv      a1, s3
+    li      a7, __NR_setpgid
+    ecall
+    li      t0, -EACCES
+    bne     a0, t0, .Lfail
+
+    neg     s4, s3
+    wait4   s4, sp
+    bne     a0, s3, .Lfail
+    lw      t0, 0(sp)
+    li      t1, (42 << 8)
+    beq     t0, t1, .Ldone
+    li      t1, (73 << 8)
+    bne     t0, t1, .Lfail
+    j       .Ldone
+
+.Lpgrp_c1:
+    li      a0, 11
+    j       .Lexit
+.Lpgrp_c2:
+    li      a0, 22
+    j       .Lexit
+.Lpgrp_c3:
+    li      a0, 0
+    li      a1, 0
+    li      a7, __NR_setpgid
+    ecall
+    bnez    a0, .Lfail
+    la      a0, .Lchild_path
+    sd      a0, 0(sp)
+    sd      zero, 8(sp)
+    mv      a1, sp
+    li      a2, 0
+    li      a7, __NR_execve
+    ecall
+    j       .Lfail
 
 wait_probe_parent_orphans:
     probe_action WAIT_PROBE_SPAWN_EXITED
