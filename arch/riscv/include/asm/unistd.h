@@ -1,7 +1,7 @@
 #ifndef _ASM_RISCV_UNISTD_H
 #define _ASM_RISCV_UNISTD_H
 
-/* Linux RV64 系统调用编号。 */
+/* Minux RV64 系统调用编号。和 Linux 保持一致 */
 #define __NR_getcwd         17
 #define __NR_dup3           24
 #define __NR_chdir          49
@@ -13,6 +13,9 @@
 #define __NR_read           63
 #define __NR_write          64
 #define __NR_exit           93
+#define __NR_kill           129
+#define __NR_rt_sigaction   134
+#define __NR_rt_sigprocmask 135
 #define __NR_setpgid        154
 #define __NR_getpgid        155
 #define __NR_getpid         172

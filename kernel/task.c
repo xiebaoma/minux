@@ -24,21 +24,6 @@ void init_task_lists(struct task_struct *task)
 	init_wait_queue(&task->child_wait);
 }
 
-u64 task_actionable_signals(const struct task_struct *task)
-{
-	u64 ignored;
-
-	if (!task)
-		return 0;
-	ignored = task->sig_ignore | (1ULL << (SIGCHLD - 1));
-	return task->sig_pending & ~task->sig_blocked & ~ignored;
-}
-
-bool task_has_actionable_signal(const struct task_struct *task)
-{
-	return task_actionable_signals(task) != 0;
-}
-
 static void *task_stack_top(const struct task_struct *task)
 {
 	char *base = page_address(task->stack_page);
@@ -109,8 +94,10 @@ static void task_start(void)
 
 	/* 新线程直接进入这里，没有挂起的 task_switch() 可以返回。 */
 	finish_task_switch();
-	if (task->mm)
+	if (task->mm) {
+		signal_deliver_pending();
 		arch_enter_user(task_stack_top(task));
+	}
 
 	arch_local_irq_enable();
 	task->entry(task->arg);
