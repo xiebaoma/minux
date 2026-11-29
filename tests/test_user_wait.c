@@ -113,6 +113,13 @@ long selftest_user_wait(unsigned long action)
 	case WAIT_PROBE_PARENT_DONE:
 		observed.parent_done = true;
 		return 0;
+	case WAIT_PROBE_TTY_INTR: {
+		const char seq[] = "ab\003OK\n";
+
+		for (size_t i = 0; i < sizeof(seq) - 1; i++)
+			tty_receive_char((u8)seq[i]);
+		return 0;
+	}
 	default:
 		return -1;
 	}
@@ -232,6 +239,7 @@ void test_user_wait(void)
 			vfs_set_root(&saved_root);
 			vfs_umount_tree(private_mnt);
 		}
+		tty_set_fg_pgrp(0);
 		check(task_current() == boot && buddy_free_pages() == free_before,
 		      "wait4: all process records, address spaces and stacks are reclaimed");
 	}

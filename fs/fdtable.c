@@ -123,6 +123,17 @@ long sys_dup3(int oldfd, int newfd, int flags)
 	return newfd;
 }
 
+long sys_ioctl(int fd, unsigned int cmd, uintptr_t arg)
+{
+	struct file *file = fd_get_file(fd);
+
+	if (!file)
+		return -EBADF;
+	if (!file->stream || !file->stream->ioctl)
+		return -ENOTTY;
+	return file->stream->ioctl(file, cmd, arg);
+}
+
 long sys_close(int fd)
 {
 	struct file *file = fd_get_file(fd);

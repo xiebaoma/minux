@@ -12,6 +12,8 @@
 extern const struct stream_operations console_operations;
 /* 接收端在本地中断关闭时调用。 */
 void tty_receive_char(u8 ch);
+void tty_set_fg_pgrp(int pgid);
+int tty_get_fg_pgrp(void);
 void early_console_write(const char *s, size_t n);
 
 #endif /* _MINUX_CONSOLE_H */

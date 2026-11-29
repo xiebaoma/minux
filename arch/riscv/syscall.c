@@ -12,6 +12,8 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_getcwd(regs->x[10], regs->x[11]);
 	case __NR_dup3:
 		return sys_dup3(regs->x[10], regs->x[11], regs->x[12]);
+	case __NR_ioctl:
+		return sys_ioctl((int)regs->x[10], (unsigned int)regs->x[11], regs->x[12]);
 	case __NR_chdir:
 		return sys_chdir(regs->x[10]);
 	case __NR_fchdir:

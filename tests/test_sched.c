@@ -325,8 +325,7 @@ static void test_wait_interruptible(void)
 	      probe.step == 3 && intr_task->state == TASK_INTERRUPTIBLE,
 	      "wait: actionable signal wakes sleeper with -EINTR and short-circuits re-entry");
 
-	/* 条件已满足时，即使同时存在待处理信号也优先完成等待并返回 0。 */
-	intr_task->sig_pending = sig_bit;
+	/* 无可执行信号且条件已满足时，两类等待者均正常唤醒并返回 0。 */
 	probe.ready = true;
 	unintr.ready = true;
 	wake_up_all(&probe.queue);

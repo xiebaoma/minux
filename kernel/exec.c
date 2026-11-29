@@ -1,5 +1,6 @@
 #include <asm/elf.h>
 #include <minux/buddy.h>
+#include <minux/console.h>
 #include <minux/elf.h>
 #include <minux/errno.h>
 #include <minux/fs.h>
@@ -140,6 +141,7 @@ int start_init_process(void)
 	}
 	task->fs = (struct fs_struct){ .root = vfs_root, .pwd = vfs_root };
 	task->files = files;
+	tty_set_fg_pgrp(task->pgid);
 	pr_info("user task %d: start /init\n", task->pid);
 	arch_local_irq_restore(irq);
 	return 0;

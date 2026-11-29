@@ -21,6 +21,7 @@ struct dir_context {
 struct stream_operations {
 	ssize_t (*read)(struct file *file, uintptr_t buf, size_t count);
 	ssize_t (*write)(struct file *file, uintptr_t buf, size_t count);
+	long (*ioctl)(struct file *file, unsigned int cmd, uintptr_t arg);
 	void (*release)(struct file *file);
 };
 
