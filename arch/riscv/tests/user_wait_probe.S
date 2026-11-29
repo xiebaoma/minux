@@ -30,7 +30,7 @@
     .globl wait_probe_parent_fault, wait_probe_parent_orphans
     .globl wait_probe_fork, wait_probe_fork_oom, wait_probe_exec_errors
     .globl wait_probe_exec
-    .globl wait_probe_pgrp
+    .globl wait_probe_pgrp, wait_probe_signal
     .globl wait_probe_child, wait_probe_fault
 wait_probe_start:
 wait_probe_parent_first:
@@ -1250,6 +1250,503 @@ wait_probe_pgrp:
     li      a7, __NR_execve
     ecall
     j       .Lfail
+
+wait_probe_signal:
+    /* 0(sp): act(24B), 24(sp): oldact(24B), 48(sp): set/fds(8B), 56(sp): status(4B) */
+    addi    sp, sp, -64
+    li      a7, __NR_getpid
+    ecall
+    blez    a0, .Lfail
+    mv      s0, a0
+
+    /* rt_sigaction 参数、SIGKILL/SIGSTOP 保护与坏地址回滚检查。 */
+    li      a0, SIGINT
+    li      a1, 0
+    addi    a2, sp, 24
+    li      a3, 4
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      a0, 0
+    li      a1, 0
+    addi    a2, sp, 24
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      a0, 65
+    li      a1, 0
+    addi    a2, sp, 24
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      t0, -1
+    sd      t0, 24(sp)
+    li      a0, SIGKILL
+    li      a1, 0
+    addi    a2, sp, 24
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+    ld      t0, 24(sp)
+    bnez    t0, .Lfail
+
+    li      t0, 1               /* SIG_IGN */
+    sd      t0, 0(sp)
+    sd      zero, 8(sp)
+    sd      zero, 16(sp)
+    li      a0, SIGKILL
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      a0, SIGSTOP
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      t0, 0x10000         /* 尚未支持的用户态处理函数地址。 */
+    sd      t0, 0(sp)
+    li      a0, SIGINT
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      t0, 1
+    sd      t0, 0(sp)
+    sd      t0, 8(sp)           /* 非零 sa_flags。 */
+    li      a0, SIGINT
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+    sd      zero, 8(sp)
+
+    li      a0, SIGINT
+    li      a1, 1
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EFAULT
+    bne     a0, t0, .Lfail
+
+    /* oldact 地址无效时不得提交新的 SIG_IGN。 */
+    li      a0, SIGINT
+    mv      a1, sp
+    li      a2, 1
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    li      t0, -EFAULT
+    bne     a0, t0, .Lfail
+
+    li      t0, -1
+    sd      t0, 24(sp)
+    li      a0, SIGINT
+    li      a1, 0
+    addi    a2, sp, 24
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+    ld      t0, 24(sp)
+    bnez    t0, .Lfail
+
+    /* act 与 oldact 同址：写入 SIG_IGN 并读出先前的 SIG_DFL(0)。 */
+    li      a0, SIGINT
+    mv      a1, sp
+    mv      a2, sp
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+    ld      t0, 0(sp)
+    bnez    t0, .Lfail
+
+    sd      zero, 0(sp)
+    li      a0, SIGINT
+    mv      a1, sp
+    addi    a2, sp, 24
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+    ld      t0, 24(sp)
+    li      t1, 1
+    bne     t0, t1, .Lfail
+
+    /* rt_sigprocmask 参数检查、SIGKILL/SIGSTOP 剥离与阻塞挂起后改 SIG_IGN 丢弃。 */
+    li      a0, SIG_BLOCK
+    li      a1, 0
+    addi    a2, sp, 48
+    li      a3, 16
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      a0, 99
+    addi    a1, sp, 48
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      t0, -1
+    sd      t0, 48(sp)
+    li      a0, 99
+    li      a1, 0
+    addi    a2, sp, 48
+    li      a3, 8
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    bnez    a0, .Lfail
+    ld      t0, 48(sp)
+    bnez    t0, .Lfail
+
+    li      t0, (1 << (SIGINT - 1)) | (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1))
+    sd      t0, 48(sp)
+    li      a0, SIG_SETMASK
+    addi    a1, sp, 48
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    bnez    a0, .Lfail
+
+    li      a0, 0
+    li      a1, 0
+    addi    a2, sp, 48
+    li      a3, 8
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    bnez    a0, .Lfail
+    ld      t0, 48(sp)
+    li      t1, (1 << (SIGINT - 1))
+    bne     t0, t1, .Lfail
+
+    /* SIGINT 已阻塞时向自身发送不会终止；改为 SIG_IGN 后挂起位应被清除。 */
+    mv      a0, s0
+    li      a1, SIGINT
+    li      a7, __NR_kill
+    ecall
+    bnez    a0, .Lfail
+
+    li      t0, 1
+    sd      t0, 0(sp)
+    li      a0, SIGINT
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+
+    li      t0, (1 << (SIGINT - 1))
+    sd      t0, 48(sp)
+    li      a0, SIG_UNBLOCK
+    addi    a1, sp, 48
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    bnez    a0, .Lfail
+
+    sd      zero, 0(sp)
+    li      a0, SIGINT
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+
+    /* kill 基本参数与默认忽略的 SIGCHLD 检查。 */
+    mv      a0, s0
+    li      a1, 0
+    li      a7, __NR_kill
+    ecall
+    bnez    a0, .Lfail
+
+    mv      a0, s0
+    li      a1, -1
+    li      a7, __NR_kill
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    mv      a0, s0
+    li      a1, 65
+    li      a7, __NR_kill
+    ecall
+    li      t0, -EINVAL
+    bne     a0, t0, .Lfail
+
+    li      a0, 0x7ffff
+    li      a1, 0
+    li      a7, __NR_kill
+    ecall
+    li      t0, -ESRCH
+    bne     a0, t0, .Lfail
+
+    li      a0, -0x7ffff
+    li      a1, 0
+    li      a7, __NR_kill
+    ecall
+    li      t0, -ESRCH
+    bne     a0, t0, .Lfail
+
+    mv      a0, s0
+    li      a1, SIGCHLD
+    li      a7, __NR_kill
+    ecall
+    bnez    a0, .Lfail
+
+    /* c1：阻塞 SIGINT 后发给自身，调用 SIG_UNBLOCK 返回用户态前立即以 SIGINT 终止。 */
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lsig_c1
+    mv      s1, a0
+    addi    t2, sp, 56
+    wait4   s1, t2
+    bne     a0, s1, .Lfail
+    lw      t0, 56(sp)
+    li      t1, SIGINT
+    bne     t0, t1, .Lfail
+
+    /* c2：尚未首次进入 U 模式前收到 SIGTERM，在 task_start 入口直接终止。 */
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lsig_c2
+    mv      s2, a0
+    mv      a0, s2
+    li      a1, SIGTERM
+    li      a7, __NR_kill
+    ecall
+    bnez    a0, .Lfail
+    addi    t2, sp, 56
+    wait4   s2, t2
+    bne     a0, s2, .Lfail
+    lw      t0, 56(sp)
+    li      t1, SIGTERM
+    bne     t0, t1, .Lfail
+
+    /* 进程组信号：同组内 SIG_IGN 的 c3 保持存活，阻塞于 wait4 的 c4 被唤醒并以 SIGINT 终止。 */
+    addi    a0, sp, 48
+    li      a1, 0
+    li      a7, __NR_pipe2
+    ecall
+    bnez    a0, .Lfail
+    lw      s5, 48(sp)          /* s5 = pipe 读端，s6 = pipe 写端。 */
+    lw      s6, 52(sp)
+
+    li      t0, 1
+    sd      t0, 0(sp)
+    li      a0, SIGINT
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lsig_c3
+    mv      s3, a0
+    mv      a0, s3
+    li      a1, 0
+    li      a7, __NR_setpgid
+    ecall
+    bnez    a0, .Lfail
+
+    sd      zero, 0(sp)
+    li      a0, SIGINT
+    mv      a1, sp
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigaction
+    ecall
+    bnez    a0, .Lfail
+
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lsig_c4
+    mv      s4, a0
+    mv      a0, s4
+    mv      a1, s3
+    li      a7, __NR_setpgid
+    ecall
+    bnez    a0, .Lfail
+
+    mv      a0, s5
+    li      a7, __NR_close
+    ecall
+    bnez    a0, .Lfail
+
+    /* 借一次短命子进程让 FIFO 队列前的 c3、c4 及其孙进程全部进入阻塞态。 */
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lsig_yield
+    mv      s7, a0
+    addi    t2, sp, 56
+    wait4   s7, t2
+    bne     a0, s7, .Lfail
+
+    neg     a0, s3
+    li      a1, SIGINT
+    li      a7, __NR_kill
+    ecall
+    bnez    a0, .Lfail
+
+    addi    t2, sp, 56
+    wait4   s4, t2
+    bne     a0, s4, .Lfail
+    lw      t0, 56(sp)
+    li      t1, SIGINT
+    bne     t0, t1, .Lfail
+
+    wait4   s3, t2, WNOHANG
+    bnez    a0, .Lfail
+
+    mv      a0, s6
+    li      a7, __NR_close
+    ecall
+    bnez    a0, .Lfail
+
+    addi    t2, sp, 56
+    wait4   s3, t2
+    bne     a0, s3, .Lfail
+    lw      t0, 56(sp)
+    li      t1, (33 << 8)
+    bne     t0, t1, .Lfail
+    j       .Ldone
+
+.Lsig_c1:
+    li      t0, (1 << (SIGINT - 1))
+    sd      t0, 48(sp)
+    li      a0, SIG_BLOCK
+    addi    a1, sp, 48
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    bnez    a0, .Lfail
+    li      a7, __NR_getpid
+    ecall
+    li      a1, SIGINT
+    li      a7, __NR_kill
+    ecall
+    bnez    a0, .Lfail
+    li      a0, SIG_UNBLOCK
+    addi    a1, sp, 48
+    li      a2, 0
+    li      a3, 8
+    li      a7, __NR_rt_sigprocmask
+    ecall
+    li      a0, 99
+    j       .Lexit
+
+.Lsig_c2:
+    li      a0, 88
+    j       .Lexit
+
+.Lsig_c3:
+    mv      a0, s6
+    li      a7, __NR_close
+    ecall
+    bnez    a0, .Lfail
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lsig_pipe_waiter
+    mv      s1, a0
+    mv      a0, s5
+    li      a7, __NR_close
+    ecall
+    bnez    a0, .Lfail
+    addi    t2, sp, 56
+    wait4   s1, t2
+    bne     a0, s1, .Lfail
+    li      a0, 33
+    j       .Lexit
+
+.Lsig_c4:
+    mv      a0, s6
+    li      a7, __NR_close
+    ecall
+    bnez    a0, .Lfail
+    li      a0, SIGCHLD
+    li      a1, 0
+    li      a7, __NR_clone
+    ecall
+    bltz    a0, .Lfail
+    beqz    a0, .Lsig_pipe_waiter
+    mv      s1, a0
+    mv      a0, s5
+    li      a7, __NR_close
+    ecall
+    bnez    a0, .Lfail
+    addi    t2, sp, 56
+    wait4   s1, t2
+    li      a0, 44
+    j       .Lexit
+
+.Lsig_pipe_waiter:
+    mv      a0, s5
+    mv      a1, sp
+    li      a2, 1
+    li      a7, __NR_read
+    ecall
+    li      a0, 0
+    j       .Lexit
+
+.Lsig_yield:
+    li      a0, 0
+    j       .Lexit
 
 wait_probe_parent_orphans:
     probe_action WAIT_PROBE_SPAWN_EXITED

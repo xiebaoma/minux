@@ -30,6 +30,14 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_close(regs->x[10]);
 	case __NR_exit:
 		sys_exit((int)regs->x[10]);
+	case __NR_kill:
+		return sys_kill((int)regs->x[10], (int)regs->x[11]);
+	case __NR_rt_sigaction:
+		return sys_rt_sigaction((int)regs->x[10], regs->x[11],
+					regs->x[12], regs->x[13]);
+	case __NR_rt_sigprocmask:
+		return sys_rt_sigprocmask((int)regs->x[10], regs->x[11],
+					  regs->x[12], regs->x[13]);
 	case __NR_setpgid:
 		return sys_setpgid((int)regs->x[10], (int)regs->x[11]);
 	case __NR_getpgid:

@@ -150,7 +150,7 @@ void riscv_trap_handler(struct pt_regs *regs)
 		timer_handle_interrupt();
 		/* 定时器已重装，当前任务的完整 trap 现场仍保存在其栈上。 */
 		schedule();
-		return;
+		goto out;
 	}
 	if ((regs->cause & SCAUSE_INTERRUPT) && code == SCAUSE_EXTERNAL) {
 		u32 irq;
@@ -162,16 +162,20 @@ void riscv_trap_handler(struct pt_regs *regs)
 			uart_handle_interrupt();
 			plic_complete(irq);
 		}
-		return;
+		goto out;
 	}
 
 	if (!(regs->cause & SCAUSE_INTERRUPT) && !(regs->status & SSTATUS_SPP)) {
 		handle_user_exception(regs);
-		return;
+		goto out;
 	}
 
 	/* 未处理的异常或中断保留完整现场供排查。 */
 	panic("unhandled %s: cause=%lu sepc=0x%lx stval=0x%lx sstatus=0x%lx",
 	      regs->cause & SCAUSE_INTERRUPT ? "interrupt" : "exception",
 	      code, regs->epc, regs->tval, regs->status);
+
+out:
+	if (!(regs->status & SSTATUS_SPP))
+		signal_deliver_pending();
 }

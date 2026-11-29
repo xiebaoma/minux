@@ -76,7 +76,6 @@ int task_wait_child(int pid, bool nohang, int *status);
 int task_setpgid(int pid, int pgid);
 int task_getpgid(int pid);
 bool task_pgid_exists(int pgid);
-bool task_has_actionable_signal(const struct task_struct *task);
 void task_wake_interruptible(struct task_struct *task);
 
 /* 单 hart，调用者须在普通内核上下文关闭本地中断后主动切换。 */

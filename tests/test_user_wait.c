@@ -26,6 +26,7 @@ extern const char wait_probe_cwd[];
 extern const char wait_probe_getdents[];
 extern const char wait_probe_dirs[];
 extern const char wait_probe_pgrp[];
+extern const char wait_probe_signal[];
 
 _Static_assert(WAIT_PROBE_PAGE_BYTES == PAGE_SIZE, "wait probe page size mismatch");
 
@@ -174,6 +175,8 @@ void test_user_wait(void)
 		  "dirs: libc cwd/fchdir, relative openat/execve, multi-block batched getdents64 and execvp" },
 		{ wait_probe_pgrp, 0, 0, 0,
 		  "pgrp: setpgid/getpgid errors, fork inheritance, execve EACCES and group wait4" },
+		{ wait_probe_signal, 0, 0, 0,
+		  "signal: rt_sigaction/rt_sigprocmask/kill ABI, SIG_IGN discard and delivery" },
 		{ wait_probe_parent_first, 1, 0, 0,
 		  "wait4: parent blocks before child exits and wakes with its PID and status" },
 		{ wait_probe_child_first, 0, 3, 0,

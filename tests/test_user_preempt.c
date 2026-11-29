@@ -4,6 +4,7 @@
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/page.h>
+#include <minux/signal.h>
 #include <minux/string.h>
 #include <minux/task.h>
 #include "test.h"
@@ -132,6 +133,28 @@ static void observe_user_workers(void *arg)
 	      "user: switching back restores the kernel page table and registers");
 	check(task_destroy(probe->workers[0].task), "user: destroy first preempted task");
 	check(task_destroy(probe->workers[1].task), "user: destroy second preempted task");
+
+	/* 验证忙等中的 U 模式任务收到 SIGINT 后在时钟中断返回前终止并释放资源。 */
+	struct user_worker sig_worker = { 0 };
+	if (create_user_worker(&sig_worker, 300)) {
+		int sig_pid = sig_worker.task->pid;
+		unsigned long wait_start = timer_ticks();
+
+		while (sig_worker.stack->reply != 3 * 300 + 1 &&
+		       timer_ticks() - wait_start < 6)
+			schedule();
+		check(sig_worker.stack->reply == 3 * 300 + 1 &&
+		      signal_send_pid(sig_pid, SIGINT) == 0,
+		      "signal: queue SIGINT to a running U-mode worker");
+		wait_start = timer_ticks();
+		while (signal_send_pid(sig_pid, 0) == 0 &&
+		       timer_ticks() - wait_start < 6)
+			schedule();
+		check(signal_send_pid(sig_pid, 0) == -ESRCH,
+		      "signal: preempted U-mode worker terminates on trap return");
+	} else {
+		check(false, "signal: create U-mode worker for trap-return delivery");
+	}
 }
 
 void test_user_preempt(void)

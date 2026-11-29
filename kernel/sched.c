@@ -3,6 +3,7 @@
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/paging.h>
+#include <minux/signal.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
 #include <minux/wait.h>
@@ -142,7 +143,7 @@ int wait_event_interruptible(struct wait_queue *queue, bool (*ready)(void *), vo
 	int err = 0;
 
 	while (!ready(arg)) {
-		if (task_has_actionable_signal(task)) {
+		if (signal_has_pending(task)) {
 			err = -EINTR;
 			break;
 		}
