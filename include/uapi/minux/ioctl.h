@@ -1,0 +1,7 @@
+#ifndef MINUX_UAPI_IOCTL_H
+#define MINUX_UAPI_IOCTL_H
+
+#define TIOCGPGRP 0x540f
+#define TIOCSPGRP 0x5410
+
+#endif

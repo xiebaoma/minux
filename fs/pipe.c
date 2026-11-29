@@ -39,9 +39,14 @@ static ssize_t pipe_read(struct file *file, uintptr_t addr, size_t count)
 	struct pipe *p = file->private_data;
 	unsigned long irq = arch_local_irq_save();
 	size_t done = 0;
+	int err;
 
 	//等待“管道里有数据，或者写端已经关闭”
-	wait_event(&p->readers, readable, p);
+	err = wait_event_interruptible(&p->readers, readable, p);
+	if (err) {
+		arch_local_irq_restore(irq);
+		return err;
+	}
 	if (count > p->used)
 		count = p->used;
 	while (done < count) {
@@ -71,7 +76,9 @@ static ssize_t pipe_write(struct file *file, uintptr_t addr, size_t count)
 	int err = 0;
 
 	while (done < count) {
-		wait_event(&p->writers, writable, &w);
+		err = wait_event_interruptible(&p->writers, writable, &w);
+		if (err)
+			break;
 		if (!p->read_open) {
 			err = -EPIPE;
 			break;

@@ -142,11 +142,13 @@ int wait_event_interruptible(struct wait_queue *queue, bool (*ready)(void *), vo
 	struct task_struct *task = current_task;
 	int err = 0;
 
-	while (!ready(arg)) {
+	for (;;) {
 		if (signal_has_pending(task)) {
 			err = -EINTR;
 			break;
 		}
+		if (ready(arg))
+			break;
 		BUG_ON(!idle_task || task == idle_task);
 		task->state = TASK_INTERRUPTIBLE;
 		list_add_tail(&task->run_list, &queue->tasks);
