@@ -1,9 +1,13 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include "output.h"
+
+static int has_tty;
+static pid_t sh_pgid;
 
 static int say(const char *text)
 {
@@ -24,6 +28,8 @@ static int read_command(char **out)
 		char ch;
 		ssize_t n = read(STDIN_FILENO, &ch, 1);
 		if (n < 0) {
+			if (errno == EINTR)
+				continue;
 			free(line);
 			return -1;
 		}
@@ -296,6 +302,23 @@ static void run_line(char *line)
 		say("sh: pipe failed\n");
 		goto out;
 	}
+
+	sigset_t int_mask, old_mask;
+	if (has_tty) {
+		sigemptyset(&int_mask);
+		sigaddset(&int_mask, SIGINT);
+		if (sigprocmask(SIG_BLOCK, &int_mask, &old_mask) < 0 ||
+		    signal(SIGINT, SIG_DFL) == SIG_ERR) {
+			say("sh: signal failed\n");
+			if (count == 2) {
+				close(ends[0]);
+				close(ends[1]);
+			}
+			goto out;
+		}
+	}
+
+	pid_t pgid = 0;
 	pid_t children[2];
 	int started = 0;
 	for (int i = 0; i < count; i++) {
@@ -305,6 +328,13 @@ static void run_line(char *line)
 			break;
 		}
 		if (!pid) {
+			if (has_tty) {
+				pid_t target_pgid = pgid ? pgid : getpid();
+				setpgid(0, target_pgid);
+				if (i == 0)
+					tcsetpgrp(STDIN_FILENO, target_pgid);
+				sigprocmask(SIG_SETMASK, &old_mask, NULL);
+			}
 			if (count == 2) {
 				if (i == 0) {
 					close(ends[0]);
@@ -316,6 +346,12 @@ static void run_line(char *line)
 			}
 			exec_command(&cmds[i]);
 		}
+		if (has_tty) {
+			if (!pgid)
+				pgid = pid;
+			if (setpgid(pid, pgid) < 0 && errno != EACCES)
+				say("sh: setpgid failed\n");
+		}
 		children[started++] = pid;
 	}
 	/* 先关闭父进程的两端，再等待所有已启动的子进程，读端才能收到 EOF。 */
@@ -323,15 +359,43 @@ static void run_line(char *line)
 		close(ends[0]);
 		close(ends[1]);
 	}
-	for (int i = 0; i < started; i++)
-		if (waitpid(children[i], NULL, 0) < 0)
+	if (has_tty) {
+		if (started > 0 && tcsetpgrp(STDIN_FILENO, pgid) < 0)
+			say("sh: tcsetpgrp failed\n");
+		signal(SIGINT, SIG_IGN);
+		sigprocmask(SIG_SETMASK, &old_mask, NULL);
+	}
+	for (int i = 0; i < started; i++) {
+		while (waitpid(children[i], NULL, 0) < 0) {
+			if (errno == EINTR)
+				continue;
 			say("sh: wait failed\n");
+			break;
+		}
+	}
+	if (has_tty && started > 0) {
+		if (tcsetpgrp(STDIN_FILENO, sh_pgid) < 0)
+			say("sh: tcsetpgrp failed\n");
+	}
 out:
 	free_commands(cmds);
 }
 
 int main(void)
 {
+	has_tty = isatty(STDIN_FILENO);
+	if (has_tty) {
+		sh_pgid = getpid();
+		if (getpgrp() != sh_pgid && setpgid(0, sh_pgid) == 0)
+			tcsetpgrp(STDIN_FILENO, sh_pgid);
+		else
+			sh_pgid = getpgrp();
+		if (signal(SIGINT, SIG_IGN) == SIG_ERR) {
+			say("sh: signal failed\n");
+			return 1;
+		}
+	}
+
 	for (;;) {
 		char *line = NULL;
 
