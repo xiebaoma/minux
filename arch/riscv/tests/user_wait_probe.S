@@ -219,6 +219,12 @@ wait_probe_commands:
 wait_probe_dirs:
     addi    sp, sp, -16
     la      s0, .Ldirs
+    j       .Lrun_test
+
+    .globl wait_probe_signals
+wait_probe_signals:
+    addi    sp, sp, -16
+    la      s0, .Lsignals
 .Lrun_test:
     li      a0, SIGCHLD
     li      a1, 0
@@ -1780,6 +1786,7 @@ wait_probe_fault:
 .Lcommands: .asciz "/test/commands"
 .Lmmap: .asciz "/test/mmap"
 .Ldirs: .asciz "/test/dirs"
+.Lsignals: .asciz "/test/signals"
 .Lconsole: .asciz "/dev/console"
 .Lempty_stdin: .asciz "/tmp/empty-stdin"
 .Linit_path: .asciz "/init"

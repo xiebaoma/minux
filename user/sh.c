@@ -25,41 +25,52 @@ static int read_command(char **out)
 	if (!line)
 		error = "sh: out of memory\n";
 	for (;;) {
-		char ch;
-		ssize_t n = read(STDIN_FILENO, &ch, 1);
+		char buf[128];
+		ssize_t n = read(STDIN_FILENO, buf, has_tty ? sizeof(buf) : 1);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
 			free(line);
 			return -1;
 		}
-		if (!n && !used && !error) {
-			free(line);
-			return 0;
-		}
-		if (!n || ch == '\n')
+		if (!n) {
+			if (!used && !error) {
+				free(line);
+				return 0;
+			}
 			break;
-		if (error)
-			continue;
-		if (!ch) {
-			error = "sh: NUL in command line\n";
-			continue;
 		}
-		if (used + 1 >= cap) {
-			if (cap > (size_t)-1 / 2) {
-				error = "sh: out of memory\n";
+		int done_line = 0;
+		for (ssize_t i = 0; i < n; i++) {
+			char ch = buf[i];
+			if (ch == '\n') {
+				done_line = 1;
+				break;
+			}
+			if (error)
+				continue;
+			if (!ch) {
+				error = "sh: NUL in command line\n";
 				continue;
 			}
-			size_t next_cap = cap * 2;
-			char *grown = realloc(line, next_cap);
-			if (!grown) {
-				error = "sh: out of memory\n";
-				continue;
+			if (used + 1 >= cap) {
+				if (cap > (size_t)-1 / 2) {
+					error = "sh: out of memory\n";
+					continue;
+				}
+				size_t next_cap = cap * 2;
+				char *grown = realloc(line, next_cap);
+				if (!grown) {
+					error = "sh: out of memory\n";
+					continue;
+				}
+				line = grown;
+				cap = next_cap;
 			}
-			line = grown;
-			cap = next_cap;
+			line[used++] = ch;
 		}
-		line[used++] = ch;
+		if (done_line)
+			break;
 	}
 	if (error) {
 		say(error);

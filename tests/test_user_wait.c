@@ -25,6 +25,7 @@ extern const char wait_probe_mmap[];
 extern const char wait_probe_cwd[];
 extern const char wait_probe_getdents[];
 extern const char wait_probe_dirs[];
+extern const char wait_probe_signals[];
 extern const char wait_probe_pgrp[];
 extern const char wait_probe_signal[];
 
@@ -180,6 +181,8 @@ void test_user_wait(void)
 		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
 		{ wait_probe_dirs, 0, 0, 0,
 		  "dirs: libc cwd/fchdir, relative openat/execve, multi-block batched getdents64 and execvp" },
+		{ wait_probe_signals, 0, 0, 0,
+		  "signals: libc pgrp/exec inheritance, group SIGINT paths, tty handoff and script kill" },
 		{ wait_probe_pgrp, 0, 0, 0,
 		  "pgrp: setpgid/getpgid errors, fork inheritance, execve EACCES and group wait4" },
 		{ wait_probe_signal, 0, 0, 0,
@@ -205,7 +208,7 @@ void test_user_wait(void)
 		if (cases[i].entry == wait_probe_exec || cases[i].entry == wait_probe_files ||
 		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
 		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents ||
-		    cases[i].entry == wait_probe_dirs) {
+		    cases[i].entry == wait_probe_dirs || cases[i].entry == wait_probe_signals) {
 			int err = rootfs_init(boot_disk);
 			check(!err, "mount private ramfs for the user file probe");
 			if (err)
