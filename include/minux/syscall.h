@@ -1,7 +1,7 @@
 #ifndef _MINUX_SYSCALL_H
 #define _MINUX_SYSCALL_H
 
-#define WNOHANG 1
+#include <uapi/minux/wait.h>
 
 #ifndef __ASSEMBLER__
 #include <minux/compiler.h>
