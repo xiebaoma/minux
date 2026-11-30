@@ -322,6 +322,7 @@ long sys_getdents64(int fd, uintptr_t dirent, size_t count)
 
 static ssize_t read_to_user(struct file *file, uintptr_t addr, void *buf, size_t count)
 {
+	//数据分块读入内核栈上的 512 字节临时缓冲区
 	ssize_t n = vfs_read_at(file, file->pos, buf, count);
 	size_t copied;
 
