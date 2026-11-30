@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <minux/signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -55,6 +56,17 @@ int dup3(int oldfd, int newfd, int flags)
 	return __syscall_ret(__syscall3(__NR_dup3, oldfd, newfd, flags));
 }
 
+int ioctl(int fd, unsigned long request, ...)
+{
+	__builtin_va_list ap;
+	unsigned long arg;
+
+	__builtin_va_start(ap, request);
+	arg = __builtin_va_arg(ap, unsigned long);
+	__builtin_va_end(ap);
+	return __syscall_ret(__syscall3(__NR_ioctl, fd, request, arg));
+}
+
 int pipe(int fds[2])
 {
 	return __syscall_ret(__syscall2(__NR_pipe2, (long)fds, 0));
@@ -90,6 +102,42 @@ pid_t fork(void)
 pid_t getpid(void)
 {
 	return __syscall0(__NR_getpid);
+}
+
+int setpgid(pid_t pid, pid_t pgid)
+{
+	return __syscall_ret(__syscall2(__NR_setpgid, pid, pgid));
+}
+
+pid_t getpgid(pid_t pid)
+{
+	return __syscall_ret(__syscall1(__NR_getpgid, pid));
+}
+
+pid_t getpgrp(void)
+{
+	return getpgid(0);
+}
+
+pid_t tcgetpgrp(int fd)
+{
+	pid_t pgrp = 0;
+
+	if (ioctl(fd, TIOCGPGRP, &pgrp) < 0)
+		return -1;
+	return pgrp;
+}
+
+int tcsetpgrp(int fd, pid_t pgrp)
+{
+	return ioctl(fd, TIOCSPGRP, &pgrp);
+}
+
+int isatty(int fd)
+{
+	pid_t pgrp;
+
+	return ioctl(fd, TIOCGPGRP, &pgrp) == 0;
 }
 
 int execve(const char *path, char *const argv[], char *const envp[])

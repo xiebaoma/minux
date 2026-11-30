@@ -10,7 +10,7 @@
 
 extern char **environ;
 
-/* 失败时返回 -1（getcwd 返回 NULL）并设置 errno；成功时不修改 errno。 */
+/* 失败时返回 -1（getcwd 返回 NULL，isatty 返回 0）并设置 errno；成功时不修改 errno。 */
 ssize_t read(int fd, void *buf, size_t count);
 ssize_t write(int fd, const void *buf, size_t count);
 int close(int fd);
@@ -22,6 +22,12 @@ char *getcwd(char *buf, size_t size);
 ssize_t getdents64(int fd, void *buf, size_t count);
 pid_t fork(void);
 pid_t getpid(void);
+int setpgid(pid_t pid, pid_t pgid);
+pid_t getpgid(pid_t pid);
+pid_t getpgrp(void);
+pid_t tcgetpgrp(int fd);
+int tcsetpgrp(int fd, pid_t pgrp);
+int isatty(int fd);
 int execve(const char *path, char *const argv[], char *const envp[]);
 int execvp(const char *file, char *const argv[]);
 _Noreturn void _exit(int status);

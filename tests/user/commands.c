@@ -1,8 +1,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -200,6 +202,94 @@ static void test_libc_v13(void)
 	environ = saved_env;
 }
 
+static void test_libc_v14(void)
+{
+	sigset_t set, oldset;
+
+	REQUIRE(WIFEXITED(42 << 8) && WEXITSTATUS(42 << 8) == 42 && !WIFSIGNALED(42 << 8));
+	REQUIRE(WIFEXITED(0) && WEXITSTATUS(0) == 0 && !WIFSIGNALED(0));
+	REQUIRE(WIFSIGNALED(SIGINT) && WTERMSIG(SIGINT) == SIGINT && !WIFEXITED(SIGINT));
+	REQUIRE(!WIFEXITED(0x7f) && !WIFSIGNALED(0x7f));
+
+	errno = 888;
+	REQUIRE(sigemptyset(&set) == 0 && set == 0 && errno == 888);
+	REQUIRE(sigaddset(&set, SIGINT) == 0 && sigaddset(&set, _NSIG) == 0 && errno == 888);
+	REQUIRE(sigismember(&set, SIGINT) == 1 && sigismember(&set, _NSIG) == 1 &&
+		sigismember(&set, SIGTERM) == 0 && errno == 888);
+	REQUIRE(sigdelset(&set, SIGINT) == 0 && sigismember(&set, SIGINT) == 0 && errno == 888);
+	REQUIRE(sigfillset(&set) == 0 && sigismember(&set, 1) == 1 &&
+		sigismember(&set, _NSIG) == 1 && errno == 888);
+
+	REQUIRE(sigemptyset(NULL) == -1 && errno == EINVAL);
+	errno = 0;
+	REQUIRE(sigfillset(NULL) == -1 && errno == EINVAL);
+	errno = 0;
+	REQUIRE(sigaddset(&set, 0) == -1 && errno == EINVAL);
+	errno = 0;
+	REQUIRE(sigdelset(&set, _NSIG + 1) == -1 && errno == EINVAL);
+	errno = 0;
+	REQUIRE(sigismember(&set, -3) == -1 && errno == EINVAL);
+
+	errno = 999;
+	REQUIRE(signal(SIGINT, SIG_IGN) == SIG_DFL && errno == 999);
+	REQUIRE(signal(SIGINT, SIG_DFL) == SIG_IGN && errno == 999);
+	REQUIRE(signal(SIGKILL, SIG_IGN) == SIG_ERR && errno == EINVAL);
+	errno = 0;
+	REQUIRE(signal(SIGINT, SIG_ERR) == SIG_ERR && errno == EINVAL);
+	errno = 0;
+	REQUIRE(sigaction(0, NULL, NULL) == -1 && errno == EINVAL);
+
+	REQUIRE(sigemptyset(&set) == 0 && sigaddset(&set, SIGINT) == 0);
+	errno = 321;
+	REQUIRE(sigprocmask(SIG_BLOCK, &set, &oldset) == 0 && oldset == 0 && errno == 321);
+	REQUIRE(kill(getpid(), SIGINT) == 0 && errno == 321);
+	REQUIRE(signal(SIGINT, SIG_IGN) == SIG_DFL && errno == 321);
+	REQUIRE(sigprocmask(SIG_SETMASK, &oldset, NULL) == 0 && errno == 321);
+	REQUIRE(signal(SIGINT, SIG_DFL) == SIG_IGN && errno == 321);
+	REQUIRE(sigprocmask(99, &set, NULL) == -1 && errno == EINVAL);
+	REQUIRE(kill(-99999, 0) == -1 && errno == ESRCH);
+
+	errno = 456;
+	pid_t self_pgid = getpgrp();
+	REQUIRE(self_pgid > 0 && getpgid(0) == self_pgid &&
+		getpgid(getpid()) == self_pgid && errno == 456);
+	REQUIRE(getpgid(-1) == -1 && errno == EINVAL);
+	errno = 0;
+	REQUIRE(setpgid(-1, 0) == -1 && errno == EINVAL);
+
+	REQUIRE(isatty(-1) == 0 && errno == EBADF);
+	REQUIRE(isatty(STDIN_FILENO) == 0 && errno == ENOTTY);
+	errno = 0;
+	REQUIRE(tcgetpgrp(STDIN_FILENO) == -1 && errno == ENOTTY);
+
+	int tty = open("/dev/console", O_RDONLY);
+	REQUIRE(tty >= 0);
+	errno = 654;
+	REQUIRE(isatty(tty) == 1 && errno == 654);
+	REQUIRE(tcsetpgrp(tty, self_pgid) == 0 && tcgetpgrp(tty) == self_pgid && errno == 654);
+	REQUIRE(tcsetpgrp(tty, 0) == -1 && errno == EINVAL);
+	REQUIRE(tcsetpgrp(tty, 99999) == -1 && errno == ESRCH);
+	REQUIRE(close(tty) == 0);
+
+	int pfd[2];
+	REQUIRE(pipe(pfd) == 0);
+	pid_t child = fork();
+	REQUIRE(child >= 0);
+	if (!child) {
+		char ch;
+		REQUIRE(setpgid(0, 0) == 0 && close(pfd[1]) == 0);
+		(void)read(pfd[0], &ch, 1);
+		_exit(99);
+	}
+	REQUIRE(setpgid(child, child) == 0 && close(pfd[0]) == 0);
+	int status = -1;
+	REQUIRE(waitpid(-child, &status, WNOHANG) == 0);
+	REQUIRE(kill(-child, SIGINT) == 0);
+	REQUIRE(waitpid(-child, &status, 0) == child);
+	REQUIRE(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT && !WIFEXITED(status));
+	REQUIRE(close(pfd[1]) == 0);
+}
+
 int main(int argc, char **argv, char **envp)
 {
 	if (argc == 2 && !strcmp(argv[1], "envcheck")) {
@@ -261,5 +351,6 @@ int main(int argc, char **argv, char **envp)
 	REQUIRE(!memcmp(actual_long, expected_long, exp_len));
 	REQUIRE(read(fd, actual_long, 1) == 0 && close(fd) == 0);
 	test_libc_v13();
+	test_libc_v14();
 	return 0;
 }
