@@ -44,25 +44,6 @@ echo "hello Minux" | cat | wc -l > count
 cat < count
 ```
 
-shell 内建 `cd`，默认通过 `PATH=/bin` 查找命令，也可指定相对或绝对路径。管道各段都可以使用 `<` 和 `>`，脚本在 EOF 返回最后一条有效命令的状态，管道状态取自末段。`wc -l` 从标准输入统计换行符，末尾未换行的片段不计数。`/tmp` 中的文件只保留到本次运行结束，`/disk` 是只读 ext2。按 Ctrl-C 可中断整条前台管道，按 Ctrl-A 后再按 `x` 退出 QEMU。
-
-| 命令 | 说明 |
-|---|---|
-| `make` | 构建内核 `build/minux.elf` 和只读 ext2 镜像 `build/disk.ext2` |
-| `make run` | 构建并启动正式镜像 |
-| `make test` | 构建自测镜像并运行完整回归测试 |
-| `make debug` | 启动 QEMU 并在第一条指令前暂停，GDB 服务监听 `localhost:1234` |
-| `make dump` | 生成反汇编文件 `build/minux.asm` |
-| `make clean` | 清理构建产物 |
-
-`make run` 默认选择 RISC-V，等价于 `make ARCH=riscv run`。工具链、链接脚本、QEMU 机型和汇编入口由 [RISC-V 构建配置](arch/riscv/Makefile) 选择。可用 `CROSS_COMPILE` 覆盖交叉工具链前缀。正式镜像在 `build/`，自测镜像在 `build/test/`。
-
-## 测试
-
-`make test` 先运行三项构建检查，再用同一个自测内核分别启动两张 ext2 测试盘。v2.0 两轮均通过 22 组、643 项内核检查和完整的串口集成测试，磁盘子程序分别返回 42 和 73。用户态测试覆盖匿名映射和堆、目录接口、信号、参数边界、8193 字节的十段管道、逐段重定向、末段退出状态、连续 32 条失败管道后的恢复，以及 `write_all` 的短写和中断重试。串口测试覆盖 `wc -l`、三段管道运行和启动期间的 Ctrl-C、提示符恢复、行编辑、Ctrl-D 和目录操作。命令返回 0 表示完整回归通过。
-
-正式镜像的启动与交互验证步骤、工具链版本和双盘结果记录在回归基线中。[v2.0 发布基线](docs/BASELINE-v2.0.md) · [v1.0 回归基线](docs/BASELINE-v1.0.md)
-
 ## 当前限制
 
 - 正式支持的平台为 QEMU `virt` 上的单 hart RV64。用户程序使用静态 ELF64 和 RV64 软浮点 ABI。内核实现 24 个 Linux RV64 系统调用，按 Minux 支持的参数和标志运行。[系统调用支持表](docs/TRAP.md#系统调用与用户异常) · [ELF 加载](docs/MM.md#v06-静态-elf-与初始栈)
@@ -90,12 +71,3 @@ user/                  /init、hello、echo、cat、pwd、ls、sh、wc（启动�
 tests/                 内核自测和 QEMU 串口集成测试
 docs/                  文件系统、内存管理、调度、FDT、异常与中断设计文档及路线图
 ```
-
-## 设计文档与路线图
-
-- [文件系统](docs/FS.md)
-- [内存管理](docs/MM.md)
-- [内核线程与调度](docs/SCHED.md)
-- [设备树与早期启动](docs/FDT.md)
-- [异常、系统调用与中断](docs/TRAP.md)
-- [v1.0 路线图](docs/ROADMAP.md) · [v2.0 开发路线图](docs/ROADMAP-v2.md)
