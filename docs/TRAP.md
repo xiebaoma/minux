@@ -16,7 +16,19 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 ## 系统调用与用户异常
 
-U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。v0.6 提供 `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）和 `wait4`（260）。v0.7 新增 `openat`（56）、`close`（57）、`pipe2`（59）、`read`（63）和 `write`（64）。v0.8 新增 `dup3`（24），供用户程序把打开的文件或管道端复制到指定 fd。v1.2 新增 `munmap`（215）和 `mmap`（222），用于私有匿名映射与部分解除映射。v1.3 新增 `getcwd`（17）、`chdir`（49）、`fchdir`（50）和 `getdents64`（61），支持工作目录切换、路径反推和目录项枚举。v1.4 新增 `ioctl`（29）、`kill`（129）、`rt_sigaction`（134）、`rt_sigprocmask`（135）、`setpgid`（154）和 `getpgid`（155），支持进程组、信号处置/屏蔽与 TTY 前台组控制。未知调用返回 `-ENOSYS`。分发前将 `sepc` 增加 4，使返回用户态后从下一条指令继续执行。`execve` 成功时用新程序的入口、栈指针和清零后的寄存器替换旧现场，并执行 `fence.i`。
+U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。
+
+| 版本 | 系统调用（编号） |
+|---|---|
+| v0.6 | `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）、`wait4`（260） |
+| v0.7 | `openat`（56）、`close`（57）、`pipe2`（59）、`read`（63）、`write`（64） |
+| v0.8 | `dup3`（24） |
+| v1.2 | `munmap`（215）、`mmap`（222） |
+| v1.3 | `getcwd`（17）、`chdir`（49）、`fchdir`（50）、`getdents64`（61） |
+| v1.4 | `ioctl`（29）、`kill`（129）、`rt_sigaction`（134）、`rt_sigprocmask`（135）、`setpgid`（154）、`getpgid`（155） |
+| v1.5 | `rt_sigpending`（136） |
+
+未知调用返回 `-ENOSYS`。分发前将 `sepc` 增加 4，使返回用户态后从下一条指令继续执行。`execve` 成功时用新程序的入口、栈指针和清零后的寄存器替换旧现场，并执行 `fence.i`。
 
 取指、读和写缺页分别转成对应的内存访问权限。若内存管理成功补页或完成写时复制，保留 `sepc` 并重试原指令。其余同步用户异常会记录 PID、异常号和地址，将异常映射成退出状态中的信号编号，然后通过 `task_exit_current()` 切走。此外，每次从系统调用、定时器抢占或已完成认领的外部中断返回 U 模式前，`riscv_trap_handler()` 都会调用 `signal_deliver_pending()` 投递未屏蔽的待处理信号。父进程可用 `wait4` 读取该状态。[内存管理](MM.md) · [退出与等待](SCHED.md)
 

@@ -39,10 +39,13 @@ v1.4 将就绪队列与等待切换（`kernel/sched.c`）、父子关系与进�
 - `setpgid(pid, pgid)`（154）/ `getpgid(pid)`（155）：`pid == 0` 指代当前进程，`pgid == 0` 指代目标 `pid`。仅允许修改自身或直接子进程（否则 `-ESRCH`）；子进程执行 `execve` 后父进程再修改返回 `-EACCES`；并入非自身 `pgid` 时要求该进程组仍存在（否则 `-EPERM`）。子进程变更进程组时唤醒父进程的 `child_wait`，避免按组 `wait4` 因失去最后一个匹配子进程而永久睡眠。
 - `rt_sigaction(sig, act, oldact, 8)`（134）：支持查询与设置 `SIG_DFL`、`SIG_IGN`（`sa_flags` 须为 `0`，禁止修改 `SIGKILL`/`SIGSTOP`）。设为 `SIG_IGN` 时自动清除该信号的挂起位；`fork` 与 `execve` 均保留 `SIG_IGN` 状态。
 - `rt_sigprocmask(how, set, oldset, 8)`（135）：支持 `SIG_BLOCK`、`SIG_UNBLOCK`、`SIG_SETMASK`，自动剥离 `SIGKILL`/`SIGSTOP` 屏蔽位，`fork` 与 `execve` 保留屏蔽位图。
-- libc 的 `sigpending(set)` 通过 `rt_sigpending`（136）读取当前任务已被屏蔽且正在等待投递的信号集合。查询保留挂起状态。
 - `kill(pid, sig)`（129）：支持单进程（`pid > 0`）、同组（`0`）、除 PID 1 与自身外的广播（`-1`）、指定进程组（`<-1`）及 `sig == 0` 存在性检查。
 
 返回 U 模式前（系统调用返回、定时器抢占返回、PLIC 外部中断完成之后，以及新派生任务在 `task_start()` 首次进入用户态前），`signal_deliver_pending()` 取出最低位未屏蔽且未忽略的待处理信号，记录日志并以信号编号作为 `wait4` 状态终止任务。
+
+## v1.5 挂起信号查询
+
+libc 的 `sigpending(set)` 通过 `rt_sigpending`（136）读取当前任务已被屏蔽且正在等待投递的信号集合。查询保留挂起状态。交互 shell 在将终端交给完整的前台进程组之后查询该集合，再把建组期间挂起的 SIGINT 转发给整组。[Shell 管道与终端交接](FS.md#shell-管道与用户工具)
 
 ## v0.6 派生进程
 
