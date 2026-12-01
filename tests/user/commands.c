@@ -422,8 +422,55 @@ static void test_wc_write_failure(void)
 	check_file("/tmp/wc-err", "wc: write failed\n", sizeof("wc: write failed\n") - 1);
 }
 
+/* 由串口回归启动，让长脚本在正常调度下运行。 */
+static void test_pipeline_recovery(void)
+{
+	enum { rounds = 16 };
+	static const char failures[] =
+		"cat /tmp/pipeline-empty | missing | cat\n"
+		"cat /tmp/pipeline-empty | cat </tmp/pipeline-missing | cat\n";
+	static const char diagnostics[] =
+		"minux$ sh: cannot execute missing\n"
+		"minux$ sh: cannot open /tmp/pipeline-missing\n";
+	static const char recovery[] =
+		"cat /tmp/pipeline-empty | cat | /test/commands argvcheck "
+		"\"hello Minux\" \"\" 'x|<>y' ab\" cd\"\n";
+	static const char result[] = "pipeline recovered\n";
+	static char expected_err[rounds * (sizeof(diagnostics) - 1) + sizeof("minux$ minux$ ") - 1];
+
+	int fd = open("/tmp/pipeline-empty", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+	REQUIRE(fd >= 0 && close(fd) == 0);
+	fd = open("/tmp/pipeline-script", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+	REQUIRE(fd >= 0);
+	/* 32 条失败管道超过 fd 表的容量，最后再执行一条三段管道。 */
+	for (int i = 0; i < rounds; i++) {
+		REQUIRE(write_all(fd, failures, sizeof(failures) - 1) == 0);
+		memcpy(expected_err + i * (sizeof(diagnostics) - 1), diagnostics, sizeof(diagnostics) - 1);
+	}
+	REQUIRE(write_all(fd, recovery, sizeof(recovery) - 1) == 0 && close(fd) == 0);
+	memcpy(expected_err + rounds * (sizeof(diagnostics) - 1), "minux$ minux$ ", sizeof("minux$ minux$ ") - 1);
+
+	REQUIRE(close(STDIN_FILENO) == 0 && open("/tmp/pipeline-script", O_RDONLY) == STDIN_FILENO);
+	REQUIRE(close(STDOUT_FILENO) == 0);
+	fd = open("/tmp/pipeline-err", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+	REQUIRE(fd == STDOUT_FILENO && dup3(fd, STDERR_FILENO, 0) == STDERR_FILENO && close(fd) == 0);
+	char *shell[] = { "/bin/sh", NULL };
+	check_command(shell, 37, result, sizeof(result) - 1);
+	check_file("/tmp/pipeline-err", expected_err, sizeof(expected_err));
+}
+
 int main(int argc, char **argv, char **envp)
 {
+	if (argc == 2 && !strcmp(argv[1], "pipeline-recovery")) {
+		test_pipeline_recovery();
+		return 0;
+	}
+	if (argc > 1 && !strcmp(argv[1], "argvcheck")) {
+		REQUIRE(argc == 6 && !strcmp(argv[2], "hello Minux") && !strcmp(argv[3], ""));
+		REQUIRE(!strcmp(argv[4], "x|<>y") && !strcmp(argv[5], "ab cd"));
+		REQUIRE(write_all(STDOUT_FILENO, "pipeline recovered\n", sizeof("pipeline recovered\n") - 1) == 0);
+		return 37;
+	}
 	if (argc == 2 && !strcmp(argv[1], "interrupt")) {
 		kill(getpid(), SIGINT);
 		return 99;
