@@ -7,7 +7,7 @@
 | 路径 | 来源和用途 |
 |---|---|
 | `/init` | initramfs 中的 ELF，由内核启动 |
-| `/bin` | initramfs 中的命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`） |
+| `/bin` | initramfs 中的命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`） |
 | `/tmp` | 可写 ramfs，保存本次启动创建的文件 |
 | `/dev/console` | 串口 TTY，连接初始进程的标准输入、输出和错误 |
 | `/disk/bin/child` | 只读 ext2 中的 ELF，可由 `/init` 或交互式 shell 执行 |

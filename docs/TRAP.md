@@ -18,15 +18,14 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。
 
-| 版本 | 系统调用（编号） |
-|---|---|
-| v0.6 | `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）、`wait4`（260） |
-| v0.7 | `openat`（56）、`close`（57）、`pipe2`（59）、`read`（63）、`write`（64） |
-| v0.8 | `dup3`（24） |
-| v1.2 | `munmap`（215）、`mmap`（222） |
-| v1.3 | `getcwd`（17）、`chdir`（49）、`fchdir`（50）、`getdents64`（61） |
-| v1.4 | `ioctl`（29）、`kill`（129）、`rt_sigaction`（134）、`rt_sigprocmask`（135）、`setpgid`（154）、`getpgid`（155） |
-| v1.5 | `rt_sigpending`（136） |
+| v2.0 支持范围 | 系统调用（RV64 编号） | 参数和行为 |
+|---|---|---|
+| 路径与目录 | `getcwd`（17）、`chdir`（49）、`fchdir`（50）、`openat`（56）、`getdents64`（61） | 相对路径按工作目录或目录 fd 解析，目录可分批枚举。[VFS 路径与目录](FS.md#vfs-路径工作目录与目录枚举) |
+| 文件与管道 | `dup3`（24）、`close`（57）、`pipe2`（59）、`read`（63）、`write`（64） | `dup3` 和 `pipe2` 的 flags 需为 0，管道容量为 4096 字节。[文件描述符与管道](FS.md#标准流复制与管道) |
+| 控制台 | `ioctl`（29） | 串口 TTY 支持 `TIOCGPGRP` 和 `TIOCSPGRP`。[串口与前台进程组](FS.md#串口按行输入与前台进程组) |
+| 进程 | `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）、`wait4`（260） | `clone` 提供 `fork` 语义，flags 为 `SIGCHLD`，栈参数为 0。`execve` 加载静态 RV64 ELF。`wait4` 支持阻塞等待和 `WNOHANG`，`rusage` 需为 `NULL`。[退出与等待](SCHED.md#v06-退出与等待) · [ELF 与初始栈](MM.md#v06-静态-elf-与初始栈) |
+| 信号与进程组 | `kill`（129）、`rt_sigaction`（134）、`rt_sigprocmask`（135）、`rt_sigpending`（136）、`setpgid`（154）、`getpgid`（155） | 信号处理方式支持 `SIG_DFL` 和 `SIG_IGN`，信号位图参数为 8 字节。[进程组与信号](SCHED.md#v14-进程组与信号) · [挂起信号查询](SCHED.md#v15-挂起信号查询) |
+| 虚拟内存 | `munmap`（215）、`mmap`（222） | `mmap` 支持私有匿名映射，`munmap` 支持解除部分映射。[映射标志与 VMA 拆分](MM.md#v12-私有匿名映射与-vma-拆分) |
 
 未知调用返回 `-ENOSYS`。分发前将 `sepc` 增加 4，使返回用户态后从下一条指令继续执行。`execve` 成功时用新程序的入口、栈指针和清零后的寄存器替换旧现场，并执行 `fence.i`。
 
@@ -46,7 +45,7 @@ SBI TIME 的参数是绝对时间，且设置未来的截止时间会清除待�
 
 PLIC 为 UART IRQ 设置正优先级、打开 S 上下文的 enable 位，并把阈值设为 0。UART 保留 OpenSBI 配置的波特率，开启接收 FIFO 与接收数据中断；最后打开 `sie.SEIE`。收到字符时，UART 向 PLIC 请求中断，CPU 进入 `scause=9` 的 trap。处理代码从 PLIC 认领 IRQ，读空 UART 接收 FIFO 并逐字节调用 `tty_receive_char()`，再向 PLIC 写回同一 IRQ 号表示完成。PLIC 寄存器布局和认领流程见 [PLIC 规范](https://docs.riscv.org/reference/hardware/plic/_attachments/riscv-plic.pdf)。
 
-通用 TTY 代码负责输入缓冲、行编辑、回显和唤醒读者。回显和日志都通过早期控制台输出。[串口按行输入](FS.md#串口按行输入)
+通用 TTY 代码负责输入缓冲、行编辑、回显和唤醒读者。回显和日志都通过早期控制台输出。[串口按行输入](FS.md#串口按行输入与前台进程组)
 
 ## 验证
 

@@ -2,7 +2,7 @@
 
 Minux 是一个面向 RISC-V 64 的类 Unix 宏内核。它参照 Linux 的内核架构，使用 Linux RISC-V 系统调用 ABI 的一个子集运行自带的用户态程序。
 
-**v1.5 支持多级前台管道、单引号和双引号，以及 `wc -l`。** 当前支持 RISC-V 64，通过 OpenSBI 在 QEMU `virt` 上以单 hart 启动。内核提供 Sv39 虚拟内存、私有匿名 `mmap`/`munmap`、抢占式调度、进程组、信号投递、可中断等待和 VFS。用户环境包含支持 Ctrl-C 的串口 TTY、自带 libc、shell，以及 `echo`、`cat`、`pwd`、`ls` 和 `wc`。
+**Minux v2.0** 支持通过 OpenSBI 在 QEMU `virt` 上以单 hart 启动。相较于 v1.0，v2.0 将架构相关构建和启动代码集中到 RISC-V 平台层，加入私有匿名 `mmap`/`munmap`、用户态堆、工作目录和目录遍历、进程组及可中断等待。shell 支持按 `PATH` 查找命令、单引号和双引号、多级前台管道、逐段重定向，并能用 Ctrl-C 中断整条前台管道。[Minux v2.0 发布页](https://github.com/xiebaoma/minux/releases/tag/v2.0)
 
 ## 设计目标
 
@@ -31,7 +31,7 @@ brew install qemu riscv64-elf-gcc python e2fsprogs
 ## 构建与运行
 
 ```bash
-git clone --branch main https://github.com/xiebaoma/minux.git
+git clone --branch v2.0 https://github.com/xiebaoma/minux.git
 cd minux
 make run
 ```
@@ -59,9 +59,15 @@ shell 内建 `cd`，默认通过 `PATH=/bin` 查找命令，也可指定相对�
 
 ## 测试
 
-`make test` 先运行三项构建检查，再用同一个自测内核分别启动两张 ext2 测试盘。两轮均应报告 `643/643 passed, all OK`，并分别回收返回 42 和 73 的磁盘子程序。用户态测试覆盖引号与参数边界、8193 字节的十段管道、逐段重定向、末段退出状态、连续 32 条失败管道后的恢复，以及 `write_all` 的短写和中断重试。串口测试覆盖 `wc -l`、三段管道运行和启动期间的 Ctrl-C、提示符恢复、行编辑、Ctrl-D 和目录操作。命令返回 0 表示完整回归通过。
+`make test` 先运行三项构建检查，再用同一个自测内核分别启动两张 ext2 测试盘。v2.0 两轮均通过 22 组、643 项内核检查和完整的串口集成测试，磁盘子程序分别返回 42 和 73。用户态测试覆盖匿名映射和堆、目录接口、信号、参数边界、8193 字节的十段管道、逐段重定向、末段退出状态、连续 32 条失败管道后的恢复，以及 `write_all` 的短写和中断重试。串口测试覆盖 `wc -l`、三段管道运行和启动期间的 Ctrl-C、提示符恢复、行编辑、Ctrl-D 和目录操作。命令返回 0 表示完整回归通过。
 
-RISC-V 配置从 `arch/riscv/tests/` 选择 Sv39 测试和四个汇编探针。内核依次执行启动自测、rootfs 自测和开中断后的运行时自测，共 22 组。[v1.0 基线](docs/BASELINE-v1.0.md)
+正式镜像的启动与交互验证步骤、工具链版本和双盘结果记录在回归基线中。[v2.0 发布基线](docs/BASELINE-v2.0.md) · [v1.0 回归基线](docs/BASELINE-v1.0.md)
+
+## 当前限制
+
+- 正式支持的平台为 QEMU `virt` 上的单 hart RV64。用户程序使用静态 ELF64 和 RV64 软浮点 ABI。内核实现 24 个 Linux RV64 系统调用，按 Minux 支持的参数和标志运行。[系统调用支持表](docs/TRAP.md#系统调用与用户异常) · [ELF 加载](docs/MM.md#v06-静态-elf-与初始栈)
+- `mmap` 支持私有匿名映射。`/tmp` 使用易失的 ramfs，`/disk` 以只读方式挂载 ext2。[内存管理](docs/MM.md#v12-私有匿名映射与-vma-拆分) · [文件系统](docs/FS.md#启动和挂载)
+- shell 支持简单命令、前台管道及 `<`、`>`。变量展开、通配符、后台作业和追加重定向留待后续版本。[Shell 管道与用户工具](docs/FS.md#shell-管道与用户工具)
 
 ## 目录结构
 
