@@ -4,6 +4,7 @@
 #include <asm/selftest.h>
 #include <minux/selftest.h>
 #include <minux/console.h>
+#include <minux/printk.h>
 #include <minux/string.h>
 #include "test.h"
 
@@ -111,4 +112,7 @@ void run_runtime_selftests(void)
 	test_puts("/");
 	test_putu(all_total);
 	test_puts(all_failures ? " passed, FAILED ====\n" : " passed, all OK ====\n");
+
+	/* 串口集成测试依赖 exec 和 exit 的进程跟踪日志。 */
+	console_loglevel = CONSOLE_LOGLEVEL_ALL;
 }
