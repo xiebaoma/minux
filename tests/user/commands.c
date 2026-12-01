@@ -7,6 +7,7 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../../user/sh_parse.h"
 
 #define REQUIRE(expr) do { if (!(expr)) _exit(__LINE__); } while (0)
 
@@ -290,6 +291,31 @@ static void test_libc_v14(void)
 	REQUIRE(close(pfd[1]) == 0);
 }
 
+static void test_shell_parser(void)
+{
+	char line[] = "echo '' \"\" ab\" cd\"'ef' 'x|<>y'|\"cat\"<'in file'>\"out file\"|a|b|c";
+	struct pipeline pipeline = { 0 };
+	REQUIRE(parse_line(line, &pipeline) == NULL && pipeline.count == 5);
+
+	const struct command *cmd = &pipeline.commands[0];
+	REQUIRE(cmd->argc == 5 && cmd->argv[5] == NULL && cmd->nredirects == 0);
+	REQUIRE(!strcmp(cmd->argv[0], "echo") && !strcmp(cmd->argv[1], ""));
+	REQUIRE(!strcmp(cmd->argv[2], "") && !strcmp(cmd->argv[3], "ab cdef"));
+	REQUIRE(!strcmp(cmd->argv[4], "x|<>y"));
+
+	cmd = &pipeline.commands[1];
+	REQUIRE(cmd->argc == 1 && !strcmp(cmd->argv[0], "cat") && cmd->argv[1] == NULL);
+	REQUIRE(cmd->nredirects == 2);
+	REQUIRE(cmd->redirects[0].target == STDIN_FILENO && !strcmp(cmd->redirects[0].path, "in file"));
+	REQUIRE(cmd->redirects[1].target == STDOUT_FILENO && !strcmp(cmd->redirects[1].path, "out file"));
+	for (size_t i = 2; i < pipeline.count; i++) {
+		cmd = &pipeline.commands[i];
+		REQUIRE(cmd->argc == 1 && cmd->argv[1] == NULL && cmd->nredirects == 0);
+		REQUIRE(cmd->argv[0][0] == 'a' + (int)i - 2 && cmd->argv[0][1] == '\0');
+	}
+	free_pipeline(&pipeline);
+}
+
 int main(int argc, char **argv, char **envp)
 {
 	if (argc == 2 && !strcmp(argv[1], "envcheck")) {
@@ -352,5 +378,6 @@ int main(int argc, char **argv, char **envp)
 	REQUIRE(read(fd, actual_long, 1) == 0 && close(fd) == 0);
 	test_libc_v13();
 	test_libc_v14();
+	test_shell_parser();
 	return 0;
 }

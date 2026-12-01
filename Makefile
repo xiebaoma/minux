@@ -111,6 +111,7 @@ USER_LIBDIR := $(BUILD)/user/libc
 USER_CRT := $(BUILD)/$(ARCH_CRT_SRC:.S=.o)
 USER_SYSCALLS := $(BUILD)/$(ARCH_SYSCALLS_SRC:.S=.o)
 USER_OBJS := $(addprefix $(BUILD)/user/,$(addsuffix .o,$(USER_COMMANDS)))
+USER_OBJS += $(BUILD)/user/sh_parse.o
 USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o \
                        $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
@@ -125,13 +126,15 @@ $(USER_LIBDIR)/libc.a: $(LIBC_OBJS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
-$(ROOTDIR)/bin/%: $(BUILD)/user/%.o $(USER_CRT) $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
-	@mkdir -p $(dir $@)
-	$(LD) $(USER_LDFLAGS) -o $@ $(USER_CRT) $< $(USER_LIBDIR)/libc.a
+$(ROOTDIR)/bin/sh $(ROOTDIR)/test/commands: $(BUILD)/user/sh_parse.o
 
-$(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals: $(ROOTDIR)/test/%: $(BUILD)/tests/user/%.o $(USER_CRT) $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+$(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
-	$(LD) $(USER_LDFLAGS) -o $@ $(USER_CRT) $< $(USER_LIBDIR)/libc.a
+	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
+
+$(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
 $(ROOTDIR)/test/pipes: $(PIPE_TEST_OBJ) $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)

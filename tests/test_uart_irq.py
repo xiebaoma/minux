@@ -171,6 +171,24 @@ def main():
             if message not in command_output(command):
                 raise RuntimeError(f"missing shell diagnostic for {command!r}")
 
+        command_output(b"""echo "a|b<c>d" '' ab" cd"|cat>'/tmp/quoted file'""")
+        for command, message in [
+            (b"echo overwrite>'/tmp/quoted file'|cat|cat", b"execution supports at most two pipeline stages"),
+            (b"""echo overwrite>'/tmp/quoted file'|cat|cat "open""", b"unmatched quote"),
+            (b"echo 'open", b"unmatched quote"),
+            (b"|cat", b"invalid pipeline"),
+            (b"echo bad||cat", b"invalid pipeline"),
+            (b"echo bad|cat|  ", b"missing command"),
+            (b"echo bad|cat|cat<", b"missing redirection path"),
+            (b"echo bad>|cat", b"missing redirection path"),
+        ]:
+            result = command_output(command)
+            if b"sh: " + message not in result or b": exec " in result:
+                raise RuntimeError(f"shell did not reject the whole line for {command!r}")
+        readback = command_output(b'cat<"/tmp/quoted file"')
+        if b"\r\na|b<c>d  ab cd\r\n" not in readback:
+            raise RuntimeError("quoted pipeline output changed or shell failed to recover")
+
         if command_output(b"cd /disk/bin"):
             raise RuntimeError("unexpected output from builtin cd /disk/bin")
         pwd_out = command_output(b"pwd")

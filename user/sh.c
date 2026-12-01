@@ -5,6 +5,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include "output.h"
+#include "sh_parse.h"
 
 static int has_tty;
 static pid_t sh_pgid;
@@ -80,118 +81,6 @@ static int read_command(char **out)
 	line[used] = '\0';
 	*out = line;
 	return 1;
-}
-
-struct redirect {
-	int target;
-	char *path;
-};
-
-struct command {
-	char **argv;
-	size_t argc;
-	size_t argv_cap;
-	struct redirect *redirects;
-	size_t nredirects;
-	size_t redirects_cap;
-};
-
-static void free_commands(struct command cmds[2])
-{
-	for (int i = 0; i < 2; i++) {
-		free(cmds[i].argv);
-		free(cmds[i].redirects);
-	}
-}
-
-static int push_arg(struct command *cmd, char *word)
-{
-	if (cmd->argc + 2 > cmd->argv_cap) {
-		size_t cap = cmd->argv_cap ? cmd->argv_cap * 2 : 8;
-		if (cap < cmd->argc + 2 || cap > (size_t)-1 / sizeof(*cmd->argv))
-			return -1;
-		char **grown = realloc(cmd->argv, cap * sizeof(*cmd->argv));
-		if (!grown)
-			return -1;
-		cmd->argv = grown;
-		cmd->argv_cap = cap;
-	}
-	cmd->argv[cmd->argc++] = word;
-	cmd->argv[cmd->argc] = NULL;
-	return 0;
-}
-
-static int push_redirect(struct command *cmd, int target, char *path)
-{
-	if (cmd->nredirects == cmd->redirects_cap) {
-		size_t cap = cmd->redirects_cap ? cmd->redirects_cap * 2 : 4;
-		if (cap <= cmd->nredirects || cap > (size_t)-1 / sizeof(*cmd->redirects))
-			return -1;
-		struct redirect *grown = realloc(cmd->redirects, cap * sizeof(*cmd->redirects));
-		if (!grown)
-			return -1;
-		cmd->redirects = grown;
-		cmd->redirects_cap = cap;
-	}
-	cmd->redirects[cmd->nredirects++] = (struct redirect){ target, path };
-	return 0;
-}
-
-static int is_operator(char ch)
-{
-	return ch == '|' || ch == '<' || ch == '>';
-}
-
-/* 在原行中终止单词。保留刚被覆盖的分隔符，因此操作符两侧不要求空格。 */
-static const char *parse_line(char *line, struct command cmds[2], int *count)
-{
-	struct command *cmd = &cmds[0];
-	char pending = 0;
-
-	*count = 1;
-	for (;;) {
-		char *word = line;
-		while (*line && *line != ' ' && *line != '\t' && !is_operator(*line))
-			line++;
-		char separator = *line;
-		if (separator)
-			*line++ = '\0';
-		if (*word && pending) {
-			int target = pending == '<' ? STDIN_FILENO : STDOUT_FILENO;
-			if (push_redirect(cmd, target, word) < 0)
-				return "sh: out of memory\n";
-			pending = 0;
-		} else if (*word) {
-			if (push_arg(cmd, word) < 0)
-				return "sh: out of memory\n";
-		}
-
-		if (!separator)
-			break;
-		if (!is_operator(separator))
-			continue;
-		if (pending)
-			return "sh: missing redirection path\n";
-		if (separator == '|') {
-			if (*count == 2 || !cmd->argc)
-				return "sh: invalid pipeline\n";
-			*count = 2;
-			cmd = &cmds[1];
-		} else {
-			pending = separator;
-		}
-	}
-	if (pending)
-		return "sh: missing redirection path\n";
-	if (*count == 1 && !cmd->argc && !cmd->nredirects) {
-		*count = 0;
-		return NULL;
-	}
-	for (int i = 0; i < *count; i++) {
-		if (!cmds[i].argc)
-			return "sh: missing command\n";
-	}
-	return NULL;
 }
 
 static const char *cd_reason(int err)
@@ -294,11 +183,16 @@ static _Noreturn void exec_command(const struct command *cmd)
 
 static void run_line(char *line)
 {
-	struct command cmds[2] = { 0 };
-	int count = 0;
-	const char *error = parse_line(line, cmds, &count);
+	struct pipeline pipeline = { 0 };
+	const char *error = parse_line(line, &pipeline);
 	if (error) {
 		say(error);
+		goto out;
+	}
+	struct command *cmds = pipeline.commands;
+	size_t count = pipeline.count;
+	if (count > 2) {
+		say("sh: execution supports at most two pipeline stages\n");
 		goto out;
 	}
 	if (!count)
@@ -332,7 +226,7 @@ static void run_line(char *line)
 	pid_t pgid = 0;
 	pid_t children[2];
 	int started = 0;
-	for (int i = 0; i < count; i++) {
+	for (size_t i = 0; i < count; i++) {
 		pid_t pid = fork();
 		if (pid < 0) {
 			say("sh: fork failed\n");
@@ -389,7 +283,7 @@ static void run_line(char *line)
 			say("sh: tcsetpgrp failed\n");
 	}
 out:
-	free_commands(cmds);
+	free_pipeline(&pipeline);
 }
 
 int main(void)
