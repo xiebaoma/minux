@@ -12,10 +12,15 @@
 #define TTY_INTR 3 /* Ctrl-C 清空输入环并向前台进程组发送 SIGINT。 */
 #define TTY_EOF  4 /* Ctrl-D 在队列中标记行结束，读时不交给用户。 */
 
-/* 单 hart：接收中断与 read 在关中断区间操作同一环。下标单调递增，
- * [head, committed) 已提交，[committed, tail) 仍可退格。 */
+/* 单 hart：接收中断与 read 在关中断区间操作同一环。[head, committed) 已提交，
+ * 光标在可编辑区间 [committed, tail] 内移动。 
+ [ head .......... committed .......... cursor .......... tail ]
+  └── 已提交、等 read() 取走 ──┘└─ 光标左边 ─┘└─ 光标右边 ─┘
+                                ^ 当前编辑行，尚未提交
+ */
 static u8 input[TTY_BUF_SIZE];
-static size_t head, committed, tail;
+static size_t head, committed, cursor, tail;
+static enum { KEY_PLAIN, KEY_ESC, KEY_ARROW, KEY_SKIP_CSI } key_state;
 static int tty_fg_pgrp;
 static struct wait_queue readers = { .tasks = LIST_HEAD_INIT(readers.tasks) };
 
@@ -36,20 +41,125 @@ int tty_get_fg_pgrp(void)
 	return pgid;
 }
 
+static void echo_range(size_t start, size_t end)
+{
+	while (start != end) {
+		size_t offset = start % TTY_BUF_SIZE;
+		size_t len = TTY_BUF_SIZE - offset;
+		if (len > end - start)
+			len = end - start;
+		early_console_write((const char *)&input[offset], len);
+		start += len;
+	}
+}
+
+/* 每行首次输入时用 DECSC 保存提示符后的起点。重放前缀也能跨过制表符。 */
+static void echo_to_cursor(void)
+{
+	early_console_write("\0338", 2);
+	echo_range(committed, cursor);
+}
+
+static void redraw_line(void)
+{
+	early_console_write("\0338", 2);
+	echo_range(committed, tail);
+	early_console_write("\033[K", 3);
+	echo_to_cursor();
+}
+
+static bool is_continuation(size_t pos)
+{
+	return (input[pos % TTY_BUF_SIZE] & 0xc0) == 0x80;
+}
+
+/* 有完整的 UTF-8 字节序列时整段移动，其他输入仍按单字节编辑。 */
+static size_t next_char(size_t pos)
+{
+	u8 ch = input[pos % TTY_BUF_SIZE];
+	size_t len = 1;
+	if (ch >= 0xc2 && ch <= 0xdf)
+		len = 2;
+	else if (ch >= 0xe0 && ch <= 0xef)
+		len = 3;
+	else if (ch >= 0xf0 && ch <= 0xf4)
+		len = 4;
+	if (tail - pos < len)
+		return pos + 1;
+	for (size_t i = 1; i < len; i++)
+		if (!is_continuation(pos + i))
+			return pos + 1;
+	return pos + len;
+}
+
+static size_t previous_char(void)
+{
+	size_t pos = cursor - 1;
+	while (pos != committed && cursor - pos < 4 && is_continuation(pos))
+		pos--;
+	return next_char(pos) == cursor ? pos : cursor - 1;
+}
+
+/* CSI 和 SS3 方向键可能分多次中断到达。其他 CSI 键也不能混入命令。 */
+static bool handle_cursor_key(u8 ch)
+{
+	if (ch == '\033') {
+		key_state = KEY_ESC;
+		return true;
+	}
+	if (key_state == KEY_ESC && (ch == '[' || ch == 'O')) {
+		key_state = KEY_ARROW;
+		return true;
+	}
+	if (key_state == KEY_ARROW || key_state == KEY_SKIP_CSI) {
+		if (ch >= 0x20 && ch <= 0x3f) {
+			key_state = KEY_SKIP_CSI;
+			return true;
+		}
+		if (ch >= 0x40 && ch <= 0x7e) {
+			if (key_state == KEY_ARROW && ch == 'D' && cursor != committed) {
+				cursor = previous_char();
+				echo_to_cursor();
+			} else if (key_state == KEY_ARROW && ch == 'C' && cursor != tail) {
+				size_t next = next_char(cursor);
+				echo_range(cursor, next);
+				cursor = next;
+			}
+			key_state = KEY_PLAIN;
+			return true;
+		}
+	}
+	key_state = KEY_PLAIN;
+	return false;
+}
+
 void tty_receive_char(u8 ch)
 {
+	if (handle_cursor_key(ch))
+		return;
 	if (ch == TTY_INTR) {
-		head = committed = tail = 0;
+		echo_range(cursor, tail);
+		head = committed = cursor = tail = 0;
 		early_console_write("^C\n", 3);
 		if (tty_fg_pgrp > 0)
 			signal_send_pgid(tty_fg_pgrp, SIGINT);
 		return;
 	}
 	if (ch == '\b' || ch == 0x7f) {
-		if (tail != committed) {
-			tail--;
+		if (cursor == committed)
+			return;
+		size_t old_cursor = cursor;
+		cursor = previous_char();
+		size_t removed = old_cursor - cursor;
+		tail -= removed;
+		if (cursor == tail && input[cursor % TTY_BUF_SIZE] >= ' ' &&
+		    input[cursor % TTY_BUF_SIZE] <= '~') {
 			early_console_write("\b \b", 3);
+			return;
 		}
+		for (size_t i = cursor; i != tail; i++)
+			input[i % TTY_BUF_SIZE] = input[(i + removed) % TTY_BUF_SIZE];
+		redraw_line();
 		return;
 	}
 	if (ch == '\r')
@@ -58,13 +168,25 @@ void tty_receive_char(u8 ch)
 	/* 留一个位置给换行或 EOF，使长行始终能提交。 */
 	if (tail - head >= (end ? TTY_BUF_SIZE : TTY_BUF_SIZE - 1))
 		return;
-	input[tail++ % TTY_BUF_SIZE] = ch;
-	if (ch != TTY_EOF)
-		early_console_write((const char *)&ch, 1);
 	if (end) {
-		committed = tail;
+		echo_range(cursor, tail);
+		input[tail++ % TTY_BUF_SIZE] = ch;
+		if (ch == '\n')
+			early_console_write("\n", 1);
+		committed = cursor = tail;
 		wake_up_all(&readers);
+		return;
 	}
+	if (tail == committed)
+		early_console_write("\0337", 2);
+	for (size_t i = tail; i != cursor; i--)
+		input[i % TTY_BUF_SIZE] = input[(i - 1) % TTY_BUF_SIZE];
+	input[cursor++ % TTY_BUF_SIZE] = ch;
+	tail++;
+	if (cursor == tail)
+		early_console_write((const char *)&ch, 1);
+	else
+		redraw_line();
 }
 
 static bool line_ready(void *arg)

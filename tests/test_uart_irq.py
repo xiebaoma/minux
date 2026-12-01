@@ -139,9 +139,14 @@ def main(args):
         long_out = wait_for(long_text + b"\r\n", echo_start)
         prompt = wait_for(PROMPT, wait_for(b"user task " + echo_pid + b": exit 0\r\n", long_out))
 
-        send(b"echo hello\n")
-        echo_pid, echo_start = wait_for_child_exec(b"/bin/echo", prompt, init[1])
-        hello = wait_for(b"hello\r\n", echo_start)
+        # Insert between two quotes, erase a typo, then edit on both sides of the 'o'.
+        send(b'\x1b[D\x7fecho ""\x1b[Dhex\x7flo\x1b[Dl')
+        painted = wait_for(b'echo "hello"\x1b[K', prompt)
+        send(b"\x1b[C!\n")
+        echo_pid, echo_start = wait_for_child_exec(b"/bin/echo", painted, init[1])
+        hello = wait_for(b"hello!\r\n", echo_start)
+        if output[echo_start:hello] != b"hello!\r\n":
+            raise RuntimeError("in-line editing changed the quoted argument")
         prompt = wait_for(PROMPT, wait_for(b"user task " + echo_pid + b": exit 0\r\n", hello))
         send(b"/bin/echo" + b" x" * 32 + b"\n")
         too_many = wait_for(b"sh: argument list too long\r\n", prompt)
