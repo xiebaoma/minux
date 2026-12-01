@@ -13,6 +13,8 @@ extern char **environ;
 /* 失败时返回 -1（getcwd 返回 NULL，isatty 返回 0）并设置 errno；成功时不修改 errno。 */
 ssize_t read(int fd, void *buf, size_t count);
 ssize_t write(int fd, const void *buf, size_t count);
+/* 完整写出 count 字节返回 0；短写后续写，EINTR 时重试。 */
+int write_all(int fd, const void *buf, size_t count);
 int close(int fd);
 int dup3(int oldfd, int newfd, int flags);
 int pipe(int fds[2]);

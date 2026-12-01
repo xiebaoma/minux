@@ -2,7 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
-#include "output.h"
+#include <unistd.h>
 
 static void report_error(const char *path)
 {

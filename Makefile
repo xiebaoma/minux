@@ -95,7 +95,7 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
-USER_COMMANDS := hello echo cat pwd ls sh
+USER_COMMANDS := hello echo cat pwd ls sh wc
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
 ROOT_DIRS := bin tmp dev disk
 ifeq ($(TEST),1)
@@ -117,7 +117,7 @@ USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
              $(USER_LIBDIR)/string.o $(USER_LIBDIR)/malloc.o \
              $(USER_LIBDIR)/env.o $(USER_LIBDIR)/dirent.o \
-             $(USER_LIBDIR)/signal.o
+             $(USER_LIBDIR)/signal.o $(USER_LIBDIR)/write_all.o
 
 $(USER_OBJS) $(USER_CRT) $(LIBC_OBJS) $(USER_TEST_LIBC_OBJS): CFLAGS := $(USER_CFLAGS)
 $(USER_SYSCALLS) $(USER_LIBDIR)/sys.o $(USER_LIBDIR)/signal.o: CPPFLAGS += -I$(ARCH_DIR)/include
@@ -128,6 +128,7 @@ $(USER_LIBDIR)/libc.a: $(LIBC_OBJS)
 	$(AR) rcs $@ $^
 
 $(ROOTDIR)/bin/sh $(ROOTDIR)/test/commands: $(BUILD)/user/sh_parse.o
+$(ROOTDIR)/test/commands: USER_LDFLAGS += --wrap=write
 
 # 在第二次 fork 处精确重现建组中断或启动失败，运行同一份 shell 执行器。
 $(ROOTDIR)/test/sh: $(USER_CRT) $(BUILD)/user/sh.o $(BUILD)/user/sh_parse.o $(BUILD)/tests/user/sh_fork.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
