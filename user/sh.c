@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
-#include "output.h"
+#include <unistd.h>
 #include "sh_parse.h"
 
 static int has_tty;

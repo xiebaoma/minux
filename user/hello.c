@@ -5,8 +5,7 @@ int main(int argc, char **argv, char **envp)
 {
 	if (argc != 2 || !envp[0] || strcmp(envp[0], "MINUX=1"))
 		return 1;
-	size_t len = strlen(argv[1]);
-	if (write(STDOUT_FILENO, argv[1], len) != (ssize_t)len)
+	if (write_all(STDOUT_FILENO, argv[1], strlen(argv[1])) < 0)
 		return 2;
 	return 37;
 }

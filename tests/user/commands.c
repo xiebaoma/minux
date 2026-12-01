@@ -11,6 +11,25 @@
 
 #define REQUIRE(expr) do { if (!(expr)) _exit(__LINE__); } while (0)
 
+/* 仅测试进程的指定 fd：先短写两个字节，再返回一次 EINTR。 */
+static int short_write_fd = -1;
+static int write_calls;
+ssize_t __real_write(int fd, const void *buf, size_t count);
+
+ssize_t __wrap_write(int fd, const void *buf, size_t count)
+{
+	if (fd >= 0 && fd == short_write_fd) {
+		write_calls++;
+		if (write_calls == 1 && count > 2)
+			count = 2;
+		if (write_calls == 2) {
+			errno = EINTR;
+			return -1;
+		}
+	}
+	return __real_write(fd, buf, count);
+}
+
 static void check_file(const char *path, const char *expected, size_t length)
 {
 	int fd = open(path, O_RDONLY);
@@ -370,6 +389,39 @@ static void test_shell_status(void)
 	check_script("/bin/sh", recover, 37, 1);
 }
 
+static void test_write_all(void)
+{
+	const char data[] = "A\0BCDEF";
+	int fd = open("/tmp/write-all", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+	REQUIRE(fd >= 0);
+	short_write_fd = fd;
+	errno = 123;
+	REQUIRE(write_all(fd, data, sizeof(data)) == 0 && errno == 123);
+	REQUIRE(write_calls == 3);
+	short_write_fd = -1;
+	REQUIRE(close(fd) == 0);
+	check_file("/tmp/write-all", data, sizeof(data));
+	REQUIRE(write_all(fd, data, 1) == -1 && errno == EBADF);
+}
+
+static void test_wc_write_failure(void)
+{
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		REQUIRE(close(STDIN_FILENO) == 0 && open("/tmp/empty", O_RDONLY) == STDIN_FILENO);
+		int err = open("/tmp/wc-err", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+		REQUIRE(err == STDOUT_FILENO && dup3(err, STDERR_FILENO, 0) == STDERR_FILENO);
+		REQUIRE(close(STDOUT_FILENO) == 0);
+		char *argv[] = { "wc", "-l", NULL };
+		execvp("wc", argv);
+		_exit(127);
+	}
+	int status;
+	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+	check_file("/tmp/wc-err", "wc: write failed\n", sizeof("wc: write failed\n") - 1);
+}
+
 int main(int argc, char **argv, char **envp)
 {
 	if (argc == 2 && !strcmp(argv[1], "interrupt")) {
@@ -448,5 +500,7 @@ int main(int argc, char **argv, char **envp)
 	test_libc_v14();
 	test_shell_parser();
 	test_shell_status();
+	test_write_all();
+	test_wc_write_failure();
 	return 0;
 }

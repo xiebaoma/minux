@@ -163,6 +163,21 @@ def main():
         readback = command_output(b"/bin/cat < /tmp/out")
         if not re.search(rb": exec /bin/cat\r\nhello\r\nuser task \d+: exit 0\r\n", readback):
             raise RuntimeError("redirected file did not contain exactly the new line")
+        counted = command_output(b'echo "hello Minux" | cat | wc -l > /tmp/count')
+        if b": exec /bin/wc\r\n" not in counted or b"\r\n1\r\n" not in command_output(b"cat < /tmp/count"):
+            raise RuntimeError("wc -l via PATH did not write the pipeline line count")
+        # The ext2 pattern has 68 newlines, embedded NULs and a final unterminated fragment.
+        for path, line, status in [
+            (b"/disk/share/many/entry-00-multi-block-dir", b"0", b"0"),
+            (b"/test/truncated", b"0", b"0"),
+            (b"/disk/share/probe/pattern", b"68", b"0"),
+            (b"/tmp", b"wc: read failed", b"1"),
+        ]:
+            result = command_output(b"wc -l < " + path)
+            wc_output = (rb"user task (\d+): exec /bin/wc\r\n" + re.escape(line)
+                         + rb"\r\nuser task \1: exit " + status + rb"\r\n")
+            if not re.search(wc_output, result):
+                raise RuntimeError(f"unexpected wc -l output or status for {path!r}")
         for command, message in [
             (b"/bin/echo ignored |", b"sh: missing command"),
             (b"/bin/echo ignored >", b"sh: missing redirection path"),

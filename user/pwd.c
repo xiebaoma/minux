@@ -1,5 +1,5 @@
 #include <string.h>
-#include "output.h"
+#include <unistd.h>
 
 int main(void)
 {
