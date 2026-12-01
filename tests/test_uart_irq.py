@@ -173,7 +173,6 @@ def main():
 
         command_output(b"""echo "a|b<c>d" '' ab" cd"|cat>'/tmp/quoted file'""")
         for command, message in [
-            (b"echo overwrite>'/tmp/quoted file'|cat|cat", b"execution supports at most two pipeline stages"),
             (b"""echo overwrite>'/tmp/quoted file'|cat|cat "open""", b"unmatched quote"),
             (b"echo 'open", b"unmatched quote"),
             (b"|cat", b"invalid pipeline"),
@@ -191,6 +190,9 @@ def main():
 
         if command_output(b"cd /disk/bin"):
             raise RuntimeError("unexpected output from builtin cd /disk/bin")
+        cd_pipeline = command_output(b"cd / | cd /tmp | cat")
+        if len(re.findall(rb"user task \d+: exit 0\r\n", cd_pipeline)) != 3:
+            raise RuntimeError("pipeline with builtin cd did not finish all three stages")
         pwd_out = command_output(b"pwd")
         if not re.search(rb": exec /bin/pwd\r\n/disk/bin\r\nuser task \d+: exit 0\r\n", pwd_out):
             raise RuntimeError("pwd did not report /disk/bin")
