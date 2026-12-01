@@ -249,11 +249,15 @@ static void test_libc_v14(void)
 	errno = 321;
 	REQUIRE(sigprocmask(SIG_BLOCK, &set, &oldset) == 0 && oldset == 0 && errno == 321);
 	REQUIRE(kill(getpid(), SIGINT) == 0 && errno == 321);
+	sigset_t pending;
+	REQUIRE(sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1 && errno == 321);
 	REQUIRE(signal(SIGINT, SIG_IGN) == SIG_DFL && errno == 321);
+	REQUIRE(sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 0);
 	REQUIRE(sigprocmask(SIG_SETMASK, &oldset, NULL) == 0 && errno == 321);
 	REQUIRE(signal(SIGINT, SIG_DFL) == SIG_IGN && errno == 321);
 	REQUIRE(sigprocmask(99, &set, NULL) == -1 && errno == EINVAL);
 	REQUIRE(kill(-99999, 0) == -1 && errno == ESRCH);
+	REQUIRE(sigpending(NULL) == -1 && errno == EFAULT);
 
 	errno = 456;
 	pid_t self_pgid = getpgrp();
@@ -321,8 +325,57 @@ static void test_shell_parser(void)
 	free_pipeline(&pipeline);
 }
 
+static void check_script(const char *shell, const char *script, int expected, int limit_fds)
+{
+	int fd = open("/tmp/script", O_WRONLY | O_TRUNC);
+	size_t len = strlen(script);
+	REQUIRE(fd >= 0 && write(fd, script, len) == (ssize_t)len && close(fd) == 0);
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		REQUIRE(close(STDIN_FILENO) == 0 && open("/tmp/script", O_RDONLY) == STDIN_FILENO);
+		REQUIRE(dup3(STDERR_FILENO, STDOUT_FILENO, 0) == STDOUT_FILENO);
+		if (limit_fds) {
+			/* 留两个空位：首段能建管并 fork，第二次 pipe 必须返回 EMFILE。 */
+			int last = -1;
+			while ((fd = open("/tmp/empty", O_RDONLY)) >= 0)
+				last = fd;
+			REQUIRE(errno == EMFILE && last > 3 && close(last) == 0 && close(last - 1) == 0);
+		}
+		char *argv[] = { (char *)shell, NULL };
+		char *env[] = { "MINUX=1", NULL };
+		execve(shell, argv, env);
+		_exit(99);
+	}
+	int status;
+	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == expected);
+}
+
+static void test_shell_status(void)
+{
+	check_script("/bin/sh", "", 0, 0);
+	check_script("/bin/sh", "missing | cat\n", 0, 0);
+	check_script("/bin/sh", "echo ok | missing\n\n \t\necho |\n", 127, 0);
+	check_script("/bin/sh", "missing\necho ok | hello done", 37, 0);
+	check_script("/bin/sh", "cd /missing\n", 1, 0);
+	check_script("/bin/sh", "cat /tmp/binary | missing | cat\n", 0, 0);
+	check_script("/bin/sh", "cat /tmp/binary | cat </missing | cat\n", 0, 0);
+	check_script("/bin/sh", "echo ok | /test/commands interrupt\n", 128 + SIGINT, 0);
+	/* 首段读终端会一直阻塞，仅关闭剩余管道无法让它退出。 */
+	const char *partial = "cat /dev/console | cat | cat\n";
+	const char *recover = "cat /dev/console | cat | cat\necho ok | hello done\n";
+	check_script("/test/sh", partial, 1, 0);
+	check_script("/test/sh", recover, 37, 0);
+	check_script("/bin/sh", partial, 1, 1);
+	check_script("/bin/sh", recover, 37, 1);
+}
+
 int main(int argc, char **argv, char **envp)
 {
+	if (argc == 2 && !strcmp(argv[1], "interrupt")) {
+		kill(getpid(), SIGINT);
+		return 99;
+	}
 	if (argc == 2 && !strcmp(argv[1], "envcheck")) {
 		REQUIRE(environ == envp);
 		REQUIRE(getenv("GREET") != NULL && !strcmp(getenv("GREET"), "minux"));
@@ -394,5 +447,6 @@ int main(int argc, char **argv, char **envp)
 	test_libc_v13();
 	test_libc_v14();
 	test_shell_parser();
+	test_shell_status();
 	return 0;
 }

@@ -44,3 +44,8 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset)
 	return __syscall_ret(__syscall4(__NR_rt_sigprocmask, how, (long)set,
 					(long)oldset, sizeof(sigset_t)));
 }
+
+int sigpending(sigset_t *set)
+{
+	return __syscall_ret(__syscall2(__NR_rt_sigpending, (long)set, sizeof(*set)));
+}
