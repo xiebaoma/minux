@@ -24,7 +24,7 @@ long sys_getpgid(int pid)
 
 void sys_exit(int code)
 {
-	pr_info("user task %d: exit %d\n", task_current()->pid, code & 0xff);
+	pr_debug("user task %d: exit %d\n", task_current()->pid, code & 0xff);
 	task_exit_current((code & 0xff) << 8);
 }
 

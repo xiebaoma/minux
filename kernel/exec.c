@@ -193,7 +193,7 @@ long sys_execve(uintptr_t filename, uintptr_t argv, uintptr_t envp, struct pt_re
 	arch_pgd_activate(img.mm->pgd);
 	arch_setup_user_regs(regs, img.pc, img.sp);
 	mm_destroy(old);
-	pr_info("user task %d: exec %s\n", task->pid, path);
+	pr_debug("user task %d: exec %s\n", task->pid, path);
 	arch_local_irq_restore(flags);
 	return 0;
 }
