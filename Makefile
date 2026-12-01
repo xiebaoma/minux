@@ -80,11 +80,13 @@ $(BLOCK_FIXTURE): tools/mkblockimage.py
 	mv $@.tmp $@
 
 # 构建带自测的内核，在 QEMU 中验证内核自测和 UART/PLIC 中断
+TEST_STAGE = sh tests/run_stage.sh
+SERIAL_CHECK = $(if $(filter 1,$(V)),,@)python3 $(SERIAL_TEST) $(if $(filter 1,$(V)),,--quiet)
 test:
-	MAKE="$(MAKE)" python3 tests/test_build_arch.py
-	$(MAKE) TEST=1 all $(TEST_BUILD)/disk-alt.ext2
-	python3 $(SERIAL_TEST) 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk.ext2) $(QEMU_TEST_FLAGS)
-	python3 $(SERIAL_TEST) 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt.ext2) $(QEMU_TEST_FLAGS)
+	@MAKE="$(MAKE)" $(TEST_STAGE) "architecture checks" python3 tests/test_build_arch.py
+	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/disk-alt.ext2
+	$(SERIAL_CHECK) --disk disk.ext2 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk.ext2) $(QEMU_TEST_FLAGS)
+	$(SERIAL_CHECK) --disk disk-alt.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt.ext2) $(QEMU_TEST_FLAGS)
 
 $(KERNEL): $(OBJS) $(KERNEL_LDSCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)

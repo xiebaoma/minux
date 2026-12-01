@@ -69,15 +69,18 @@ static void run_suite(const char *name, void (*run)(void))
 	failures = 0;
 	total = 0;
 
+	test_puts("[ RUN      ] ");
 	test_puts(name);
-	test_puts(":\n");
+	test_puts("\n");
 	run();
 
-	test_puts(failures ? "  " : "  ok, ");
+	test_puts(failures ? "[  FAILED  ] " : "[       OK ] ");
+	test_puts(name);
+	test_puts(" (");
 	test_putu(total - failures);
 	test_puts("/");
 	test_putu(total);
-	test_puts(" passed\n");
+	test_puts(")\n");
 
 	all_total += total;
 	all_failures += failures;
