@@ -11,6 +11,22 @@
 
 #define REQUIRE(expr) do { if (!(expr)) _exit(__LINE__); } while (0)
 
+static void check_file(const char *path, const char *expected, size_t length)
+{
+	int fd = open(path, O_RDONLY);
+	REQUIRE(fd >= 0);
+	char buf[137];
+	ssize_t n;
+	size_t offset = 0;
+	while ((n = read(fd, buf, sizeof(buf))) > 0) {
+		REQUIRE((size_t)n <= length - offset);
+		for (ssize_t i = 0; i < n; i++)
+			REQUIRE(buf[i] == expected[offset++]);
+	}
+	REQUIRE(n == 0 && offset == length);
+	REQUIRE(close(fd) == 0);
+}
+
 /* fd 0 继承为输入文件，父进程把捕获文件打开为 fd 1，再 fork/exec。 */
 static void check_command(char *const argv[], int expected_status,
 			  const char *expected, size_t length)
@@ -27,19 +43,7 @@ static void check_command(char *const argv[], int expected_status,
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(status == (expected_status << 8));
 	REQUIRE(close(STDOUT_FILENO) == 0);
-
-	int fd = open(output, O_RDONLY);
-	REQUIRE(fd >= 0);
-	char buf[137];
-	ssize_t n;
-	size_t offset = 0;
-	while ((n = read(fd, buf, sizeof(buf))) > 0) {
-		REQUIRE((size_t)n <= length - offset);
-		for (ssize_t i = 0; i < n; i++)
-			REQUIRE(buf[i] == expected[offset++]);
-	}
-	REQUIRE(n == 0 && offset == length);
-	REQUIRE(close(fd) == 0);
+	check_file(output, expected, length);
 }
 
 /* 构造超过 400 字节的长管道命令行，与原二进制管道脚本在同一次 sh 会话中连续执行。 */
@@ -49,7 +53,8 @@ static size_t build_shell_script(char *script, char *expected_long)
 	const char prefix[] = "/bin/echo";
 	const char tail[] =
 		" | /bin/cat > /tmp/long-out\n"
-		"/bin/cat</tmp/binary|/bin/cat>/tmp/piped\n"
+		/* 十段需要九根管道，一次建完会超过每进程 16 个 fd 的上限。 */
+		"cat</tmp/binary|cat|cat|cat|cat|cat|cat|cat|cat|cat>/tmp/piped\n"
 		"/bin/cat</tmp/piped\n";
 
 	memcpy(script, prefix, sizeof(prefix) - 1);
@@ -360,9 +365,15 @@ int main(int argc, char **argv, char **envp)
 	size_t sizes = build_shell_script(script, expected_long);
 	size_t exp_len = sizes & 0xffff;
 	size_t script_len = sizes >> 16;
+	static const char redirects[] =
+		"cd /tmp\n"
+		"echo stale >first-out\n"
+		"echo middle | cat >first-out >middle-out | cat >downstream\n"
+		"echo upstream | cat <middle-out | cat >middle-in\n";
 
 	fd = open("/tmp/script", O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	REQUIRE(fd >= 0 && write(fd, script, script_len) == (ssize_t)script_len);
+	REQUIRE(write(fd, redirects, sizeof(redirects) - 1) == (ssize_t)(sizeof(redirects) - 1));
 	REQUIRE(close(fd) == 0 && close(STDIN_FILENO) == 0);
 	REQUIRE(open("/tmp/script", O_RDONLY) == STDIN_FILENO);
 	fd = open("/tmp/prompts", O_WRONLY | O_CREAT, 0600);
@@ -370,6 +381,10 @@ int main(int argc, char **argv, char **envp)
 	REQUIRE(close(fd) == 0);
 	char *shell[] = { "/bin/sh", NULL };
 	check_command(shell, 0, data, length);
+	check_file("/tmp/first-out", "", 0);
+	check_file("/tmp/middle-out", "middle\n", 7);
+	check_file("/tmp/downstream", "", 0);
+	check_file("/tmp/middle-in", "middle\n", 7);
 
 	fd = open("/tmp/long-out", O_RDONLY);
 	REQUIRE(fd >= 0);

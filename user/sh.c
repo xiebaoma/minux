@@ -181,88 +181,78 @@ static _Noreturn void exec_command(const struct command *cmd)
 	_exit(127);
 }
 
-static void run_line(char *line)
+static void run_pipeline(const struct pipeline *pipeline)
 {
-	struct pipeline pipeline = { 0 };
-	const char *error = parse_line(line, &pipeline);
-	if (error) {
-		say(error);
-		goto out;
-	}
-	struct command *cmds = pipeline.commands;
-	size_t count = pipeline.count;
-	if (count > 2) {
-		say("sh: execution supports at most two pipeline stages\n");
-		goto out;
-	}
-	if (!count)
-		goto out;
-	if (count == 1 && !strcmp(cmds[0].argv[0], "cd")) {
-		run_cd(&cmds[0], 0);
-		goto out;
-	}
-
-	int ends[2];
-	if (count == 2 && pipe(ends) < 0) {
-		say("sh: pipe failed\n");
-		goto out;
+	pid_t *children = malloc(pipeline->count * sizeof(*children));
+	if (!children) {
+		say("sh: out of memory\n");
+		return;
 	}
 
 	sigset_t int_mask, old_mask;
 	if (has_tty) {
 		sigemptyset(&int_mask);
 		sigaddset(&int_mask, SIGINT);
-		if (sigprocmask(SIG_BLOCK, &int_mask, &old_mask) < 0 ||
-		    signal(SIGINT, SIG_DFL) == SIG_ERR) {
+		if (sigprocmask(SIG_BLOCK, &int_mask, &old_mask) < 0) {
 			say("sh: signal failed\n");
-			if (count == 2) {
-				close(ends[0]);
-				close(ends[1]);
-			}
+			goto out;
+		}
+		if (signal(SIGINT, SIG_DFL) == SIG_ERR) {
+			sigprocmask(SIG_SETMASK, &old_mask, NULL);
+			say("sh: signal failed\n");
 			goto out;
 		}
 	}
 
 	pid_t pgid = 0;
-	pid_t children[2];
-	int started = 0;
-	for (size_t i = 0; i < count; i++) {
-		pid_t pid = fork();
-		if (pid < 0) {
-			say("sh: fork failed\n");
+	int prev_read = -1;
+	size_t started = 0;
+	for (; started < pipeline->count; started++) {
+		int next_pipe[2] = { -1, -1 };
+		if (started + 1 < pipeline->count && pipe(next_pipe) < 0) {
+			say("sh: pipe failed\n");
 			break;
 		}
+		pid_t pid = fork();
 		if (!pid) {
 			if (has_tty) {
 				pid_t target_pgid = pgid ? pgid : getpid();
 				setpgid(0, target_pgid);
-				if (i == 0)
+				if (started == 0)
 					tcsetpgrp(STDIN_FILENO, target_pgid);
 				sigprocmask(SIG_SETMASK, &old_mask, NULL);
 			}
-			if (count == 2) {
-				if (i == 0) {
-					close(ends[0]);
-					move_fd(ends[1], STDOUT_FILENO);
-				} else {
-					close(ends[1]);
-					move_fd(ends[0], STDIN_FILENO);
-				}
-			}
-			exec_command(&cmds[i]);
+			if (next_pipe[0] >= 0)
+				close(next_pipe[0]);
+			if (prev_read >= 0)
+				move_fd(prev_read, STDIN_FILENO);
+			if (next_pipe[1] >= 0)
+				move_fd(next_pipe[1], STDOUT_FILENO);
+			exec_command(&pipeline->commands[started]);
 		}
+		/* 两次 fork 之间只保留下一段需要的读端。 */
+		if (prev_read >= 0)
+			close(prev_read);
+		if (next_pipe[1] >= 0)
+			close(next_pipe[1]);
+		prev_read = next_pipe[0];
+		if (pid < 0) {
+			say("sh: fork failed\n");
+			break;
+		}
+		children[started] = pid;
 		if (has_tty) {
 			if (!pgid)
 				pgid = pid;
 			if (setpgid(pid, pgid) < 0 && errno != EACCES)
 				say("sh: setpgid failed\n");
 		}
-		children[started++] = pid;
 	}
-	/* 先关闭父进程的两端，再等待所有已启动的子进程，读端才能收到 EOF。 */
-	if (count == 2) {
-		close(ends[0]);
-		close(ends[1]);
+	if (started < pipeline->count) {
+		if (prev_read >= 0)
+			close(prev_read);
+		for (size_t i = 0; i < started; i++)
+			kill(children[i], SIGKILL);
 	}
 	if (has_tty) {
 		if (started > 0 && tcsetpgrp(STDIN_FILENO, pgid) < 0)
@@ -270,7 +260,7 @@ static void run_line(char *line)
 		signal(SIGINT, SIG_IGN);
 		sigprocmask(SIG_SETMASK, &old_mask, NULL);
 	}
-	for (int i = 0; i < started; i++) {
+	for (size_t i = 0; i < started; i++) {
 		while (waitpid(children[i], NULL, 0) < 0) {
 			if (errno == EINTR)
 				continue;
@@ -283,6 +273,19 @@ static void run_line(char *line)
 			say("sh: tcsetpgrp failed\n");
 	}
 out:
+	free(children);
+}
+
+static void run_line(char *line)
+{
+	struct pipeline pipeline = { 0 };
+	const char *error = parse_line(line, &pipeline);
+	if (error)
+		say(error);
+	else if (pipeline.count == 1 && !strcmp(pipeline.commands[0].argv[0], "cd"))
+		run_cd(&pipeline.commands[0], 0);
+	else if (pipeline.count)
+		run_pipeline(&pipeline);
 	free_pipeline(&pipeline);
 }
 
