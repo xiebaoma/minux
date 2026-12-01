@@ -163,9 +163,13 @@ def main():
         readback = command_output(b"/bin/cat < /tmp/out")
         if not re.search(rb": exec /bin/cat\r\nhello\r\nuser task \d+: exit 0\r\n", readback):
             raise RuntimeError("redirected file did not contain exactly the new line")
-        counted = command_output(b'echo "hello Minux" | cat | wc -l > /tmp/count')
-        if b": exec /bin/wc\r\n" not in counted or b"\r\n1\r\n" not in command_output(b"cat < /tmp/count"):
+        command_output(b"cd /tmp")
+        counted = command_output(b'echo "hello Minux" | cat | wc -l > count')
+        count = command_output(b"cat < count")
+        if (b": exec /bin/wc\r\n" not in counted or
+                not re.search(rb"user task (\d+): exec /bin/cat\r\n1\r\nuser task \1: exit 0\r\n", count)):
             raise RuntimeError("wc -l via PATH did not write the pipeline line count")
+        command_output(b"cd /")
         # The ext2 pattern has 68 newlines, embedded NULs and a final unterminated fragment.
         for path, line, status in [
             (b"/disk/share/many/entry-00-multi-block-dir", b"0", b"0"),
@@ -205,6 +209,11 @@ def main():
         if b"\r\na|b<c>d  ab cd\r\n" not in readback:
             raise RuntimeError("quoted pipeline output changed or shell failed to recover")
 
+        recovery = command_output(b"/test/commands pipeline-recovery")
+        probe = re.search(rb"user task (\d+): exec /test/commands\r\n", recovery)
+        if not probe or b"user task " + probe[1] + b": exit 0\r\n" not in recovery:
+            raise RuntimeError("script failed repeated pipeline recovery or argv checks")
+
         if command_output(b"cd /disk/bin"):
             raise RuntimeError("unexpected output from builtin cd /disk/bin")
         cd_pipeline = command_output(b"cd / | cd /tmp | cat")
@@ -236,12 +245,14 @@ def main():
         if not re.search(rb": exec /bin/pwd\r\n/\r\nuser task \d+: exit 0\r\n", command_output(b"pwd")):
             raise RuntimeError("cd .. across /disk mount did not return to /")
 
-        def wait_for_two_execs(path, start, parent_pid):
-            first_pid, first_end = wait_for_child_exec(path, start, parent_pid)
-            second_pid, second_end = wait_for_child_exec(path, first_end, parent_pid)
-            if first_pid == second_pid:
-                raise RuntimeError("pipeline stages shared the same PID")
-            return (first_pid, second_pid), second_end
+        def wait_for_stage_execs(path, start, count):
+            pids = set()
+            for _ in range(count):
+                pid, start = wait_for_child_exec(path, start, init[1])
+                if pid in pids:
+                    raise RuntimeError("pipeline stages shared the same PID")
+                pids.add(pid)
+            return pids, start
 
         # 1. Ctrl-C at the prompt flushes uncommitted bytes without killing the shell.
         send(b"abandoned\x03")
@@ -253,29 +264,32 @@ def main():
             raise RuntimeError("Ctrl-C at prompt did not flush uncommitted input")
         prompt = wait_for(PROMPT, wait_for(b"user task " + echo_pid + b": exit 0\r\n", prompt_ok))
 
-        # 2. Ctrl-C during `cat | cat` kills both ends on SIGINT and reclaims the TTY.
-        send(b"cat | cat\n")
-        pipe_start = wait_for(b"cat | cat\r\n", prompt)
-        cat_pids, cats_ready = wait_for_two_execs(b"/bin/cat", pipe_start, init[1])
-        if PROMPT in output[pipe_start:cats_ready]:
-            raise RuntimeError("shell prompted while foreground cat | cat was active")
+        # 2. Pass a line through all three stages before interrupting their next read.
+        send(b"cat | cat | cat\n")
+        pipe_start = wait_for(b"cat | cat | cat\r\n", prompt)
+        cat_pids, cats_ready = wait_for_stage_execs(b"/bin/cat", pipe_start, 3)
+        send(b"three-stage-data\n")
+        tty_echo = wait_for(b"three-stage-data\r\n", cats_ready)
+        delivered = wait_for(b"three-stage-data\r\n", tty_echo)
+        if PROMPT in output[pipe_start:delivered]:
+            raise RuntimeError("shell prompted while the three-stage pipeline was active")
         send(b"discard-me\x03")
-        intr_echo = wait_for(b"discard-me^C\r\n", cats_ready)
+        intr_echo = wait_for(b"discard-me^C\r\n", delivered)
         prompt = wait_for(PROMPT, intr_echo)
         segment = bytes(output[pipe_start:prompt - len(PROMPT)])
         for pid in cat_pids:
             if b"user task " + pid + b": signal 2\r\n" not in segment:
-                raise RuntimeError(f"cat | cat child {pid!r} did not exit on SIGINT before prompt")
+                raise RuntimeError(f"pipeline stage {pid!r} did not exit on SIGINT before prompt")
         if b"discard-me\r\n" in segment:
-            raise RuntimeError("uncommitted text before Ctrl-C leaked to cat | cat")
+            raise RuntimeError("uncommitted text before Ctrl-C leaked into the pipeline")
         if not re.search(rb": exec /bin/echo\r\nafter-cat\r\nuser task \d+: exit 0\r\n",
                          command_output(b"echo after-cat")):
-            raise RuntimeError("command after interrupted cat | cat failed")
+            raise RuntimeError("command after the interrupted three-stage pipeline failed")
 
         # 3. Ctrl-C while left cat is blocked in pipe_write (>4 KiB) and right cat is on TTY.
         send(b"cat /disk/share/probe/pattern | cat /dev/console\n")
         wpipe_start = wait_for(b"cat /disk/share/probe/pattern | cat /dev/console\r\n", prompt)
-        wpipe_pids, wpipe_ready = wait_for_two_execs(b"/bin/cat", wpipe_start, init[1])
+        wpipe_pids, wpipe_ready = wait_for_stage_execs(b"/bin/cat", wpipe_start, 2)
         send(b"\x03")
         wait_for(b"^C\r\n", wpipe_ready)
         prompt = wait_for(PROMPT, wpipe_ready)
@@ -287,17 +301,17 @@ def main():
                          command_output(b"echo after-wpipe")):
             raise RuntimeError("command after interrupted pipe_write failed")
 
-        # 4. Ctrl-C right as a foreground pipeline starts up.
-        send(b"cat | cat\n")
-        early_start = wait_for(b"cat | cat\r\n", prompt)
+        # 4. Ctrl-C as soon as the first stage of a three-stage pipeline execs.
+        send(b"cat | cat | cat\n")
+        early_start = wait_for(b"cat | cat | cat\r\n", prompt)
         first_cat, first_exec = wait_for_child_exec(b"/bin/cat", early_start, init[1])
         send(b"\x03")
         wait_for(b"^C\r\n", first_exec)
         prompt = wait_for(PROMPT, first_exec)
         early_seg = bytes(output[early_start:prompt - len(PROMPT)])
-        early_kills = re.findall(rb"user task (\d+): signal 2\r\n", early_seg)
-        if len(early_kills) != 2 or first_cat not in early_kills or init[1] in early_kills:
-            raise RuntimeError("early Ctrl-C did not terminate both pipeline children cleanly")
+        early_kills = set(re.findall(rb"user task (\d+): signal 2\r\n", early_seg))
+        if len(early_kills) != 3 or first_cat not in early_kills or init[1] in early_kills:
+            raise RuntimeError("early Ctrl-C did not terminate all three pipeline stages")
         if not re.search(rb": exec /bin/echo\r\nstartup-ok\r\nuser task \d+: exit 0\r\n",
                          command_output(b"echo startup-ok")):
             raise RuntimeError("shell did not recover after early startup Ctrl-C")
@@ -357,6 +371,7 @@ def main():
     print("UART/PLIC, canonical stdin, echo, erase and Ctrl-D integration test passed")
     print("Shell foreground commands, argument parsing and recovery after errors passed")
     print("Shell pipeline, input/output redirection, truncation and error recovery passed")
+    print("Script pipeline recovery after 32 failures, argv boundaries and exit status passed")
     print("Shell cd/pwd/ls, relative ./child, PATH lookup and .. across /disk mount passed")
     print("Foreground process groups, TTY Ctrl-C, SIGINT pipeline termination and recovery passed")
 
