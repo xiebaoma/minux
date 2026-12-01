@@ -1,5 +1,6 @@
 """Verify kernel selftests, the /init process lifecycle and UART reception in QEMU."""
 
+import argparse
 import os
 import re
 import select
@@ -30,27 +31,46 @@ def check_boot_reservations(output):
             raise RuntimeError(f"boot range [{start:#x}, {end:#x}) missing before buddy")
 
 
-def main():
-    if len(sys.argv) < 3:
-        raise SystemExit("usage: test_uart_irq.py EXPECTED_STATUS QEMU [QEMU arguments...]")
-
-    expected = str(int(sys.argv[1])).encode()
+def main(args):
+    expected = str(args.expected_status).encode()
     output = bytearray()
+    line_start = 0
+    suite_start = None
+    stage = "boot and kernel selftests"
+    print(f"[ {args.disk} ]", flush=True)
     deadline = time.monotonic() + TIMEOUT
     proc = subprocess.Popen(
-        sys.argv[2:], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        args.qemu, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
 
-    def read_chunk():
+    def report_suites():
+        nonlocal line_start, suite_start
+        while (end := output.find(b"\n", line_start)) >= 0:
+            line = output[line_start:end].rstrip(b"\r")
+            if line.startswith(b"[ RUN      ] "):
+                suite_start = line_start
+            elif line.startswith((b"[       OK ] ", b"[  FAILED  ] ")):
+                print(line.decode(errors="replace"), flush=True)
+                if line.startswith(b"[  FAILED  ] ") and suite_start is not None:
+                    details = output[output.index(b"\n", suite_start) + 1:line_start]
+                    sys.stdout.buffer.write(details)
+                    sys.stdout.buffer.flush()
+                suite_start = None
+            line_start = end + 1
+
+    def read_chunk(waiting_for):
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
-            raise RuntimeError("QEMU timed out")
+            raise RuntimeError(f"QEMU timed out waiting for {waiting_for}")
         chunk = os.read(proc.stdout.fileno(), 4096)
         if chunk:
             output.extend(chunk)
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
+            if not args.quiet:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+            elif stage == "boot and kernel selftests":
+                report_suites()
         return chunk
 
     def wait_for(marker, start=0):
@@ -58,7 +78,7 @@ def main():
             pos = output.find(marker, start)
             if pos >= 0:
                 return pos + len(marker)
-            if not read_chunk():
+            if not read_chunk(repr(marker)):
                 raise RuntimeError(f"QEMU exited before {marker!r}")
 
     def wait_for_child_exec(path, start, parent_pid):
@@ -76,11 +96,21 @@ def main():
     try:
         # Boot disk and rootfs tests run before the interrupt sources are armed.
         disk = wait_for(b" bytes, read-only\r\n", wait_for(b"virtio-blk: "))
-        rootfs = wait_for(b"\nrootfs:\r\n", disk)
+        rootfs = wait_for(b"\n[ RUN      ] rootfs\r\n", disk)
         irq = wait_for(b"PLIC: base=", rootfs)
         timer = wait_for(b"timer: 10 Hz, timebase: ", irq)
-        runtime = wait_for(b"\npreempt:\r\n", timer)
+        runtime = wait_for(b"\n[ RUN      ] preempt\r\n", timer)
         ready = wait_for(b": start /init\r\n", runtime)
+        check_boot_reservations(output)
+        summary = re.search(rb"==== (\d+)/(\d+) passed, (all OK|FAILED) ====", output[:ready])
+        if not summary:
+            raise RuntimeError("missing kernel selftest summary")
+        if summary[1] != summary[2] or summary[3] == b"FAILED":
+            raise AssertionError(f"kernel selftests: {int(summary[1])}/{int(summary[2])} passed")
+        if int(summary[1]) < 643:
+            raise RuntimeError(f"only {int(summary[1])} kernel checks ran (expected at least 643)")
+
+        stage = "serial integration"
         init = re.search(rb"user task (\d+): start /init\r\n", output)
         if not init:
             raise RuntimeError("missing /init launch")
@@ -337,22 +367,27 @@ def main():
         send(b"\x04")
         wait_for(b"user task " + init[1] + b": exit 0\r\n", prompt)
 
-        while read_chunk():
+        while read_chunk("QEMU shutdown"):
             pass
         proc.wait(timeout=max(0.1, deadline - time.monotonic()))
 
-        check_boot_reservations(output)
-        summary = re.search(rb"==== (\d+)/(\d+) passed, all OK ====", output)
-        if not summary or summary.group(1) != summary.group(2):
-            raise RuntimeError("kernel selftests did not all pass")
-        if int(summary.group(1)) < 643:
-            raise RuntimeError("fewer kernel checks ran than the v1.4 RISC-V baseline")
         if output.count(TYPED) != 1 or output.count(EDITED_LINE) != 1:
             raise RuntimeError("unexpected TTY echo or edited line")
         if b"timer: 20 ticks" not in output:
             raise RuntimeError("timer did not continue after UART interrupts")
         if proc.returncode != 0:
             raise RuntimeError(f"QEMU exited with status {proc.returncode}")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        if args.quiet:
+            if suite_start is not None:
+                # A panic or timeout can interrupt a suite before its result line.
+                print("Unfinished suite (last serial output):", file=sys.stderr, flush=True)
+                sys.stderr.buffer.write(output[suite_start:])
+                sys.stderr.buffer.flush()
+            else:
+                tail = output[-4096:].decode(errors="replace").splitlines()[-20:]
+                print("Last serial output:", "\n".join(tail) or "(no output)", sep="\n", file=sys.stderr)
+        raise RuntimeError(f"{stage}: {exc}") from exc
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -362,6 +397,9 @@ def main():
                 proc.kill()
                 proc.wait()
 
+    if args.quiet:
+        print(f"[       OK ] serial integration (disk child exited {args.expected_status})")
+        return
     print("Pre-buddy kernel, DTB and firmware reservations passed")
     print("Boot disk, rootfs, interrupt setup and /init startup order passed")
     print("Minux libc startup, argv/envp, write and main returning 37 passed")
@@ -377,7 +415,15 @@ def main():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disk", default="QEMU")
+    parser.add_argument("--quiet", action="store_true", help="show one result per suite")
+    parser.add_argument("expected_status", type=int)
+    parser.add_argument("qemu", nargs=argparse.REMAINDER, help="QEMU command and arguments")
+    args = parser.parse_args()
+    if not args.qemu:
+        parser.error("missing QEMU command")
     try:
-        main()
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        raise SystemExit(f"UART/PLIC integration test failed: {exc}") from exc
+        main(args)
+    except (AssertionError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"[  FAILED  ] {args.disk}: {exc}") from exc
