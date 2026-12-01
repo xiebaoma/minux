@@ -99,7 +99,7 @@ USER_COMMANDS := hello echo cat pwd ls sh
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
 ROOT_DIRS := bin tmp dev disk
 ifeq ($(TEST),1)
-ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals
+ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
 ROOT_DIRS += test
 endif
 
@@ -121,12 +121,18 @@ LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
 
 $(USER_OBJS) $(USER_CRT) $(LIBC_OBJS) $(USER_TEST_LIBC_OBJS): CFLAGS := $(USER_CFLAGS)
 $(USER_SYSCALLS) $(USER_LIBDIR)/sys.o $(USER_LIBDIR)/signal.o: CPPFLAGS += -I$(ARCH_DIR)/include
+$(BUILD)/tests/user/sh_fork.o: CFLAGS := $(USER_CFLAGS)
 
 $(USER_LIBDIR)/libc.a: $(LIBC_OBJS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
 $(ROOTDIR)/bin/sh $(ROOTDIR)/test/commands: $(BUILD)/user/sh_parse.o
+
+# 在第二次 fork 处精确重现建组中断或启动失败，运行同一份 shell 执行器。
+$(ROOTDIR)/test/sh: $(USER_CRT) $(BUILD)/user/sh.o $(BUILD)/user/sh_parse.o $(BUILD)/tests/user/sh_fork.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) --wrap=fork -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
 $(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
@@ -176,4 +182,5 @@ clean:
 
 -include $(OBJS:.o=.d) $(USER_INIT:.elf=.d) $(DISK_CHILD:.elf=.d) $(BUILD)/user/child-alt.d $(PIPE_TEST_OBJ:.o=.d)
 -include $(USER_OBJS:.o=.d) $(USER_CRT:.o=.d) $(LIBC_OBJS:.o=.d) $(USER_TEST_LIBC_OBJS:.o=.d)
+-include $(BUILD)/tests/user/sh_fork.d
 .SECONDARY: $(USER_INIT:.elf=.o) $(DISK_CHILD:.elf=.o)

@@ -214,6 +214,19 @@ long sys_rt_sigprocmask(int how, uintptr_t set, uintptr_t oldset, size_t sigsets
 	return 0;
 }
 
+long sys_rt_sigpending(uintptr_t set, size_t sigsetsize)
+{
+	struct task_struct *task = task_current();
+	minux_sigset_t pending;
+
+	if (sigsetsize > sizeof(pending))
+		return -EINVAL;
+	unsigned long flags = arch_local_irq_save();
+	pending = task->sig_pending & task->sig_blocked;
+	arch_local_irq_restore(flags);
+	return copy_to_user_exact(set, &pending, sigsetsize) ? -EFAULT : 0;
+}
+
 void signal_deliver_pending(void)
 {
 	struct task_struct *task = task_current();

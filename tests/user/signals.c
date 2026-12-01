@@ -240,7 +240,7 @@ static void test_tty_handoff_and_non_tty_shell(void)
 	REQUIRE(pipe(ready_pipe) == 0 && pipe(hold_pipe) == 0);
 
 	/* 固定搬到 >= 6 的高编号 fd，避免重定向标准流 0/1/2 时覆盖同步管道端。 */
-	const char script[] = "/test/signals hold 6 7\n";
+	const char script[] = "/test/signals hold 6 7 | /test/signals hold 6 7 | /test/signals hold 6 7\n";
 	int sfd = open("/tmp/sig-sh.in", O_CREAT | O_TRUNC | O_WRONLY, 0600);
 	REQUIRE(sfd >= 0 &&
 		write(sfd, script, sizeof(script) - 1) == (ssize_t)(sizeof(script) - 1) &&
@@ -275,7 +275,8 @@ static void test_tty_handoff_and_non_tty_shell(void)
 	close(hold_pipe[0]);
 
 	char child_ready = 0;
-	REQUIRE(read(ready_pipe[0], &child_ready, 1) == 1 && child_ready == 'H');
+	for (int i = 0; i < 3; i++)
+		REQUIRE(read(ready_pipe[0], &child_ready, 1) == 1 && child_ready == 'H');
 	REQUIRE(kill(-sh_pid, SIGINT) == 0);
 	REQUIRE(waitpid(sh_pid, &status, 0) == sh_pid &&
 		WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);

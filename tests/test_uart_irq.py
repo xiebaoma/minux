@@ -167,6 +167,8 @@ def main():
             (b"/bin/echo ignored |", b"sh: missing command"),
             (b"/bin/echo ignored >", b"sh: missing redirection path"),
             (b"/bin/cat </tmp/no-such-file | /bin/cat", b"sh: cannot open /tmp/no-such-file"),
+            (b"cat /disk/share/probe/pattern | missing | cat", b"sh: cannot execute missing"),
+            (b"cat /disk/share/probe/pattern | cat </tmp/missing | cat", b"sh: cannot open /tmp/missing"),
         ]:
             if message not in command_output(command):
                 raise RuntimeError(f"missing shell diagnostic for {command!r}")
@@ -284,6 +286,24 @@ def main():
         if not re.search(rb": exec /bin/echo\r\nstartup-ok\r\nuser task \d+: exit 0\r\n",
                          command_output(b"echo startup-ok")):
             raise RuntimeError("shell did not recover after early startup Ctrl-C")
+
+        # Pause the test shell after assigning its first child, before forking the second.
+        send(b"/test/sh\n")
+        nested, nested_exec = wait_for_child_exec(b"/test/sh", prompt, init[1])
+        prompt = wait_for(PROMPT, nested_exec)
+        send(b"cat | cat | cat\n")
+        assembling = wait_for(b"test: assembling foreground group\r\n", prompt)
+        send(b"\x03\n")
+        interrupted = wait_for(b"^C\r\n", assembling)
+        prompt = wait_for(PROMPT, interrupted)
+        segment = bytes(output[assembling:prompt])
+        killed = set(re.findall(rb"user task (\d+): signal 2\r\n", segment))
+        if len(killed) != 3 or nested in killed or b": exec /bin/cat" in segment:
+            raise RuntimeError("Ctrl-C during group assembly did not cancel all three stages before exec")
+        if b"\r\nhandoff-ok\r\n" not in command_output(b"echo handoff-ok"):
+            raise RuntimeError("test shell did not recover after interrupted group assembly")
+        send(b"\x04")
+        prompt = wait_for(PROMPT, wait_for(b"user task " + nested + b": exit 0\r\n", prompt))
 
         send(b"\x04")
         wait_for(b"user task " + init[1] + b": exit 0\r\n", prompt)

@@ -27,6 +27,7 @@ long sys_munmap(uintptr_t addr, size_t len);
 long sys_kill(int pid, int sig);
 long sys_rt_sigaction(int sig, uintptr_t act, uintptr_t oldact, size_t sigsetsize);
 long sys_rt_sigprocmask(int how, uintptr_t set, uintptr_t oldset, size_t sigsetsize);
+long sys_rt_sigpending(uintptr_t set, size_t sigsetsize);
 long sys_setpgid(int pid, int pgid);
 long sys_getpgid(int pid);
 long sys_getpid(void);
