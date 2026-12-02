@@ -95,7 +95,7 @@ def main(args):
 
     try:
         # Boot disk and rootfs tests run before the interrupt sources are armed.
-        disk = wait_for(b" bytes, read-only\r\n", wait_for(b"virtio-blk: "))
+        disk = wait_for(b" bytes, read-write\r\n", wait_for(b"virtio-blk: "))
         rootfs = wait_for(b"\n[ RUN      ] rootfs\r\n", disk)
         irq = wait_for(b"PLIC: base=", rootfs)
         timer = wait_for(b"timer: 10 Hz, timebase: ", irq)
