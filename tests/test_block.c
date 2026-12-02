@@ -1,3 +1,4 @@
+#include <asm/selftest.h>
 #include <minux/block.h>
 #include <minux/container_of.h>
 #include <minux/errno.h>
@@ -8,6 +9,7 @@
 #define FIXTURE_SECTORS 32
 #define WRITE_SECTOR    29
 #define WRITE_COUNT     2
+#define ERR_SECTOR      4
 
 static struct memory_disk {
 	struct block_device dev;
@@ -293,7 +295,83 @@ void test_memory_block(void)
 	      "partial multi-sector failure keeps earlier write and invalidates failed slot");
 }
 
+static void check_readonly_device(struct block_device *dev)
+{
+	u8 buf[BLK_SECTOR_SIZE];
+	u8 src[BLK_SECTOR_SIZE];
+
+	check(dev && dev != boot_disk && dev->read_only,
+	      "negotiate VIRTIO_BLK_F_RO on read-only disk");
+	if (!dev || !dev->read_only)
+		return;
+	check_read_device(dev, FIXTURE_SECTORS);
+
+	fill_written(src, WRITE_SECTOR, 1);
+	check(!blk_read_cached(dev, WRITE_SECTOR, 1, buf) &&
+	      matches(buf, WRITE_SECTOR, 1) &&
+	      blk_write(dev, WRITE_SECTOR, 1, src) == -EROFS &&
+	      blk_write(dev, dev->sectors, 0, NULL) == -EROFS &&
+	      blk_write(dev, dev->sectors, 1, src) == -EINVAL &&
+	      !blk_read_cached(dev, WRITE_SECTOR, 1, buf) &&
+	      matches(buf, WRITE_SECTOR, 1) &&
+	      !blk_read(dev, WRITE_SECTOR, 1, buf) &&
+	      matches(buf, WRITE_SECTOR, 1),
+	      "reject writes to read-only virtio disk without altering data");
+}
+
+static void check_error_device(struct block_device *dev, const struct block_device *ro)
+{
+	u8 buf[2 * BLK_SECTOR_SIZE];
+	u8 src[2 * BLK_SECTOR_SIZE];
+
+	check(dev && dev != boot_disk && dev != ro && !dev->read_only &&
+	      dev->sectors == FIXTURE_SECTORS,
+	      "probe writable fault-injected virtio disk");
+	if (!dev || dev->read_only || dev->sectors != FIXTURE_SECTORS)
+		return;
+
+	fill_written(src, ERR_SECTOR, 1);
+	check(!blk_read_cached(dev, ERR_SECTOR, 1, buf) &&
+	      matches(buf, ERR_SECTOR, 1) &&
+	      blk_write(dev, ERR_SECTOR, 1, src) == -EIO &&
+	      !blk_read_cached(dev, ERR_SECTOR, 1, buf) &&
+	      matches(buf, ERR_SECTOR, 1) &&
+	      !blk_read(dev, ERR_SECTOR, 1, buf) &&
+	      matches(buf, ERR_SECTOR, 1),
+	      "virtio write I/O error drops cached copy and preserves sector");
+
+	fill_written(src, ERR_SECTOR - 1, 2);
+	check(!blk_read_cached(dev, ERR_SECTOR - 1, 2, buf) &&
+	      matches(buf, ERR_SECTOR - 1, 2) &&
+	      blk_write(dev, ERR_SECTOR - 1, 2, src) == -EIO &&
+	      !blk_read_cached(dev, ERR_SECTOR - 1, 1, buf) &&
+	      matches_written(buf, ERR_SECTOR - 1, 1) &&
+	      !blk_read(dev, ERR_SECTOR - 1, 1, buf) &&
+	      matches_written(buf, ERR_SECTOR - 1, 1) &&
+	      !blk_read_cached(dev, ERR_SECTOR, 1, buf) &&
+	      matches(buf, ERR_SECTOR, 1),
+	      "virtio multi-sector write stops on backend error after committing earlier sector");
+
+	fill_written(src, ERR_SECTOR + 1, 1);
+	check(!blk_write(dev, ERR_SECTOR + 1, 1, src) &&
+	      !blk_read_cached(dev, ERR_SECTOR + 1, 1, buf) &&
+	      matches_written(buf, ERR_SECTOR + 1, 1) &&
+	      !blk_read(dev, ERR_SECTOR + 1, 1, buf) &&
+	      matches_written(buf, ERR_SECTOR + 1, 1),
+	      "virtio queue recovers to serve healthy writes after backend I/O error");
+}
+
 void test_virtio_block(void)
 {
+	struct block_device *ro = arch_probe_test_disk(1);
+	struct block_device *err_disk = arch_probe_test_disk(2);
+
+	check(boot_disk && !boot_disk->read_only &&
+	      arch_probe_test_disk(0) == boot_disk &&
+	      !arch_probe_test_disk(3),
+	      "boot disk is writable and test slot probing is bounded");
 	check_read_device(boot_disk, (2 * 1024 * 1024) / BLK_SECTOR_SIZE + FIXTURE_SECTORS);
+	check_write_device(boot_disk);
+	check_readonly_device(ro);
+	check_error_device(err_disk, ro);
 }
