@@ -13,18 +13,21 @@ struct blk_cache_entry {
 	u8 data[BLK_SECTOR_SIZE];
 };
 
-/* 发布前清零，再设置容量与回调。后端同步读取一个扇区，返回 0 或负 errno。 */
+/* 发布前清零，再设置容量、只读标志与回调。后端同步读写单个扇区，返回 0 或负 errno。 */
 struct block_device {
 	u64 sectors;
+	bool read_only;
 	int (*read_sector)(struct block_device *dev, u64 sector, void *dst);
+	int (*write_sector)(struct block_device *dev, u64 sector, const void *src);
 	struct spinlock lock;
 	struct blk_cache_entry cache[BLK_CACHE_SLOTS];
 };
 
 extern struct block_device *boot_disk;
 
-/* 整段越界时不发 I/O。后端在中途报错时，前面的扇区可能已复制。 */
+/* 整段越界或只读时不发 I/O。后端在中途报错时，前面的扇区可能已传输。 */
 int blk_read(struct block_device *dev, u64 sector, size_t count, void *dst);
 int blk_read_cached(struct block_device *dev, u64 sector, size_t count, void *dst);
+int blk_write(struct block_device *dev, u64 sector, size_t count, const void *src);
 
 #endif
