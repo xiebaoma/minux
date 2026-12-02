@@ -347,6 +347,10 @@ wait_probe_tty:
 
     .globl wait_probe_files
 wait_probe_files:
+    /* 截短失败后，下一次成功打开仍应取得 fd 0。 */
+    fd_open .Ltruncated, O_WRONLY|O_TRUNC
+    expect_result -EIO
+
     /* 栈顶之后无映射。跨页复制只提交前两个字节。 */
     addi    s1, sp, -2
     addi    sp, sp, -1024

@@ -1,6 +1,7 @@
 #include <minux/block.h>
 #include <minux/buddy.h>
 #include <minux/console.h>
+#include <minux/errno.h>
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/page.h>
@@ -150,6 +151,12 @@ static void test_fork_oom(void)
 	check(buddy_free_pages() == baseline, "fork: failed syscall releases the provisional task and stack");
 }
 
+static int fail_truncate(struct inode *inode)
+{
+	(void)inode;
+	return -EIO;
+}
+
 void test_user_wait(void)
 {
 	static const struct {
@@ -168,7 +175,7 @@ void test_user_wait(void)
 		{ wait_probe_tty, 0, 0, 0,
 		  "tty: retain data on EFAULT, split reads and consume EOF once" },
 		{ wait_probe_files, 0, 0, 0,
-		  "fd: access modes, user faults, short I/O, EMFILE, slot reuse and exit cleanup" },
+		  "fd: access modes, short I/O, EFAULT, truncate errors, EMFILE, slot reuse and exit cleanup" },
 		{ wait_probe_exec_errors, 0, 0, 0,
 		  "execve: invalid ELF, pathname and vectors return to the same user program" },
 		{ wait_probe_fork, 0, 0, 0,
@@ -213,6 +220,14 @@ void test_user_wait(void)
 			check(!err, "mount private ramfs for the user file probe");
 			if (err)
 				continue;
+			if (cases[i].entry == wait_probe_files) {
+				struct inode *inode;
+
+				err = vfs_lookup(root_inode, "/test/truncated", &inode);
+				check(!err, "fd: locate the private inode for truncate error injection");
+				if (!err)
+					inode->truncate = fail_truncate;
+			}
 		}
 		memset(&observed, 0, sizeof(observed));
 		parent = create_wait_probe(cases[i].entry);

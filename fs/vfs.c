@@ -445,8 +445,11 @@ static int open_locked(const struct path *start, const struct path *root,
 	} else if ((access != O_RDONLY && !node->write) || ((flags & O_TRUNC) && !node->truncate)) {
 		return -EROFS;
 	}
-	if ((flags & O_TRUNC) && node->truncate)
-		node->truncate(node);
+	if ((flags & O_TRUNC) && node->truncate) {
+		err = node->truncate(node);
+		if (err)
+			return err;
+	}
 	*out = (struct file){
 		.path = resolved, .inode = node, .stream = node->stream,
 		.access = access, .refs = 1,

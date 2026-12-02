@@ -95,7 +95,7 @@ static ssize_t ramfs_read(const struct inode *inode, size_t offset, void *buf, s
 	return count;
 }
 
-static void ramfs_truncate(struct inode *inode)
+static int ramfs_truncate(struct inode *inode)
 {
 	struct ramfs_node *n = container_of(inode, struct ramfs_node, inode);
 
@@ -104,6 +104,7 @@ static void ramfs_truncate(struct inode *inode)
 	n->archive_data = NULL;
 	n->capacity = 0;
 	inode->size = 0;
+	return 0;
 }
 
 static ssize_t ramfs_write(struct inode *inode, size_t offset, const void *buf, size_t count)
