@@ -19,6 +19,7 @@ _Static_assert(sizeof(struct virtq_desc) == 16, "split virtqueue descriptor layo
 struct virtio_mmio {
 	uintptr_t regs;
 	u64 timeout_ticks;
+	u32 features;
 	bool failed;
 	u16 last_used;
 	struct virtq_desc desc[VQ_SIZE] __attribute__((aligned(16)));
