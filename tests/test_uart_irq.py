@@ -2,6 +2,7 @@
 
 import argparse
 import os
+from pathlib import Path
 import re
 import select
 import subprocess
@@ -13,6 +14,41 @@ TYPED = b"IRQ-onxy"
 EDITED_LINE = b"IRQ-one\r\n"
 PROMPT = b"minux$ "
 TIMEOUT = 20
+SECTOR_SIZE = 512
+EXT2_BYTES = 2 * 1024 * 1024
+FIXTURE_SECTORS = 32
+WRITE_SECTOR = 29
+WRITE_COUNT = 2
+
+
+def fixture_sector(sector):
+    head = sector.to_bytes(8, "little")
+    tail = bytes((sector * 37 + i * 7 + i // 256) & 255 for i in range(8, SECTOR_SIZE))
+    return head + tail
+
+
+def written_sector(sector):
+    head = (sector ^ 0x6d696e7578777232).to_bytes(8, "little")
+    tail = bytes(((sector * 53 + i * 19 + i // 128) ^ 0xa5) & 255 for i in range(8, SECTOR_SIZE))
+    return head + tail
+
+
+def check_disk_persistence(origin_path, image_path):
+    origin = origin_path.read_bytes()
+    actual = image_path.read_bytes()
+    expected_size = EXT2_BYTES + FIXTURE_SECTORS * SECTOR_SIZE
+    if len(origin) != expected_size or len(actual) != expected_size:
+        raise RuntimeError(f"unexpected disk image size {len(actual)} (expected {expected_size})")
+    if actual[:EXT2_BYTES] != origin[:EXT2_BYTES]:
+        raise RuntimeError("block sector test altered the ext2 volume")
+    for sector in range(FIXTURE_SECTORS):
+        start = EXT2_BYTES + sector * SECTOR_SIZE
+        got = actual[start:start + SECTOR_SIZE]
+        if WRITE_SECTOR <= sector < WRITE_SECTOR + WRITE_COUNT:
+            if got != written_sector(sector):
+                raise RuntimeError(f"host readback mismatch in written fixture sector {sector}")
+        elif got != fixture_sector(sector):
+            raise RuntimeError(f"unwritten fixture sector {sector} changed on host")
 
 
 def check_boot_reservations(output):
@@ -382,6 +418,9 @@ def main(args):
             raise RuntimeError("timer did not continue after UART interrupts")
         if proc.returncode != 0:
             raise RuntimeError(f"QEMU exited with status {proc.returncode}")
+        if args.image:
+            stage = "host disk persistence"
+            check_disk_persistence(args.origin, args.image)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         if args.quiet:
             if suite_start is not None:
@@ -404,6 +443,8 @@ def main(args):
 
     if args.quiet:
         print(f"[       OK ] serial integration (disk child exited {args.expected_status})")
+        if args.image:
+            print("[       OK ] host disk persistence")
         return
     print("Pre-buddy kernel, DTB and firmware reservations passed")
     print("Boot disk, rootfs, interrupt setup and /init startup order passed")
@@ -417,15 +458,21 @@ def main(args):
     print("Script pipeline recovery after 32 failures, argv boundaries and exit status passed")
     print("Shell cd/pwd/ls, relative ./child, PATH lookup and .. across /disk mount passed")
     print("Foreground process groups, TTY Ctrl-C, SIGINT pipeline termination and recovery passed")
+    if args.image:
+        print("Host readback of written fixture sectors and ext2 volume integrity passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disk", default="QEMU")
+    parser.add_argument("--origin", type=Path, help="unmodified source disk image")
+    parser.add_argument("--image", type=Path, help="writable disk image passed to QEMU")
     parser.add_argument("--quiet", action="store_true", help="show one result per suite")
     parser.add_argument("expected_status", type=int)
     parser.add_argument("qemu", nargs=argparse.REMAINDER, help="QEMU command and arguments")
     args = parser.parse_args()
+    if bool(args.origin) != bool(args.image):
+        parser.error("--origin and --image must be provided together")
     if not args.qemu:
         parser.error("missing QEMU command")
     try:

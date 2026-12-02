@@ -94,10 +94,10 @@ test:
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/disk-alt.ext2
 	$(QUIET_TEST)cp $(TEST_BUILD)/disk.ext2 $(TEST_BUILD)/disk-run.ext2
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
-	$(SERIAL_CHECK) --disk disk.ext2 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-run.ext2) $(QEMU_TEST_FLAGS)
+	$(SERIAL_CHECK) --disk disk.ext2 --origin $(TEST_BUILD)/disk.ext2 --image $(TEST_BUILD)/disk-run.ext2 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-run.ext2) $(QEMU_TEST_FLAGS)
 	$(QUIET_TEST)cp $(TEST_BUILD)/disk-alt.ext2 $(TEST_BUILD)/disk-alt-run.ext2
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
-	$(SERIAL_CHECK) --disk disk-alt.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt-run.ext2) $(QEMU_TEST_FLAGS)
+	$(SERIAL_CHECK) --disk disk-alt.ext2 --origin $(TEST_BUILD)/disk-alt.ext2 --image $(TEST_BUILD)/disk-alt-run.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt-run.ext2) $(QEMU_TEST_FLAGS)
 
 $(KERNEL): $(OBJS) $(KERNEL_LDSCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
