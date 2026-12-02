@@ -6,6 +6,14 @@
 #include <minux/virtio_blk.h>
 #include "mmio.h"
 
+#define VIRTIO_BLK_SLOTS 3
+
+enum {
+	VIRTIO_BLK_T_IN  = 0,
+	VIRTIO_BLK_T_OUT = 1,
+	VIRTIO_BLK_F_RO  = 1U << 5,
+};
+
 struct virtio_blk {
 	struct block_device dev;
 	struct virtio_mmio transport;
@@ -17,21 +25,30 @@ struct virtio_blk {
 	u8 status;
 };
 
-/* 启动盘和 DMA 区在内核数据段内，生命周期覆盖整个设备运行期。 */
-static struct virtio_blk disk;
-_Static_assert(sizeof(disk.header) == 16, "virtio-blk request header layout");
+/* 设备实例和 DMA 区常驻内核数据段，生命周期覆盖整个设备运行期。 */
+static struct virtio_blk disks[VIRTIO_BLK_SLOTS];
+_Static_assert(sizeof(disks[0].header) == 16, "virtio-blk request header layout");
+
+static int submit_sector(struct virtio_blk *d, u32 type, u64 sector,
+			 u16 data_flags, u32 *written)
+{
+	if (d->transport.failed)
+		return -EIO;
+	d->header.type = cpu_to_le32(type);
+	d->header.reserved = 0;
+	d->header.sector = cpu_to_le64(sector);
+	d->status = 0xff;
+	d->transport.desc[1].flags = cpu_to_le16(data_flags);
+	return virtio_mmio_submit(&d->transport, written);
+}
 
 static int read_sector(struct block_device *dev, u64 sector, void *dst)
 {
 	struct virtio_blk *d = container_of(dev, struct virtio_blk, dev);
 	u32 written;
-	int err;
+	int err = submit_sector(d, VIRTIO_BLK_T_IN, sector,
+				VQ_NEXT | VQ_WRITE, &written);
 
-	if (d->transport.failed)
-		return -EIO;
-	d->header.sector = cpu_to_le64(sector);
-	d->status = 0xff;
-	err = virtio_mmio_submit(&d->transport, &written);
 	if (err)
 		return err;
 	if (written > sizeof(d->data) + 1 || !written)
@@ -44,12 +61,33 @@ static int read_sector(struct block_device *dev, u64 sector, void *dst)
 	return 0;
 }
 
-static bool set_desc(unsigned int index, const void *buf, u32 size, u16 flags)
+static int write_sector(struct block_device *dev, u64 sector, const void *src)
+{
+	struct virtio_blk *d = container_of(dev, struct virtio_blk, dev);
+	u32 written;
+	int err;
+
+	if (dev->read_only)
+		return -EROFS;
+	memcpy(d->data, src, sizeof(d->data));
+	err = submit_sector(d, VIRTIO_BLK_T_OUT, sector, VQ_NEXT, &written);
+	if (err)
+		return err;
+	if (written != 1)
+		return virtio_mmio_fail(&d->transport, -EIO);
+	if (d->status != 0)
+		return -EIO;
+	return 0;
+}
+
+static bool set_desc(struct virtio_blk *d, unsigned int index, const void *buf,
+		     u32 size, u16 flags)
 {
 	u64 address;
+
 	if (!dma_address(buf, &address))
 		return false;
-	disk.transport.desc[index] = (struct virtq_desc){
+	d->transport.desc[index] = (struct virtq_desc){
 		.address = cpu_to_le64(address), .length = cpu_to_le32(size),
 		.flags = cpu_to_le16(flags), .next = cpu_to_le16(index + 1),
 	};
@@ -58,30 +96,44 @@ static bool set_desc(unsigned int index, const void *buf, u32 size, u16 flags)
 
 int virtio_blk_probe(uintptr_t regs, size_t size, u32 clock_hz, struct block_device **out)
 {
-	int err = virtio_mmio_match(regs, size, 2);
+	struct virtio_blk *d = NULL;
+	int err;
+
+	if (!out)
+		return -EINVAL;
+	err = virtio_mmio_match(regs, size, 2);
 	if (err)
 		return err;
-	if (disk.transport.regs) {
-		/* 一个队列只初始化一次，失败的 DMA 区也不能再复用。 */
-		if (disk.transport.regs != regs || !disk.dev.read_sector || disk.transport.failed)
-			return -EIO;
-		*out = &disk.dev;
-		return 0;
+	for (size_t i = 0; i < VIRTIO_BLK_SLOTS; i++) {
+		if (disks[i].transport.regs == regs) {
+			/* 同一队列只初始化一次，失败的 DMA 区也不能再复用。 */
+			if (!disks[i].dev.read_sector || disks[i].transport.failed)
+				return -EIO;
+			*out = &disks[i].dev;
+			return 0;
+		}
+		if (!d && !disks[i].transport.regs)
+			d = &disks[i];
 	}
-	disk.transport.regs = regs;
-	disk.transport.timeout_ticks = 2ULL * clock_hz;
-	/* type=VIRTIO_BLK_T_IN (0)。设备只能写数据区和最后的状态字节。 */
-	if (!set_desc(0, &disk.header, sizeof(disk.header), VQ_NEXT) ||
-	    !set_desc(1, disk.data, sizeof(disk.data), VQ_NEXT | VQ_WRITE) ||
-	    !set_desc(2, &disk.status, 1, VQ_WRITE))
+	if (!d)
+		return -EBUSY;
+
+	d->transport.regs = regs;
+	d->transport.timeout_ticks = 2ULL * clock_hz;
+	if (!set_desc(d, 0, &d->header, sizeof(d->header), VQ_NEXT) ||
+	    !set_desc(d, 1, d->data, sizeof(d->data), VQ_NEXT | VQ_WRITE) ||
+	    !set_desc(d, 2, &d->status, 1, VQ_WRITE))
 		return -EIO;
-	err = virtio_mmio_start(&disk.transport, 1U << 5); /* VIRTIO_BLK_F_RO */
+	err = virtio_mmio_start(&d->transport, VIRTIO_BLK_F_RO);
 	if (err)
 		return err;
-	err = virtio_mmio_config64(&disk.transport, 0, &disk.dev.sectors);
+	err = virtio_mmio_config64(&d->transport, 0, &d->dev.sectors);
 	if (err)
 		return err;
-	disk.dev.read_sector = read_sector;
-	*out = &disk.dev;
+	d->dev.read_only = (d->transport.features & VIRTIO_BLK_F_RO) != 0;
+	d->dev.read_sector = read_sector;
+	if (!d->dev.read_only)
+		d->dev.write_sector = write_sector;
+	*out = &d->dev;
 	return 0;
 }

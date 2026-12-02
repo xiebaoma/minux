@@ -61,7 +61,8 @@ int virtio_mmio_start(struct virtio_mmio *v, u32 features_low)
 	mmio_write32(r + DRIVER_FEATURES, 1);
 	mmio_write32(r + DEVICE_FEATURES_SEL, 0);
 	mmio_write32(r + DRIVER_FEATURES_SEL, 0);
-	mmio_write32(r + DRIVER_FEATURES, mmio_read32(r + DEVICE_FEATURES) & features_low);
+	v->features = mmio_read32(r + DEVICE_FEATURES) & features_low;
+	mmio_write32(r + DRIVER_FEATURES, v->features);
 	mmio_write32(r + STATUS, ACK | DRIVER | FEATURES_OK);
 	if (!(mmio_read32(r + STATUS) & FEATURES_OK))
 		return virtio_mmio_fail(v, -ENOTSUP);
