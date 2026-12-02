@@ -24,7 +24,7 @@ QEMU := qemu-system-riscv64
 QEMU_BASE_FLAGS := -machine virt -nographic -bios default -m 128M -smp 1
 QEMU_TEST_FLAGS := -monitor none -serial stdio
 QEMU_DEBUG_FLAGS := -s -S
-# 参数依次为内核 ELF 和只读启动盘。
+# 参数依次为内核 ELF 和启动盘。
 qemu_boot = $(QEMU_BASE_FLAGS) -global virtio-mmio.force-legacy=false \
-            -drive if=none,id=vd0,format=raw,readonly=on,file="$(2)" \
+            -drive if=none,id=vd0,format=raw,file="$(2)" \
             -device virtio-blk-device,drive=vd0 -kernel $(1)

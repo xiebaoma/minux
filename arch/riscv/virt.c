@@ -1,4 +1,5 @@
 #include <asm/plic.h>
+#include <asm/selftest.h>
 #include <asm/timer.h>
 #include <asm/uart.h>
 #include <asm/virt.h>
@@ -211,9 +212,10 @@ void virt_probe_devices(const void *dtb, unsigned long hartid, struct virt_devic
 	platform = NULL;
 }
 
-struct block_device *platform_probe_boot_disk(void)
+static struct block_device *probe_virtio_disk(size_t index, int *probe_err)
 {
 	const struct virt_devices *devices = &virt_boot.devices;
+	size_t found = 0;
 
 	for (size_t i = VIRT_IRQ_MMIO_COUNT; i < devices->nr_mmio; i++) {
 		const struct memblock_region *slot = &devices->mmio[i];
@@ -225,15 +227,38 @@ struct block_device *platform_probe_boot_disk(void)
 		if (err == -ENODEV)
 			continue;
 		if (err) {
-			pr_err("virtio-blk: probe failed: %d\n", err);
+			if (probe_err)
+				*probe_err = err;
 			return NULL;
 		}
-		pr_info("virtio-blk: %llu sectors of %u bytes, read-only\n",
-			disk->sectors, BLK_SECTOR_SIZE);
-		return disk;
+		if (found++ == index)
+			return disk;
 	}
 	return NULL;
 }
+
+struct block_device *platform_probe_boot_disk(void)
+{
+	int err = 0;
+	struct block_device *disk = probe_virtio_disk(0, &err);
+
+	if (!disk) {
+		if (err)
+			pr_err("virtio-blk: probe failed: %d\n", err);
+		return NULL;
+	}
+	pr_info("virtio-blk: %llu sectors of %u bytes, %s\n",
+		disk->sectors, BLK_SECTOR_SIZE,
+		disk->read_only ? "read-only" : "read-write");
+	return disk;
+}
+
+#ifdef CONFIG_SELFTEST
+struct block_device *arch_probe_test_disk(size_t index)
+{
+	return probe_virtio_disk(index, NULL);
+}
+#endif
 
 void platform_init_irqs(void)
 {
