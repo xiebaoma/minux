@@ -36,7 +36,8 @@ struct inode {
 		      struct inode **out);
 	int (*iterate)(const struct inode *dir, struct dir_context *ctx);
 	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out);
-	void (*truncate)(struct inode *node);
+	/* 截短为零字节，成功返回 0，失败返回负错误码。 */
+	int (*truncate)(struct inode *node);
 	ssize_t (*write)(struct inode *node, size_t offset, const void *buf, size_t count);
 	ssize_t (*read)(const struct inode *node, size_t offset, void *buf, size_t count);
 };
