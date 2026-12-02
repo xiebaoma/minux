@@ -58,11 +58,12 @@ PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
 
 .PHONY: all run test debug dump clean
 
-all: $(KERNEL) $(EXT2_DISK)
-
 ifeq ($(TEST),1)
 EXT2_FIXTURE := $(BLOCK_FIXTURE)
+BLKDEBUG_CONF := $(BUILD)/blkdebug.conf
 endif
+
+all: $(KERNEL) $(EXT2_DISK) $(BLKDEBUG_CONF)
 
 $(EXT2_DISK): $(DISK_CHILD) tools/mkext2.py $(EXT2_FIXTURE)
 	python3 tools/mkext2.py $@ $< $(if $(EXT2_FIXTURE),--sector-fixture $(EXT2_FIXTURE))
@@ -79,14 +80,24 @@ $(BLOCK_FIXTURE): tools/mkblockimage.py
 	python3 $< $@.tmp
 	mv $@.tmp $@
 
+$(BUILD)/blkdebug.conf: Makefile
+	@mkdir -p $(dir $@)
+	printf '[inject-error]\nevent = "none"\niotype = "write"\nerrno = "5"\nsector = "4"\n' > $@.tmp
+	mv $@.tmp $@
+
 # 构建带自测的内核，在 QEMU 中验证内核自测和 UART/PLIC 中断
 TEST_STAGE = sh tests/run_stage.sh
-SERIAL_CHECK = $(if $(filter 1,$(V)),,@)python3 $(SERIAL_TEST) $(if $(filter 1,$(V)),,--quiet)
+QUIET_TEST = $(if $(filter 1,$(V)),,@)
+SERIAL_CHECK = $(QUIET_TEST)python3 $(SERIAL_TEST) $(if $(filter 1,$(V)),,--quiet)
 test:
 	@MAKE="$(MAKE)" $(TEST_STAGE) "architecture checks" python3 tests/test_build_arch.py
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/disk-alt.ext2
-	$(SERIAL_CHECK) --disk disk.ext2 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk.ext2) $(QEMU_TEST_FLAGS)
-	$(SERIAL_CHECK) --disk disk-alt.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt.ext2) $(QEMU_TEST_FLAGS)
+	$(QUIET_TEST)cp $(TEST_BUILD)/disk.ext2 $(TEST_BUILD)/disk-run.ext2
+	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
+	$(SERIAL_CHECK) --disk disk.ext2 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-run.ext2) $(QEMU_TEST_FLAGS)
+	$(QUIET_TEST)cp $(TEST_BUILD)/disk-alt.ext2 $(TEST_BUILD)/disk-alt-run.ext2
+	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
+	$(SERIAL_CHECK) --disk disk-alt.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt-run.ext2) $(QEMU_TEST_FLAGS)
 
 $(KERNEL): $(OBJS) $(KERNEL_LDSCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)

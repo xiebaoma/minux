@@ -22,7 +22,11 @@ SERIAL_TEST := tests/test_uart_irq.py
 
 QEMU := qemu-system-riscv64
 QEMU_BASE_FLAGS := -machine virt -nographic -bios default -m 128M -smp 1
-QEMU_TEST_FLAGS := -monitor none -serial stdio
+QEMU_TEST_FLAGS = -drive if=none,id=vd1,format=raw,readonly=on,file="$(TEST_BUILD)/block-test.img" \
+                  -device virtio-blk-device,drive=vd1 \
+                  -drive if=none,id=vd2,format=raw,file="blkdebug:$(TEST_BUILD)/blkdebug.conf:$(TEST_BUILD)/block-err.img" \
+                  -device virtio-blk-device,drive=vd2 \
+                  -monitor none -serial stdio
 QEMU_DEBUG_FLAGS := -s -S
 # 参数依次为内核 ELF 和启动盘。
 qemu_boot = $(QEMU_BASE_FLAGS) -global virtio-mmio.force-legacy=false \
