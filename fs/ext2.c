@@ -23,6 +23,7 @@
 #define EXT2_ROOT_INO 2
 #define EXT2_FIRST_INO 11
 #define EXT2_DIRECT_BLOCKS 12
+#define EXT2_INODE_BASE_SIZE 128
 #define EXT2_SUPER_OFFSET 1024U
 #define EXT2_GROUP_DESC_SIZE 32
 #define EXT2_WRITE_BLOCK_SIZE 1024U
@@ -46,7 +47,8 @@ enum ext2_group_offset {
 };
 
 enum ext2_inode_offset {
-	I_MODE = 0, I_SIZE = 4, I_DTIME = 20, I_LINKS = 26, I_BLOCK = 40, I_SIZE_HIGH = 108,
+	I_MODE = 0, I_SIZE = 4, I_DTIME = 20, I_LINKS = 26, I_BLOCKS = 28,
+	I_BLOCK = 40, I_SIZE_HIGH = 108,
 };
 
 #define EXT2_FILETYPE 0x2U
@@ -57,6 +59,7 @@ struct ext2_node {
 	struct inode inode;
 	struct ext2_fs *fs;
 	struct ext2_node *next;
+	u64 inode_pos;
 	u32 ino, block[EXT2_DIRECT_BLOCKS + 1];
 };
 
@@ -303,7 +306,7 @@ static u64 group_desc_offset(const struct ext2_fs *fs, u32 group)
 	return (u64)(fs->first_block + 1) * fs->block_size + (u64)group * EXT2_GROUP_DESC_SIZE;
 }
 
-static int read_inode(struct ext2_fs *fs, u32 ino, u8 raw[128])
+static int inode_offset(struct ext2_fs *fs, u32 ino, u64 *pos)
 {
 	u32 group = (ino - 1) / fs->inodes_per_group;
 	u32 index = (ino - 1) % fs->inodes_per_group;
@@ -320,13 +323,16 @@ static int read_inode(struct ext2_fs *fs, u32 ino, u8 raw[128])
 	u64 bytes = (u64)fs->inodes_per_group * fs->inode_size;
 	if (!table || table < start || table >= end || bytes > (end - table) * fs->block_size)
 		return -EIO;
-	return disk_bytes(fs->dev, (u64)table * fs->block_size + (u64)index * fs->inode_size,
-			  raw, 128);
+	*pos = (u64)table * fs->block_size + (u64)index * fs->inode_size;
+	return 0;
 }
+
+static ssize_t ext2_write(struct inode *inode, size_t offset, const void *buf, size_t count);
 
 static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 {
-	u8 raw[128];
+	u8 raw[EXT2_INODE_BASE_SIZE];
+	u64 pos;
 
 	for (struct ext2_node *n = fs->nodes; n; n = n->next) {
 		if (n->ino == ino) {
@@ -334,7 +340,9 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 			return 0;
 		}
 	}
-	int err = read_inode(fs, ino, raw);
+	int err = inode_offset(fs, ino, &pos);
+	if (!err)
+		err = disk_bytes(fs->dev, pos, raw, sizeof(raw));
 	if (err)
 		return err;
 	u16 mode = get16(raw + I_MODE);
@@ -354,6 +362,7 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 		return -ENOMEM;
 	node->ino = ino;
 	node->fs = fs;
+	node->inode_pos = pos;
 	node->inode.ino = ino;
 	node->inode.mode = mode;
 	node->inode.size = size;
@@ -362,6 +371,8 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 		node->inode.iterate = ext2_iterate;
 	} else {
 		node->inode.read = ext2_read;
+		if (fs->writable)
+			node->inode.write = ext2_write;
 	}
 	for (unsigned int i = 0; i <= EXT2_DIRECT_BLOCKS; i++)
 		node->block[i] = get32(raw + I_BLOCK + i * 4);
@@ -391,7 +402,7 @@ int ext2_read_super(struct ext2_fs *fs)
 		return -ENOTSUP;
 	fs->filetype = rev && (incompat & EXT2_FILETYPE);
 	fs->block_size = 1024U << shift;
-	fs->inode_size = rev ? get16(s + S_INODE_SIZE) : 128;
+	fs->inode_size = rev ? get16(s + S_INODE_SIZE) : EXT2_INODE_BASE_SIZE;
 	fs->first_ino = rev ? get32(s + S_FIRST_INO) : EXT2_FIRST_INO;
 	fs->inodes = get32(s + S_INODES);
 	fs->blocks = get32(s + S_BLOCKS);
@@ -403,7 +414,7 @@ int ext2_read_super(struct ext2_fs *fs)
 	    (u64)fs->blocks * (fs->block_size / BLK_SECTOR_SIZE) > fs->dev->sectors ||
 	    !fs->blocks_per_group || fs->blocks_per_group > fs->block_size * 8 ||
 	    !fs->inodes_per_group || fs->inodes_per_group > fs->block_size * 8 ||
-	    fs->inode_size < 128 || fs->inode_size > fs->block_size ||
+	    fs->inode_size < EXT2_INODE_BASE_SIZE || fs->inode_size > fs->block_size ||
 	    (fs->inode_size & (fs->inode_size - 1)))
 		return -EIO;
 	u32 groups = 1 + (fs->blocks - fs->first_block - 1) / fs->blocks_per_group;
@@ -577,6 +588,160 @@ int ext2_free_inode(struct ext2_fs *fs, u32 ino)
 	return change_allocation(fs, true, false, &ino);
 }
 
+static int write_allocated_block(struct ext2_fs *fs, u32 block, size_t within,
+				 const void *buf, size_t count)
+{
+	struct ext2_alloc_bitmap map;
+	u8 bits[EXT2_WRITE_BLOCK_SIZE];
+	int err = read_alloc_bitmap(fs, false, &map, bits);
+
+	if (err)
+		return err;
+	if (block >= map.end || alloc_reserved(&map, false, block))
+		return -EIO;
+	u32 bit = block - map.first;
+	if (!(bits[bit / 8] & (1U << (bit % 8))))
+		return -EIO;
+	return ext2_write_bytes(fs, (u64)block * fs->block_size + within, buf, count);
+}
+
+static int zero_write_gap(struct ext2_node *node, size_t end)
+{
+	struct ext2_fs *fs = node->fs;
+	const u8 zero[EXT2_WRITE_BLOCK_SIZE] = { 0 };
+	size_t pos = node->inode.size;
+
+	/* 洞本身读作零。已分配块里超出旧 EOF 的字节需要清零。 */
+	while (pos < end) {
+		size_t within = pos % fs->block_size;
+		size_t n = fs->block_size - within;
+		u32 block;
+		int err = data_block(node, pos / fs->block_size, &block);
+
+		if (n > end - pos)
+			n = end - pos;
+		if (!err && block)
+			err = write_allocated_block(fs, block, within, zero, n);
+		if (err)
+			return err;
+		pos += n;
+	}
+	return 0;
+}
+
+static int update_direct_inode(struct ext2_node *node, size_t end, u32 index, u32 new_block)
+{
+	struct ext2_fs *fs = node->fs;
+	size_t size = end > node->inode.size ? end : node->inode.size;
+	u8 before[EXT2_INODE_BASE_SIZE], raw[EXT2_INODE_BASE_SIZE];
+	int err = disk_bytes(fs->dev, node->inode_pos, before, sizeof(before));
+
+	if (err)
+		return err;
+	memcpy(raw, before, sizeof(raw));
+	put32(raw + I_SIZE, size);
+	if (new_block) {
+		u32 sectors = get32(raw + I_BLOCKS);
+		u32 sectors_per_block = fs->block_size / BLK_SECTOR_SIZE;
+
+		if (sectors > (u64)(fs->blocks - 1) * sectors_per_block)
+			return -EIO;
+		put32(raw + I_BLOCKS, sectors + sectors_per_block);
+		put32(raw + I_BLOCK + index * 4, new_block);
+	}
+
+	/* 可写格式的 256 字节 inode 记录落在单个扇区内。 */
+	err = ext2_write_bytes(fs, node->inode_pos, raw, sizeof(raw));
+	if (err) {
+		if (ext2_write_bytes(fs, node->inode_pos, before, sizeof(before)))
+			fs->write_failed = true;
+		return err;
+	}
+	if (new_block)
+		node->block[index] = new_block;
+	node->inode.size = size;
+	return 0;
+}
+
+static int write_new_direct_block(struct ext2_node *node, u32 index, size_t within,
+				  const void *buf, size_t count)
+{
+	struct ext2_fs *fs = node->fs;
+	u8 data[EXT2_WRITE_BLOCK_SIZE] = { 0 };
+	u32 block;
+	int err = ext2_alloc_block(fs, &block);
+
+	if (err)
+		return err;
+	memcpy(data + within, buf, count);
+	err = ext2_write_bytes(fs, (u64)block * fs->block_size, data, fs->block_size);
+	if (!err)
+		err = update_direct_inode(node, (size_t)index * fs->block_size + within + count,
+					  index, block);
+	/* 只有确认盘上的 inode 没有引用新块时，才可以归还该块。 */
+	if (err && !fs->write_failed && ext2_free_block(fs, block))
+		fs->write_failed = true;
+	return err;
+}
+
+static ssize_t ext2_write(struct inode *inode, size_t offset, const void *buf, size_t count)
+{
+	struct ext2_node *node = container_of(inode, struct ext2_node, inode);
+	struct ext2_fs *fs = node->fs;
+	size_t limit = EXT2_DIRECT_BLOCKS * fs->block_size;
+	size_t done = 0;
+
+	if (!count)
+		return 0;
+	if (!fs->writable)
+		return -EROFS;
+	if (fs->write_failed)
+		return -EIO;
+	if (offset >= limit)
+		return -EFBIG;
+	if (count > limit - offset)
+		count = limit - offset;
+	if (offset > inode->size) {
+		int err = zero_write_gap(node, offset);
+
+		if (err)
+			return err;
+	}
+
+	while (done < count) {
+		size_t pos = offset + done;
+		u32 index = pos / fs->block_size;
+		size_t within = pos % fs->block_size;
+		size_t n = fs->block_size - within;
+		const u8 *src = (const u8 *)buf + done;
+		u32 block;
+		int err = data_block(node, index, &block);
+
+		if (err)
+			return done ? (ssize_t)done : err;
+		if (n > count - done)
+			n = count - done;
+		if (!block) {
+			err = write_new_direct_block(node, index, within, src, n);
+		} else {
+			/* 分开提交已可见的数据和延长文件的部分，保留已完成的写入量。 */
+			size_t sector_left = BLK_SECTOR_SIZE - within % BLK_SECTOR_SIZE;
+
+			if (n > sector_left)
+				n = sector_left;
+			if (pos < inode->size && n > inode->size - pos)
+				n = inode->size - pos;
+			err = write_allocated_block(fs, block, within, src, n);
+			if (!err && pos + n > inode->size)
+				err = update_direct_inode(node, pos + n, index, 0);
+		}
+		if (err)
+			return done ? (ssize_t)done : err;
+		done += n;
+	}
+	return done;
+}
+
 static void free_fs(struct ext2_fs *fs)
 {
 	while (fs->nodes) {
@@ -587,7 +752,7 @@ static void free_fs(struct ext2_fs *fs)
 	kfree(fs);
 }
 
-int ext2_mount(struct block_device *dev, struct inode **out)
+static int mount_ext2(struct block_device *dev, bool writable, struct inode **out)
 {
 	struct inode *root;
 	struct ext2_fs *fs = kzalloc(sizeof(*fs));
@@ -595,8 +760,12 @@ int ext2_mount(struct block_device *dev, struct inode **out)
 		return -ENOMEM;
 	fs->dev = dev;
 	int err = ext2_read_super(fs);
-	if (!err)
+	if (!err && writable && !fs->writable)
+		err = -EROFS;
+	if (!err) {
+		fs->writable = writable;
 		err = load_inode(fs, EXT2_ROOT_INO, &root);
+	}
 	if (!err && !root->lookup)
 		err = -EIO;
 	if (err)
@@ -604,6 +773,16 @@ int ext2_mount(struct block_device *dev, struct inode **out)
 	else
 		*out = root;
 	return err;
+}
+
+int ext2_mount(struct block_device *dev, struct inode **out)
+{
+	return mount_ext2(dev, false, out);
+}
+
+int ext2_mount_writable(struct block_device *dev, struct inode **out)
+{
+	return mount_ext2(dev, true, out);
 }
 
 void ext2_destroy(struct inode *root)

@@ -100,6 +100,7 @@ void run_rootfs_selftests(void)
 	run_suite("rootfs", test_rootfs);
 	run_suite("ext2", test_ext2);
 	run_suite("ext2 allocation", test_ext2_alloc);
+	run_suite("ext2 direct write", test_ext2_write);
 	run_suite("user wait", test_user_wait);
 }
 

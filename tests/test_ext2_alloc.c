@@ -1,24 +1,29 @@
 #include <minux/block.h>
 #include <minux/byteorder.h>
 #include <minux/errno.h>
+#include <minux/ext2.h>
+#include <minux/fcntl.h>
+#include <minux/fs.h>
 #include <minux/string.h>
 #include "../fs/ext2_internal.h"
 #include "test.h"
 
 #define SUPER_SECTOR (1024 / BLK_SECTOR_SIZE)
 #define TEST_BLOCK_SIZE 1024U
+#define DIRECT_LIMIT (12 * TEST_BLOCK_SIZE)
 
 struct copied_sector {
 	u64 number;
 	u8 data[BLK_SECTOR_SIZE];
 };
 
-/* 超级块、组描述符和两个位图最多改写六个扇区。 */
+/* 自测只在内存中保留改写过的扇区。 */
 static struct {
 	struct block_device dev;
-	struct copied_sector sectors[6];
+	struct copied_sector sectors[16];
 	unsigned int used, writes, fail_at;
-	bool fail_rollback;
+	u64 fail_sector;
+	bool fail_rollback, fail_sector_write;
 } disk;
 
 static struct copied_sector *find_copy(u64 sector)
@@ -56,7 +61,19 @@ static int write_sector(struct block_device *dev, u64 sector, const void *src)
 	}
 	memcpy(copy->data, src, BLK_SECTOR_SIZE);
 	/* 模拟落盘后仍向上层报告错误的写入。 */
+	if (disk.fail_sector_write && disk.fail_sector == sector) {
+		disk.fail_sector_write = false;
+		return -EIO;
+	}
 	return disk.writes == disk.fail_at ? -EIO : 0;
+}
+
+static void reset_disk(void)
+{
+	memset(&disk, 0, sizeof(disk));
+	disk.dev.sectors = boot_disk->sectors;
+	disk.dev.read_sector = read_sector;
+	disk.dev.write_sector = write_sector;
 }
 
 static bool matches_origin(void)
@@ -208,10 +225,7 @@ void test_ext2_alloc(void)
 {
 	struct ext2_fs fs = { .dev = &disk.dev };
 
-	memset(&disk, 0, sizeof(disk));
-	disk.dev.sectors = boot_disk->sectors;
-	disk.dev.read_sector = read_sector;
-	disk.dev.write_sector = write_sector;
+	reset_disk();
 	int err = ext2_read_super(&fs);
 	check(!err && fs.writable && fs.block_size == TEST_BLOCK_SIZE,
 	      "ext2 allocation: validate the boot image geometry on a private overlay");
@@ -220,4 +234,179 @@ void test_ext2_alloc(void)
 	test_capacity(&fs, false);
 	test_capacity(&fs, true);
 	test_write_errors(&fs);
+}
+
+static const char child_path[] = "/bin/child";
+
+static int mount_disk_copy(bool writable, struct path *path)
+{
+	struct inode *root;
+	int err = writable ? ext2_mount_writable(&disk.dev, &root) : ext2_mount(&disk.dev, &root);
+
+	if (err)
+		return err;
+	err = vfs_mount_root(root, ext2_destroy, path);
+	if (err)
+		ext2_destroy(root);
+	return err;
+}
+
+static int read_disk_inode(const struct ext2_fs *fs, u32 ino, u8 raw[128], u64 *sector)
+{
+	u8 buf[BLK_SECTOR_SIZE];
+	u64 desc_sector = (u64)(fs->first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+	int err = blk_read(fs->dev, desc_sector, 1, buf);
+
+	if (err)
+		return err;
+	u64 pos = (u64)disk_u32(buf + 8) * TEST_BLOCK_SIZE + (u64)(ino - 1) * fs->inode_size;
+	*sector = pos / BLK_SECTOR_SIZE;
+	err = blk_read(fs->dev, *sector, 1, buf);
+	if (!err)
+		memcpy(raw, buf + pos % BLK_SECTOR_SIZE, 128);
+	return err;
+}
+
+static bool file_matches(struct file *file, const u8 *expected, size_t size)
+{
+	u8 buf[BLK_SECTOR_SIZE];
+
+	if (file->inode->size != size)
+		return false;
+	for (size_t pos = 0; pos < size; pos += sizeof(buf)) {
+		size_t n = size - pos < sizeof(buf) ? size - pos : sizeof(buf);
+
+		if (vfs_read_at(file, pos, buf, n) != (ssize_t)n || memcmp(buf, expected + pos, n))
+			return false;
+	}
+	return vfs_read_at(file, size, buf, 1) == 0;
+}
+
+static void test_overwrite_and_extend(void)
+{
+	const u8 patch[] = { 0xf2, 0x9c, 0x5b, 0xd8 };
+	const u8 append[] = { 0x36, 0xa7 };
+	const u8 growth[] = { 0x5e, 0xa3, 0x67, 0xc2, 0x10, 0xbe };
+	static u8 expected[DIRECT_LIMIT];
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path path;
+	struct file reader, writer;
+	u8 raw[128];
+	u64 sector;
+
+	reset_disk();
+	int err = mount_disk_copy(true, &path);
+	check(!err, "ext2: open a private writable copy of the boot volume");
+	if (err)
+		return;
+	bool opened = !vfs_open_path(&path, &path, child_path, O_RDWR, &writer) &&
+		      !vfs_open_path(&path, &path, child_path, O_RDONLY, &reader) &&
+		      !ext2_read_super(&fs) && !read_disk_inode(&fs, writer.inode->ino, raw, &sector);
+	check(opened, "ext2: open the original regular file through the VFS");
+	if (!opened)
+		goto out;
+
+	size_t size = reader.inode->size;
+	size_t after_append = size + sizeof(append);
+	size_t first_new_index = (after_append + TEST_BLOCK_SIZE - 1) / TEST_BLOCK_SIZE + 1;
+	size_t growth_start = (first_new_index + 1) * TEST_BLOCK_SIZE - 2;
+	size_t final_size = growth_start + sizeof(growth);
+	u32 initial_sectors = disk_u32(raw + 28);
+	bool ready = size >= TEST_BLOCK_SIZE && final_size <= sizeof(expected) &&
+		     after_append % TEST_BLOCK_SIZE > sizeof(append) &&
+		     disk_u32(raw + 40 + 4 * (after_append / TEST_BLOCK_SIZE));
+	check(ready, "ext2: fixture fits the direct region with an allocated partial last block");
+	if (!ready)
+		goto out;
+	memset(expected, 0, sizeof(expected));
+	if (vfs_read_at(&reader, 0, expected, size) != (ssize_t)size) {
+		check(false, "ext2: read the original contents before modifying the file");
+		goto out;
+	}
+
+	size_t pos = BLK_SECTOR_SIZE - 2;
+	memcpy(expected + pos, patch, sizeof(patch));
+	check(vfs_write_at(&writer, pos, patch, sizeof(patch)) == sizeof(patch) &&
+	      file_matches(&reader, expected, size),
+	      "ext2: overwrite across sectors and preserve the remaining bytes and length");
+
+	memcpy(expected + size, append, sizeof(append));
+	check(vfs_write_at(&writer, size, append, sizeof(append)) == sizeof(append) &&
+	      file_matches(&reader, expected, after_append) &&
+	      !read_disk_inode(&fs, writer.inode->ino, raw, &sector) &&
+	      disk_u32(raw + 28) == initial_sectors,
+	      "ext2: extend inside an allocated block and preserve i_blocks");
+
+	u32 tail = disk_u32(raw + 40 + 4 * (after_append / TEST_BLOCK_SIZE));
+	check(tail && !ext2_write_bytes(&fs, (u64)tail * TEST_BLOCK_SIZE +
+				       after_append % TEST_BLOCK_SIZE, "\xa5", 1),
+	      "ext2: seed a stale byte just beyond EOF on the private copy");
+	memcpy(expected + growth_start, growth, sizeof(growth));
+	check(vfs_write_at(&writer, growth_start, growth, sizeof(growth)) == sizeof(growth) &&
+	      file_matches(&reader, expected, final_size),
+	      "ext2: allocate two direct blocks, zero bytes past the old EOF and keep the gap sparse");
+
+	check(!read_disk_inode(&fs, writer.inode->ino, raw, &sector) &&
+	      disk_u32(raw + 4) == final_size &&
+	      disk_u32(raw + 28) == initial_sectors + 2 * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE &&
+	      !disk_u32(raw + 40 + 4 * (first_new_index - 1)) &&
+	      disk_u32(raw + 40 + 4 * first_new_index) &&
+	      disk_u32(raw + 40 + 4 * (first_new_index + 1)),
+	      "ext2: persist the new length, direct pointers and sector count");
+
+	unsigned int writes = disk.writes;
+	check(vfs_write_at(&writer, DIRECT_LIMIT, "x", 1) == -EFBIG && disk.writes == writes,
+	      "ext2: reject a write starting beyond the direct region");
+	vfs_umount_tree(path.mnt);
+	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
+	err = mount_disk_copy(false, &path);
+	check(!err, "ext2: remount the modified copy with a cold cache");
+	if (err)
+		return;
+	check(!vfs_open_path(&path, &path, child_path, O_RDONLY, &reader) &&
+	      file_matches(&reader, expected, final_size),
+	      "ext2: a fresh mount sees the exact modified contents and EOF");
+out:
+	vfs_umount_tree(path.mnt);
+}
+
+static void test_inode_write_failure(void)
+{
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path path;
+	struct file file;
+	u8 before[128], after[128], super[BLK_SECTOR_SIZE];
+	u64 sector;
+
+	reset_disk();
+	int err = mount_disk_copy(true, &path);
+	check(!err, "ext2: mount a private copy for an inode write failure");
+	if (err)
+		return;
+	bool ready = !vfs_open_path(&path, &path, child_path, O_RDWR, &file) &&
+		     !ext2_read_super(&fs) && !read_disk_inode(&fs, file.inode->ino, before, &sector) &&
+		     !blk_read(&disk.dev, SUPER_SECTOR, 1, super);
+	check(ready, "ext2: snapshot the original inode and block count");
+	if (!ready)
+		goto out;
+
+	size_t size = file.inode->size;
+	size_t pos = (size + TEST_BLOCK_SIZE - 1) / TEST_BLOCK_SIZE * TEST_BLOCK_SIZE;
+	u64 desc_sector = (u64)(fs.first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+	disk.fail_sector = sector;
+	disk.fail_sector_write = true;
+	check(vfs_write_at(&file, pos, "x", 1) == -EIO && !disk.fail_sector_write &&
+	      file.inode->size == size && !read_disk_inode(&fs, file.inode->ino, after, &sector) &&
+	      !memcmp(before, after, sizeof(before)) && counts_match(desc_sector, false, disk_u32(super + 12)),
+	      "ext2: a failed inode update restores the length and releases the new block");
+	check(vfs_write_at(&file, pos, "x", 1) == 1 && file.inode->size == pos + 1,
+	      "ext2: retry a write after rolling back the inode update");
+out:
+	vfs_umount_tree(path.mnt);
+}
+
+void test_ext2_write(void)
+{
+	test_overwrite_and_extend();
+	test_inode_write_failure();
 }
