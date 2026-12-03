@@ -1,3 +1,16 @@
+/*
+字节偏移:  0         1024       2048       3072       4096       5120 ...
+块号:     [Block 0]  [Block 1]  [Block 2]  [Block 3]  [Block 4]  [Block 5 .. K]   [Block K+1 .. N]
+          +----------+----------+----------+----------+----------+----------------+------------------+
+          | Boot     | Super-   | Group    | Block    | Inode    | Inode Table    | Data Blocks      |
+          | Sector   | block    | Desc     | Bitmap   | Bitmap   | (连续存放所有   | (文件内容、目录   |
+          | (保留)   | (总控表) | Table    | (1 块)   | (1 块)   |  ext2 inode)   |  项、间接索引块) |
+          +----------+----------+----------+----------+----------+----------------+------------------+
+                     |<------------------------------ Block Group 0 ------------------------------->|
+
+*/
+
+
 #include <minux/block.h>
 #include <minux/container_of.h>
 #include <minux/errno.h>
@@ -8,17 +21,28 @@
 #include "ext2_internal.h"
 
 #define EXT2_ROOT_INO 2
+#define EXT2_FIRST_INO 11
 #define EXT2_DIRECT_BLOCKS 12
+#define EXT2_SUPER_OFFSET 1024U
+#define EXT2_GROUP_DESC_SIZE 32
+#define EXT2_WRITE_BLOCK_SIZE 1024U
 #define TYPE_MASK 0170000
 #define TYPE_DIR  0040000
 #define TYPE_REG  0100000
 
 /* 字节偏移按 ext2 磁盘格式定义，与宿主架构的对齐无关。 */
 enum ext2_super_offset {
-	S_INODES = 0, S_BLOCKS = 4, S_FIRST_DATA_BLOCK = 20,
+	S_INODES = 0, S_BLOCKS = 4, S_FREE_BLOCKS = 12, S_FREE_INODES = 16,
+	S_FIRST_DATA_BLOCK = 20,
 	S_LOG_BLOCK_SIZE = 24, S_LOG_FRAG_SIZE = 28, S_BLOCKS_PER_GROUP = 32,
 	S_INODES_PER_GROUP = 40, S_MAGIC = 56, S_STATE = 58, S_REV = 76,
-	S_INODE_SIZE = 88, S_COMPAT = 92, S_INCOMPAT = 96, S_RO_COMPAT = 100,
+	S_FIRST_INO = 84, S_INODE_SIZE = 88, S_COMPAT = 92, S_INCOMPAT = 96,
+	S_RO_COMPAT = 100,
+};
+
+enum ext2_group_offset {
+	BG_BLOCK_BITMAP = 0, BG_INODE_BITMAP = 4, BG_INODE_TABLE = 8,
+	BG_FREE_BLOCKS = 12, BG_FREE_INODES = 14,
 };
 
 enum ext2_inode_offset {
@@ -45,6 +69,18 @@ static u16 get16(const u8 *p)
 static u32 get32(const u8 *p)
 {
 	return get16(p) | (u32)get16(p + 2) << 16;
+}
+
+static void put16(u8 *p, u16 value)
+{
+	p[0] = value;
+	p[1] = value >> 8;
+}
+
+static void put32(u8 *p, u32 value)
+{
+	put16(p, value);
+	put16(p + 2, value >> 16);
 }
 
 static int disk_bytes(struct block_device *dev, u64 pos, void *dst, size_t count)
@@ -78,6 +114,8 @@ int ext2_write_bytes(const struct ext2_fs *fs, u64 pos, const void *src, size_t 
 
 	if (pos > volume_size || count > volume_size - pos || (!src && count))
 		return -EINVAL;
+	if (fs->write_failed)
+		return -EIO;
 	if (dev->read_only || !dev->write_sector)
 		return -EROFS;
 
@@ -260,13 +298,18 @@ static int ext2_iterate(const struct inode *inode, struct dir_context *ctx)
 	return rc;
 }
 
+static u64 group_desc_offset(const struct ext2_fs *fs, u32 group)
+{
+	return (u64)(fs->first_block + 1) * fs->block_size + (u64)group * EXT2_GROUP_DESC_SIZE;
+}
+
 static int read_inode(struct ext2_fs *fs, u32 ino, u8 raw[128])
 {
 	u32 group = (ino - 1) / fs->inodes_per_group;
 	u32 index = (ino - 1) % fs->inodes_per_group;
-	u64 desc = (u64)(fs->first_block + 1) * fs->block_size + (u64)group * 32;
+	u64 desc = group_desc_offset(fs, group);
 	u8 ptr[4];
-	int err = disk_bytes(fs->dev, desc + 8, ptr, sizeof(ptr));
+	int err = disk_bytes(fs->dev, desc + BG_INODE_TABLE, ptr, sizeof(ptr));
 	if (err)
 		return err;
 	u32 table = get32(ptr);
@@ -328,10 +371,10 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 	return 0;
 }
 
-static int superblock(struct ext2_fs *fs)
+int ext2_read_super(struct ext2_fs *fs)
 {
 	u8 s[104];
-	int err = disk_bytes(fs->dev, 1024, s, sizeof(s));
+	int err = disk_bytes(fs->dev, EXT2_SUPER_OFFSET, s, sizeof(s));
 	if (err)
 		return err;
 	if (get16(s + S_MAGIC) != 0xef53)
@@ -341,12 +384,15 @@ static int superblock(struct ext2_fs *fs)
 		return -ENOTSUP;
 	if (get16(s + S_STATE) != 1)
 		return -EIO;
-	if (rev && ((get32(s + S_COMPAT) & ~EXT2_COMPAT_SUPPORTED) || (get32(s + S_INCOMPAT) & ~EXT2_FILETYPE) ||
-		    (get32(s + S_RO_COMPAT) & ~EXT2_RO_SUPPORTED)))
+	u32 compat = get32(s + S_COMPAT), incompat = get32(s + S_INCOMPAT);
+	u32 ro_compat = get32(s + S_RO_COMPAT);
+	if (rev && ((compat & ~EXT2_COMPAT_SUPPORTED) || (incompat & ~EXT2_FILETYPE) ||
+		    (ro_compat & ~EXT2_RO_SUPPORTED)))
 		return -ENOTSUP;
-	fs->filetype = rev && (get32(s + S_INCOMPAT) & EXT2_FILETYPE);
+	fs->filetype = rev && (incompat & EXT2_FILETYPE);
 	fs->block_size = 1024U << shift;
 	fs->inode_size = rev ? get16(s + S_INODE_SIZE) : 128;
+	fs->first_ino = rev ? get32(s + S_FIRST_INO) : EXT2_FIRST_INO;
 	fs->inodes = get32(s + S_INODES);
 	fs->blocks = get32(s + S_BLOCKS);
 	fs->first_block = get32(s + S_FIRST_DATA_BLOCK);
@@ -362,9 +408,173 @@ static int superblock(struct ext2_fs *fs)
 		return -EIO;
 	u32 groups = 1 + (fs->blocks - fs->first_block - 1) / fs->blocks_per_group;
 	if (1 + (fs->inodes - 1) / fs->inodes_per_group != groups ||
-	    (u64)groups * 32 > (u64)(fs->blocks - fs->first_block - 1) * fs->block_size)
+	    (u64)groups * EXT2_GROUP_DESC_SIZE > (u64)(fs->blocks - fs->first_block - 1) * fs->block_size)
 		return -EIO;
+	fs->writable = rev == 1 && fs->block_size == EXT2_WRITE_BLOCK_SIZE &&
+		       fs->inode_size == 256 && groups == 1 &&
+		       !compat && incompat == EXT2_FILETYPE && !ro_compat &&
+		       !fs->dev->read_only && fs->dev->write_sector;
 	return 0;
+}
+
+struct ext2_alloc_bitmap {
+	u64 offset, group_count_pos, super_count_pos;
+	u32 first, end, first_usable;
+	u32 block_bitmap, inode_bitmap, inode_table, table_end;
+	u16 free_count;
+};
+
+static int read_alloc_bitmap(struct ext2_fs *fs, bool inode, struct ext2_alloc_bitmap *map,
+			     u8 bits[EXT2_WRITE_BLOCK_SIZE])
+{
+	u8 desc[EXT2_GROUP_DESC_SIZE], super_count[4];
+	u64 desc_pos = group_desc_offset(fs, 0);
+
+	if (!fs->writable)
+		return -EROFS;
+	if (fs->write_failed)
+		return -EIO;
+	int err = disk_bytes(fs->dev, desc_pos, desc, sizeof(desc));
+	if (err)
+		return err;
+
+	u32 block_bitmap = get32(desc + BG_BLOCK_BITMAP);
+	u32 inode_bitmap = get32(desc + BG_INODE_BITMAP);
+	u32 table = get32(desc + BG_INODE_TABLE);
+	u32 first_after_gdt = fs->first_block + 2;
+	u32 table_bytes = fs->inodes_per_group * fs->inode_size;
+	u64 table_end = (u64)table + (table_bytes + fs->block_size - 1) / fs->block_size;
+	if (block_bitmap < first_after_gdt || block_bitmap >= fs->blocks ||
+	    inode_bitmap < first_after_gdt || inode_bitmap >= fs->blocks ||
+	    table < first_after_gdt || table_end > fs->blocks || block_bitmap == inode_bitmap ||
+	    (block_bitmap >= table && block_bitmap < table_end) ||
+	    (inode_bitmap >= table && inode_bitmap < table_end) ||
+	    fs->first_ino < EXT2_FIRST_INO || fs->first_ino > fs->inodes + 1)
+		return -EIO;
+
+	size_t group_field = inode ? BG_FREE_INODES : BG_FREE_BLOCKS;
+	*map = (struct ext2_alloc_bitmap){
+		.offset = (u64)(inode ? inode_bitmap : block_bitmap) * fs->block_size,
+		.group_count_pos = desc_pos + group_field,
+		.super_count_pos = EXT2_SUPER_OFFSET + (inode ? S_FREE_INODES : S_FREE_BLOCKS),
+		.first = inode ? 1 : fs->first_block,
+		.end = inode ? fs->inodes + 1 : fs->blocks,
+		.first_usable = inode ? fs->first_ino : first_after_gdt,
+		.block_bitmap = block_bitmap,
+		.inode_bitmap = inode_bitmap,
+		.inode_table = table,
+		.table_end = table_end,
+		.free_count = get16(desc + group_field),
+	};
+	err = disk_bytes(fs->dev, map->super_count_pos, super_count, sizeof(super_count));
+	if (err)
+		return err;
+	if (get32(super_count) != map->free_count)
+		return -EIO;
+	return disk_bytes(fs->dev, map->offset, bits, (map->end - map->first + 7) / 8);
+}
+
+static bool alloc_reserved(const struct ext2_alloc_bitmap *map, bool inode, u32 nr)
+{
+	return nr < map->first_usable ||
+	       (!inode && (nr == map->block_bitmap || nr == map->inode_bitmap ||
+			   (nr >= map->inode_table && nr < map->table_end)));
+}
+
+static int write_allocation(struct ext2_fs *fs, const struct ext2_alloc_bitmap *map,
+			    u32 bit, u8 byte, bool allocate)
+{
+	u8 mask = 1U << (bit % 8);
+	u16 free_after = allocate ? map->free_count - 1 : map->free_count + 1;
+	struct {
+		u64 pos;
+		size_t len;
+		u8 before[4], after[4];
+	} changes[] = {
+		{ .pos = map->offset + bit / 8, .len = 1,
+		  .before = { byte }, .after = { allocate ? byte | mask : byte & ~mask } },
+		{ .pos = map->group_count_pos, .len = 2 },
+		{ .pos = map->super_count_pos, .len = 4 },
+	};
+
+	put16(changes[1].before, map->free_count);
+	put16(changes[1].after, free_after);
+	put32(changes[2].before, map->free_count);
+	put32(changes[2].after, free_after);
+	for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+		int err = ext2_write_bytes(fs, changes[i].pos, changes[i].after, changes[i].len);
+		if (!err)
+			continue;
+		/* 后端可能已改写报错的扇区，也要恢复该字段。 */
+		bool rollback_failed = false;
+		for (size_t remaining = i + 1; remaining; remaining--) {
+			size_t undo = remaining - 1;
+			if (ext2_write_bytes(fs, changes[undo].pos, changes[undo].before, changes[undo].len))
+				rollback_failed = true;
+		}
+		if (rollback_failed)
+			fs->write_failed = true;
+		return err;
+	}
+	return 0;
+}
+
+static int change_allocation(struct ext2_fs *fs, bool inode, bool allocate, u32 *number)
+{
+	struct ext2_alloc_bitmap map;
+	u8 bits[EXT2_WRITE_BLOCK_SIZE];
+	int err = read_alloc_bitmap(fs, inode, &map, bits);
+
+	if (err)
+		return err;
+	if (!allocate && (*number >= map.end || alloc_reserved(&map, inode, *number)))
+		return -EINVAL;
+
+	u32 first_free = 0, free_count = 0;
+	for (u32 nr = map.first; nr < map.end; nr++) {
+		u32 bit = nr - map.first;
+		if (bits[bit / 8] & (1U << (bit % 8)))
+			continue;
+		if (alloc_reserved(&map, inode, nr))
+			return -EIO;
+		if (!free_count)
+			first_free = nr;
+		free_count++;
+	}
+	if (free_count != map.free_count)
+		return -EIO;
+	if (allocate && !free_count)
+		return -ENOSPC;
+
+	u32 nr = allocate ? first_free : *number;
+	u32 bit = nr - map.first;
+	u8 byte = bits[bit / 8];
+	if (!allocate && !(byte & (1U << (bit % 8))))
+		return -EINVAL;
+	err = write_allocation(fs, &map, bit, byte, allocate);
+	if (!err && allocate)
+		*number = nr;
+	return err;
+}
+
+int ext2_alloc_block(struct ext2_fs *fs, u32 *out)
+{
+	return change_allocation(fs, false, true, out);
+}
+
+int ext2_free_block(struct ext2_fs *fs, u32 block)
+{
+	return change_allocation(fs, false, false, &block);
+}
+
+int ext2_alloc_inode(struct ext2_fs *fs, u32 *out)
+{
+	return change_allocation(fs, true, true, out);
+}
+
+int ext2_free_inode(struct ext2_fs *fs, u32 ino)
+{
+	return change_allocation(fs, true, false, &ino);
 }
 
 static void free_fs(struct ext2_fs *fs)
@@ -384,7 +594,7 @@ int ext2_mount(struct block_device *dev, struct inode **out)
 	if (!fs)
 		return -ENOMEM;
 	fs->dev = dev;
-	int err = superblock(fs);
+	int err = ext2_read_super(fs);
 	if (!err)
 		err = load_inode(fs, EXT2_ROOT_INO, &root);
 	if (!err && !root->lookup)
