@@ -187,7 +187,7 @@ void test_user_wait(void)
 		{ wait_probe_getdents, 0, 0, 0,
 		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
 		{ wait_probe_dirs, 0, 0, 0,
-		  "dirs: libc cwd/fchdir, relative openat/execve, multi-block batched getdents64 and execvp" },
+		  "dirs: libc paths, multi-block getdents64, ext2 create and reopen, and shell ls" },
 		{ wait_probe_signals, 0, 0, 0,
 		  "signals: libc pgrp/exec inheritance, group SIGINT paths, tty handoff and script kill" },
 		{ wait_probe_pgrp, 0, 0, 0,
@@ -216,8 +216,9 @@ void test_user_wait(void)
 		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
 		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents ||
 		    cases[i].entry == wait_probe_dirs || cases[i].entry == wait_probe_signals) {
-			int err = rootfs_init(boot_disk);
-			check(!err, "mount private ramfs for the user file probe");
+			int err = cases[i].entry == wait_probe_dirs ?
+				  test_rootfs_writable_disk() : rootfs_init(boot_disk);
+			check(!err, "mount a private filesystem for the user file probe");
 			if (err)
 				continue;
 			if (cases[i].entry == wait_probe_files) {

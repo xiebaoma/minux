@@ -217,15 +217,22 @@ wait_probe_commands:
 
     .globl wait_probe_dirs
 wait_probe_dirs:
-    addi    sp, sp, -16
+    addi    sp, sp, -32
     la      s0, .Ldirs
-    j       .Lrun_test
+    la      t0, .Ldirs_writable
+    sd      s0, 8(sp)
+    sd      t0, 16(sp)
+    sd      zero, 24(sp)
+    addi    s1, sp, 8
+    j       .Lrun_test_argv
 
     .globl wait_probe_signals
 wait_probe_signals:
     addi    sp, sp, -16
     la      s0, .Lsignals
 .Lrun_test:
+    li      s1, 0
+.Lrun_test_argv:
     li      a0, SIGCHLD
     li      a1, 0
     li      a7, __NR_clone
@@ -240,7 +247,7 @@ wait_probe_signals:
     j       .Ldone
 .Lexec_test:
     mv      a0, s0
-    li      a1, 0
+    mv      a1, s1
     li      a2, 0
     li      a7, __NR_execve
     ecall
@@ -1790,6 +1797,7 @@ wait_probe_fault:
 .Lcommands: .asciz "/test/commands"
 .Lmmap: .asciz "/test/mmap"
 .Ldirs: .asciz "/test/dirs"
+.Ldirs_writable: .asciz "--writable-disk"
 .Lsignals: .asciz "/test/signals"
 .Lconsole: .asciz "/dev/console"
 .Lempty_stdin: .asciz "/tmp/empty-stdin"

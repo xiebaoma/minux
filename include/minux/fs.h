@@ -35,6 +35,7 @@ struct inode {
 	int (*lookup)(const struct inode *dir, const char *name, size_t len,
 		      struct inode **out);
 	int (*iterate)(const struct inode *dir, struct dir_context *ctx);
+	/* 创建空的普通文件。 */
 	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out);
 	/* 截短为零字节，成功返回 0，失败返回负错误码。 */
 	int (*truncate)(struct inode *node);

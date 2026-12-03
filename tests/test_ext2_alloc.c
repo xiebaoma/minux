@@ -78,6 +78,31 @@ static void reset_disk(void)
 	disk.dev.write_sector = write_sector;
 }
 
+int test_rootfs_writable_disk(void)
+{
+	struct path saved_root = vfs_root, at;
+	struct inode *root;
+
+	reset_disk();
+	int err = ext2_mount_writable(&disk.dev, &root);
+	if (err)
+		return err;
+	err = rootfs_init(NULL);
+	if (!err) {
+		struct path private_root = vfs_root;
+
+		err = path_walk(&private_root, &private_root, "/disk", 0, &at);
+		if (!err)
+			err = vfs_mount(&at, root, ext2_destroy);
+		if (!err)
+			return 0;
+		vfs_set_root(&saved_root);
+		vfs_umount_tree(private_root.mnt);
+	}
+	ext2_destroy(root);
+	return err;
+}
+
 static bool matches_origin(void)
 {
 	u8 original[BLK_SECTOR_SIZE];
@@ -547,4 +572,108 @@ void test_ext2_indirect_write(void)
 {
 	test_cross_indirect_boundary();
 	test_extend_indirect_table();
+}
+
+/* 把最后一条有效目录项的余量变成独立的空槽。 */
+static int seed_empty_dirent(struct ext2_fs *fs, u32 block, u8 data[TEST_BLOCK_SIZE], size_t *slot)
+{
+	if (read_disk_block(fs->dev, block, data))
+		return -EIO;
+	for (size_t off = 0; off + 8 <= TEST_BLOCK_SIZE;) {
+		u8 *record = data + off;
+		u16 rec = disk_u16(record + 4);
+		size_t used = (8 + record[6] + 3) & ~3UL;
+
+		if (rec < used || rec > TEST_BLOCK_SIZE - off)
+			return -EIO;
+		if (off + rec == TEST_BLOCK_SIZE && disk_u32(record) && rec - used >= 32) {
+			u16 kept = cpu_to_le16(used), empty = cpu_to_le16(rec - used);
+
+			memcpy(record + 4, &kept, sizeof(kept));
+			memset(record + used, 0, rec - used);
+			memcpy(record + used + 4, &empty, sizeof(empty));
+			*slot = off + used;
+			return ext2_write_bytes(fs, (u64)block * TEST_BLOCK_SIZE, data, TEST_BLOCK_SIZE);
+		}
+		off += rec;
+	}
+	return -EIO;
+}
+
+void test_ext2_create(void)
+{
+	static const char dirname[] = "/share/probe";
+	static const char filename[] = "/share/probe/reused-slot";
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path path;
+	struct file dir, file;
+	u8 raw[128], data[TEST_BLOCK_SIZE];
+	u64 sector;
+
+	reset_disk();
+	int err = mount_disk_copy(true, &path);
+	check(!err, "ext2: mount a private copy for directory insertion");
+	if (err)
+		return;
+	bool ready = !vfs_open_path(&path, &path, dirname, O_RDONLY | O_DIRECTORY, &dir) &&
+		     dir.inode->size == TEST_BLOCK_SIZE && !ext2_read_super(&fs) &&
+		     !read_disk_inode(&fs, dir.inode->ino, raw, &sector);
+	check(ready, "ext2: load the original one-block directory");
+	if (!ready)
+		goto out;
+	u32 block = disk_u32(raw + 40);
+	u32 dir_sectors = disk_u32(raw + 28);
+
+	disk.fail_sector = (u64)block * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE + 1;
+	disk.fail_sector_write = true;
+	check(vfs_open_path(&path, &path, filename, O_CREAT | O_EXCL | O_WRONLY, &file) == -EIO &&
+	      !disk.fail_sector_write && matches_origin() &&
+	      vfs_open_path(&path, &path, filename, O_RDONLY, &file) == -ENOENT,
+	      "ext2: a failed directory write restores the inode and the original directory");
+
+	size_t slot;
+	err = seed_empty_dirent(&fs, block, data, &slot);
+	check(!err, "ext2: seed an explicit unused directory slot");
+	if (err)
+		goto out;
+	check(!vfs_open_path(&path, &path, filename, O_CREAT | O_EXCL | O_RDWR, &file) &&
+	      dir.inode->size == TEST_BLOCK_SIZE && !file.inode->size &&
+	      !read_disk_block(&disk.dev, block, data) && disk_u32(data + slot) == file.inode->ino &&
+	      data[slot + 7] == 1 && !memcmp(data + slot + 8, "reused-slot", 11),
+	      "ext2: reuse the unused slot with a regular-file directory entry");
+	check(!vfs_open_path(&path, &path, filename, O_RDONLY, &file) &&
+	      !read_disk_inode(&fs, file.inode->ino, raw, &sector) &&
+	      disk_u16(raw) == 0100644 && disk_u16(raw + 26) == 1 &&
+	      !disk_u32(raw + 4) && !disk_u32(raw + 28),
+	      "ext2: initialize an empty regular inode with one directory link");
+
+	char long_path[VFS_PATH_MAX] = "/share/probe/";
+	size_t prefix = sizeof("/share/probe/") - 1;
+	memset(long_path + prefix, 'n', sizeof(long_path) - prefix - 1);
+	unsigned int created = 0;
+	for (; created < 16 && dir.inode->size == TEST_BLOCK_SIZE; created++) {
+		long_path[sizeof(long_path) - 2] = 'a' + created;
+		err = vfs_open_path(&path, &path, long_path, O_CREAT | O_EXCL | O_WRONLY, &file);
+		if (err)
+			break;
+	}
+	check(!err && created > 1 && dir.inode->size == 2 * TEST_BLOCK_SIZE &&
+	      !read_disk_inode(&fs, dir.inode->ino, raw, &sector) &&
+	      disk_u32(raw + 4) == 2 * TEST_BLOCK_SIZE && disk_u32(raw + 44) &&
+	      disk_u32(raw + 28) == dir_sectors + TEST_BLOCK_SIZE / BLK_SECTOR_SIZE,
+	      "ext2: split live record slack and grow the directory by one block once full");
+
+	vfs_umount_tree(path.mnt);
+	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
+	err = mount_disk_copy(true, &path);
+	check(!err, "ext2: remount the expanded directory with a cold cache");
+	if (err)
+		return;
+	check(vfs_open_path(&path, &path, long_path, O_CREAT | O_EXCL | O_WRONLY, &file) == -EEXIST &&
+	      !vfs_open_path(&path, &path, long_path, O_RDONLY, &file) && !file.inode->size &&
+	      !vfs_open_path(&path, &path, filename, O_RDONLY, &file) && !file.inode->size &&
+	      !vfs_open_path(&path, &path, "/share/probe/pattern", O_RDONLY, &file),
+	      "ext2: find new and original entries after remount and reject a duplicate");
+out:
+	vfs_umount_tree(path.mnt);
 }

@@ -250,10 +250,46 @@ static void test_error_paths(void)
 	REQUIRE(close(reg_fd) == 0 && close(dir_fd) == 0);
 }
 
+static void test_ext2_create(void)
+{
+	char buf[16];
+	int fd = open("/disk/created-root", O_CREAT | O_EXCL | O_RDWR | O_TRUNC, 0644);
+
+	REQUIRE(fd >= 0 && read(fd, buf, sizeof(buf)) == 0);
+	REQUIRE(write(fd, "root", 4) == 4 && close(fd) == 0);
+	REQUIRE(open("/disk/created-root", O_CREAT | O_EXCL | O_RDWR, 0644) == -1 && errno == EEXIST);
+	fd = open("/disk/created-root", O_CREAT | O_RDONLY, 0644);
+	REQUIRE(fd >= 0 && read(fd, buf, sizeof(buf)) == 4 && !memcmp(buf, "root", 4));
+	REQUIRE(close(fd) == 0);
+
+	int dir = open("/disk/share/probe", O_RDONLY | O_DIRECTORY);
+	REQUIRE(dir >= 0);
+	fd = openat(dir, "created-child", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	REQUIRE(fd >= 0 && write(fd, "child", 5) == 5 && close(fd) == 0);
+	REQUIRE(openat(dir, "created-child", O_CREAT | O_EXCL | O_RDWR, 0644) == -1 && errno == EEXIST);
+	fd = openat(dir, "created-child", O_RDONLY);
+	REQUIRE(fd >= 0 && read(fd, buf, sizeof(buf)) == 5 && !memcmp(buf, "child", 5));
+	REQUIRE(close(fd) == 0 && close(dir) == 0);
+}
+
+static int listing_has(const char *text, size_t size, const char *name)
+{
+	size_t start = 0, len = strlen(name);
+
+	for (size_t i = 0; i < size; i++) {
+		if (text[i] != '\n')
+			continue;
+		if (i - start == len && !memcmp(text + start, name, len))
+			return 1;
+		start = i + 1;
+	}
+	return 0;
+}
+
 /*
  * 测试 execvp 的 PATH 查找、斜杠直达、缺失命令 errno，以及 shell 中 cd/pwd/ls 组合。
  */
-static void test_execvp_and_shell(void)
+static void test_execvp_and_shell(int writable)
 {
 	char **saved = environ;
 	char *args_missing[] = { "no-such-command", NULL };
@@ -284,6 +320,9 @@ static void test_execvp_and_shell(void)
 		"echo ok\n"
 		"cd /disk/..\n"
 		"pwd\n";
+	static const char extra[] =
+		"ls /disk\n"
+		"ls /disk/share/probe\n";
 	static const char expected[] =
 		"/disk/bin\n"
 		"child\n"
@@ -291,6 +330,8 @@ static void test_execvp_and_shell(void)
 		"/\n";
 	int sfd = open("/tmp/dirs-sh.in", O_CREAT | O_TRUNC | O_WRONLY, 0600);
 	REQUIRE(sfd >= 0 && write(sfd, script, sizeof(script) - 1) == (ssize_t)(sizeof(script) - 1));
+	if (writable)
+		REQUIRE(write(sfd, extra, sizeof(extra) - 1) == (ssize_t)(sizeof(extra) - 1));
 	REQUIRE(close(sfd) == 0);
 
 	pid = fork();
@@ -320,23 +361,31 @@ static void test_execvp_and_shell(void)
 	}
 	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
 
-	char actual[64];
+	char actual[256];
 	int ofd = open("/tmp/dirs-sh.out", O_RDONLY);
 	REQUIRE(ofd >= 0);
 	ssize_t n = read(ofd, actual, sizeof(actual));
-	REQUIRE(n == (ssize_t)(sizeof(expected) - 1));
+	REQUIRE(n >= (ssize_t)(sizeof(expected) - 1) && n < (ssize_t)sizeof(actual));
 	REQUIRE(!memcmp(actual, expected, sizeof(expected) - 1));
+	if (writable)
+		REQUIRE(listing_has(actual, n, "created-root") && listing_has(actual, n, "created-child"));
+	else
+		REQUIRE(n == (ssize_t)(sizeof(expected) - 1));
 	REQUIRE(close(ofd) == 0);
 
 	environ = saved;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	int writable = argc == 2 && !strcmp(argv[1], "--writable-disk");
+
 	test_cwd_and_fork_isolation();
 	test_relative_open_openat_and_execve();
 	test_batched_getdents_and_shared_cursor();
 	test_error_paths();
-	test_execvp_and_shell();
+	if (writable)
+		test_ext2_create();
+	test_execvp_and_shell(writable);
 	return 0;
 }

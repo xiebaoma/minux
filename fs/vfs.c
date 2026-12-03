@@ -211,7 +211,7 @@ static void step_up(struct path *cur, const struct path *root)
 }
 
 static int walk_locked(const struct path *start, const struct path *root,
-		       const char *path, int flags, struct path *out)
+		       const char *path, int flags, struct path *out, bool *created)
 {
 	struct path cur;
 	const char *p = path;
@@ -272,6 +272,8 @@ static int walk_locked(const struct path *start, const struct path *root,
 				}
 				dentry_attach(cur.dentry, child, inode);
 				*out = (struct path){ .mnt = cur.mnt, .dentry = child };
+				if (created)
+					*created = true;
 				return 0;
 			}
 			if (err)
@@ -299,7 +301,7 @@ int path_walk(const struct path *start, const struct path *root, const char *pat
 	      struct path *out)
 {
 	unsigned long irq = spin_lock_irqsave(&fs_lock);
-	int err = walk_locked(start, root, path, flags, out);
+	int err = walk_locked(start, root, path, flags, out, NULL);
 
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return err;
@@ -380,7 +382,7 @@ static int lookup_compat_locked(struct inode *root, const char *path, int flags,
 	if (*path != '/')
 		return -EINVAL;
 	if (vfs_root.mnt && root == vfs_root.dentry->inode) {
-		err = walk_locked(&vfs_root, &vfs_root, path, flags, &resolved);
+		err = walk_locked(&vfs_root, &vfs_root, path, flags, &resolved, NULL);
 		if (!err)
 			*out = resolved.dentry->inode;
 		return err;
@@ -388,7 +390,7 @@ static int lookup_compat_locked(struct inode *root, const char *path, int flags,
 	err = vfs_mount_root(root, NULL, &tmp_root);
 	if (err)
 		return err;
-	err = walk_locked(&tmp_root, &tmp_root, path, flags, &resolved);
+	err = walk_locked(&tmp_root, &tmp_root, path, flags, &resolved, NULL);
 	if (!err)
 		*out = resolved.dentry->inode;
 	umount_tree_locked(tmp_root.mnt);
@@ -421,12 +423,13 @@ static int open_locked(const struct path *start, const struct path *root,
 {
 	struct path resolved;
 	struct inode *node;
+	bool created = false;
 	int access = flags & O_ACCMODE;
 	int err = check_open_flags(flags, allow_dir);
 
 	if (err)
 		return err;
-	err = walk_locked(start, root, path, flags & (O_CREAT | O_EXCL), &resolved);
+	err = walk_locked(start, root, path, flags & (O_CREAT | O_EXCL), &resolved, &created);
 	if (err)
 		return err;
 	node = resolved.dentry->inode;
@@ -438,14 +441,16 @@ static int open_locked(const struct path *start, const struct path *root,
 	}
 	if (flags & O_DIRECTORY)
 		return -ENOTDIR;
+	/* create 已经初始化了一个空文件。 */
+	bool truncate = (flags & O_TRUNC) && !created;
 	if (node->stream) {
 		if ((access != O_WRONLY && !node->stream->read) ||
 		    (access != O_RDONLY && !node->stream->write))
 			return -EACCES;
-	} else if ((access != O_RDONLY && !node->write) || ((flags & O_TRUNC) && !node->truncate)) {
+	} else if ((access != O_RDONLY && !node->write) || (truncate && !node->truncate)) {
 		return -EROFS;
 	}
-	if ((flags & O_TRUNC) && node->truncate) {
+	if (truncate && node->truncate) {
 		err = node->truncate(node);
 		if (err)
 			return err;
