@@ -24,8 +24,8 @@ static bool check_pattern(struct file *f, size_t pos, size_t count, size_t expec
 	return expected == sizeof(buf) || buf[expected] == 0xac;
 }
 
-/* 在真实磁盘的只读视图上注入故障。每次重新挂载使用独立的扇区缓存。 */
-enum fault { BAD_MAGIC, UNKNOWN_FEATURE, BAD_DIRENT };
+/* 通过独立的扇区缓存读取测试盘，可在视图中修改元数据。 */
+enum fault { NO_FAULT, BAD_MAGIC, UNKNOWN_FEATURE, BAD_DIRENT, SPARSE_SUPER };
 static struct block_device overlay;
 static enum fault fault;
 
@@ -42,6 +42,8 @@ static int faulty_read(struct block_device *dev, u64 sector, void *dst)
 		p[56] = 0;
 	if (sector == 2 && fault == UNKNOWN_FEATURE)
 		p[99] |= 0x80;
+	if (sector == 2 && fault == SPARSE_SUPER)
+		p[100] |= 1;
 	/* 根目录首项是 inode 2 的 "."，使它的 rec_len 无法前进。 */
 	if (fault == BAD_DIRENT && !memcmp(p, root_dot_entry, sizeof(root_dot_entry)))
 		p[4] = 0;
@@ -111,6 +113,50 @@ static void test_bad_metadata(void)
 			ext2_destroy(root);
 		check(buddy_free_pages() == before, "ext2: reclaim private mount and cached inodes");
 	}
+}
+
+static int reject_test_write(struct block_device *dev, u64 sector, const void *src)
+{
+	(void)dev;
+	(void)sector;
+	(void)src;
+	return -EIO;
+}
+
+static void test_read_only_disk(bool device_read_only)
+{
+	static const char new_file[] = "/disk/bin/new";
+	struct path saved_root = vfs_root;
+	struct file reader, file;
+
+	memset(&overlay, 0, sizeof(overlay));
+	overlay.sectors = boot_disk->sectors;
+	overlay.read_sector = faulty_read;
+	overlay.write_sector = reject_test_write;
+	overlay.read_only = device_read_only;
+	fault = device_read_only ? NO_FAULT : SPARSE_SUPER;
+
+	int err = rootfs_init(&overlay);
+	check(!err, device_read_only ? "ext2: mount /disk on a read-only device" :
+				      "ext2: mount /disk with the read-only compatible sparse_super feature");
+	if (err)
+		return;
+	struct vfsmount *mnt = vfs_root.mnt;
+
+	err = vfs_open(root_inode, pattern, &reader);
+	check(vfs_open_flags(root_inode, pattern, O_WRONLY, &file) == -EROFS,
+	      "ext2: a read-only mount rejects a writable open");
+	check(vfs_open_flags(root_inode, pattern, O_WRONLY | O_TRUNC, &file) == -EROFS,
+	      "ext2: a read-only mount rejects truncation");
+	check(vfs_open_flags(root_inode, new_file, O_CREAT | O_WRONLY, &file) == -EROFS &&
+	      vfs_open(root_inode, new_file, &file) == -ENOENT,
+	      "ext2: a read-only mount rejects creation and leaves the name absent");
+	check(!err && reader.inode->size == 17 * 1024 + 37 &&
+	      check_pattern(&reader, 12 * 1024 - 19, 1059, 1059),
+	      "ext2: read the original file on the read-only mount");
+
+	vfs_set_root(&saved_root);
+	vfs_umount_tree(mnt);
 }
 
 #define WRITE_TEST_BLOCK_SIZE 1024U
@@ -217,10 +263,8 @@ void test_ext2(void)
 	check(check_pattern(&f, 12 * 1024 - 19, 1059, 1059), "ext2: direct to single-indirect transition");
 	check(check_pattern(&f, f.inode->size - 47, 100, 47) &&
 	      check_pattern(&f, f.inode->size, 8, 0), "ext2: short tail read and EOF");
-	check(vfs_write_at(&f, 0, "x", 1) == -EBADF &&
-	      vfs_open_flags(root_inode, pattern, O_WRONLY | O_TRUNC, &f) == -EROFS &&
-	      vfs_open_flags(root_inode, "/disk/bin/new", O_CREAT | O_WRONLY, &f) == -EROFS,
-	      "ext2: reject writes, truncation and creation");
+	check(vfs_write_at(&f, 0, "x", 1) == -EBADF, "ext2: reject writes through a read-only file handle");
+	check(!vfs_open_flags(root_inode, pattern, O_RDWR, &f), "ext2: allow a writable open on the boot mount");
 	check(!vfs_lookup(root_inode, "/disk/share/probe/../../..", &node) && node == root_inode &&
 	      vfs_open(root_inode, "/disk/bin", &f) == -EISDIR &&
 	      vfs_open(root_inode, "/disk/bin/child/sub", &f) == -ENOTDIR,
@@ -306,5 +350,7 @@ void test_ext2(void)
 	      "ext2: iterate and lookup across a multi-block directory");
 
 	test_bad_metadata();
+	test_read_only_disk(true);
+	test_read_only_disk(false);
 	test_byte_writes();
 }
