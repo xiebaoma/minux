@@ -11,6 +11,8 @@
 #define SUPER_SECTOR (1024 / BLK_SECTOR_SIZE)
 #define TEST_BLOCK_SIZE 1024U
 #define DIRECT_LIMIT (12 * TEST_BLOCK_SIZE)
+#define FILE_LIMIT (DIRECT_LIMIT + TEST_BLOCK_SIZE / sizeof(u32) * TEST_BLOCK_SIZE)
+#define INDIRECT_POINTER (40 + 12 * sizeof(u32))
 
 struct copied_sector {
 	u64 number;
@@ -20,7 +22,7 @@ struct copied_sector {
 /* 自测只在内存中保留改写过的扇区。 */
 static struct {
 	struct block_device dev;
-	struct copied_sector sectors[16];
+	struct copied_sector sectors[40];
 	unsigned int used, writes, fail_at;
 	u64 fail_sector;
 	bool fail_rollback, fail_sector_write;
@@ -355,8 +357,8 @@ static void test_overwrite_and_extend(void)
 	      "ext2: persist the new length, direct pointers and sector count");
 
 	unsigned int writes = disk.writes;
-	check(vfs_write_at(&writer, DIRECT_LIMIT, "x", 1) == -EFBIG && disk.writes == writes,
-	      "ext2: reject a write starting beyond the direct region");
+	check(vfs_write_at(&writer, FILE_LIMIT, "x", 1) == -EFBIG && disk.writes == writes,
+	      "ext2: reject a write starting beyond the single-indirect region");
 	vfs_umount_tree(path.mnt);
 	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
 	err = mount_disk_copy(false, &path);
@@ -409,4 +411,140 @@ void test_ext2_write(void)
 {
 	test_overwrite_and_extend();
 	test_inode_write_failure();
+}
+
+static int read_disk_block(struct block_device *dev, u32 block, u8 *buf)
+{
+	return blk_read(dev, (u64)block * (TEST_BLOCK_SIZE / BLK_SECTOR_SIZE),
+			TEST_BLOCK_SIZE / BLK_SECTOR_SIZE, buf);
+}
+
+static void test_cross_indirect_boundary(void)
+{
+	static const char name[] = "/share/many/entry-00-multi-block-dir";
+	static u8 expected[DIRECT_LIMIT + 37];
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path path;
+	struct file file;
+	u8 before[128], raw[128], table[TEST_BLOCK_SIZE], super[BLK_SECTOR_SIZE];
+	u64 inode_sector;
+
+	reset_disk();
+	int err = mount_disk_copy(true, &path);
+	check(!err, "ext2: mount a private copy for the first indirect block");
+	if (err)
+		return;
+	bool ready = !vfs_open_path(&path, &path, name, O_RDWR, &file) && !file.inode->size &&
+		     !ext2_read_super(&fs) && !read_disk_inode(&fs, file.inode->ino, before, &inode_sector) &&
+		     !disk_u32(before + INDIRECT_POINTER) && !blk_read(&disk.dev, SUPER_SECTOR, 1, super);
+	check(ready, "ext2: start with an empty file without an indirect table");
+	if (!ready)
+		goto out;
+
+	u64 desc_sector = (u64)(fs.first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+	u32 free_before = disk_u32(super + 12);
+	for (size_t i = 0; i < sizeof(expected); i++)
+		expected[i] = (u8)(i * 29 + i / TEST_BLOCK_SIZE + 65);
+
+	disk.fail_sector = inode_sector;
+	disk.fail_sector_write = true;
+	check(vfs_write_at(&file, DIRECT_LIMIT, expected + DIRECT_LIMIT, 37) == -EIO &&
+	      !disk.fail_sector_write && !file.inode->size &&
+	      !read_disk_inode(&fs, file.inode->ino, raw, &inode_sector) &&
+	      !memcmp(before, raw, sizeof(before)) && counts_match(desc_sector, false, free_before),
+	      "ext2: a failed inode write releases the new indirect table and data block");
+
+	check(vfs_write_at(&file, 0, expected, sizeof(expected)) == sizeof(expected) &&
+	      file_matches(&file, expected, sizeof(expected)),
+	      "ext2: write and read back 12 KiB plus 37 bytes across the direct boundary");
+	bool stored = !read_disk_inode(&fs, file.inode->ino, raw, &inode_sector);
+	check(stored && disk_u32(raw + 4) == sizeof(expected) &&
+	      disk_u32(raw + 28) == 14 * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE &&
+	      counts_match(desc_sector, false, free_before - 14),
+	      "ext2: count thirteen data blocks and one indirect table on disk");
+	if (!stored)
+		goto out;
+
+	u32 indirect = disk_u32(raw + INDIRECT_POINTER);
+	bool table_ok = indirect && !read_disk_block(&disk.dev, indirect, table) &&
+			disk_u32(table) && disk_u32(table) != indirect;
+	for (size_t i = sizeof(u32); table_ok && i < sizeof(table); i++)
+		table_ok = !table[i];
+	check(table_ok, "ext2: first indirect pointer is present and unused entries are zero");
+
+	vfs_umount_tree(path.mnt);
+	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
+	err = mount_disk_copy(false, &path);
+	check(!err, "ext2: remount the cross-boundary file with a cold cache");
+	if (err)
+		return;
+	check(!vfs_open_path(&path, &path, name, O_RDONLY, &file) &&
+	      file_matches(&file, expected, sizeof(expected)),
+	      "ext2: a fresh mount reads all cross-boundary bytes and the exact EOF");
+out:
+	vfs_umount_tree(path.mnt);
+}
+
+static void test_extend_indirect_table(void)
+{
+	const u8 payload[] = { 0xa7, 0x65, 0x1a };
+	const size_t entry = TEST_BLOCK_SIZE - sizeof(u32);
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path path;
+	struct file file;
+	u8 before[128], raw[128], table[TEST_BLOCK_SIZE], updated[TEST_BLOCK_SIZE];
+	u8 super[BLK_SECTOR_SIZE], buf[4];
+	u64 inode_sector;
+
+	reset_disk();
+	int err = mount_disk_copy(true, &path);
+	check(!err, "ext2: mount a private copy with an existing indirect table");
+	if (err)
+		return;
+	bool ready = !vfs_open_path(&path, &path, "/share/probe/pattern", O_RDWR, &file) &&
+		     !ext2_read_super(&fs) && !read_disk_inode(&fs, file.inode->ino, before, &inode_sector) &&
+		     !blk_read(&disk.dev, SUPER_SECTOR, 1, super);
+	u32 indirect = ready ? disk_u32(before + INDIRECT_POINTER) : 0;
+	ready = ready && indirect && file.inode->size > DIRECT_LIMIT && file.inode->size < FILE_LIMIT - 2 &&
+		!read_disk_block(&disk.dev, indirect, table) && !disk_u32(table + entry);
+	check(ready, "ext2: the existing table has a free final entry");
+	if (!ready)
+		goto out;
+
+	size_t offset = FILE_LIMIT - 2;
+	size_t size = file.inode->size;
+	u64 desc_sector = (u64)(fs.first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+	u32 free_before = disk_u32(super + 12);
+	u64 failures[] = { ((u64)indirect * TEST_BLOCK_SIZE + entry) / BLK_SECTOR_SIZE, inode_sector };
+	for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++) {
+		disk.fail_sector = failures[i];
+		disk.fail_sector_write = true;
+		check(vfs_write_at(&file, offset, payload, sizeof(payload)) == -EIO &&
+		      !disk.fail_sector_write && file.inode->size == size &&
+		      !read_disk_inode(&fs, file.inode->ino, raw, &inode_sector) &&
+		      !memcmp(raw, before, sizeof(raw)) && !read_disk_block(&disk.dev, indirect, updated) &&
+		      !memcmp(updated, table, sizeof(table)) && counts_match(desc_sector, false, free_before),
+		      "ext2: a failed link in an existing table restores its entry and free counts");
+	}
+
+	check(vfs_write_at(&file, offset, payload, sizeof(payload)) == 2 &&
+	      file.inode->size == FILE_LIMIT && vfs_read_at(&file, offset - 1, buf, sizeof(buf)) == 3 &&
+	      !buf[0] && !memcmp(buf + 1, payload, 2) && vfs_read_at(&file, FILE_LIMIT, buf, 1) == 0,
+	      "ext2: the final indirect entry grows the file and returns a short write at the limit");
+	check(!read_disk_inode(&fs, file.inode->ino, raw, &inode_sector) &&
+	      disk_u32(raw + INDIRECT_POINTER) == indirect &&
+	      disk_u32(raw + 28) == disk_u32(before + 28) + TEST_BLOCK_SIZE / BLK_SECTOR_SIZE &&
+	      counts_match(desc_sector, false, free_before - 1) &&
+	      !read_disk_block(&disk.dev, indirect, updated) &&
+	      !memcmp(updated, table, entry) && disk_u32(updated + entry) &&
+	      disk_u32(updated + entry) != indirect,
+	      "ext2: reusing the table preserves existing entries and charges one data block");
+out:
+	vfs_umount_tree(path.mnt);
+}
+
+void test_ext2_indirect_write(void)
+{
+	test_cross_indirect_boundary();
+	test_extend_indirect_table();
 }

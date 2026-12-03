@@ -39,6 +39,7 @@ void test_rootfs(void);
 void test_ext2(void);
 void test_ext2_alloc(void);
 void test_ext2_write(void);
+void test_ext2_indirect_write(void);
 void test_initramfs(void);
 void test_task(void);
 void test_sched(void);
