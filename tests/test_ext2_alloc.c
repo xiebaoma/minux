@@ -288,21 +288,6 @@ static int read_disk_inode(const struct ext2_fs *fs, u32 ino, u8 raw[128], u64 *
 	return err;
 }
 
-static bool file_matches(struct file *file, const u8 *expected, size_t size)
-{
-	u8 buf[BLK_SECTOR_SIZE];
-
-	if (file->inode->size != size)
-		return false;
-	for (size_t pos = 0; pos < size; pos += sizeof(buf)) {
-		size_t n = size - pos < sizeof(buf) ? size - pos : sizeof(buf);
-
-		if (vfs_read_at(file, pos, buf, n) != (ssize_t)n || memcmp(buf, expected + pos, n))
-			return false;
-	}
-	return vfs_read_at(file, size, buf, 1) == 0;
-}
-
 static void test_overwrite_and_extend(void)
 {
 	const u8 patch[] = { 0xf2, 0x9c, 0x5b, 0xd8 };
@@ -348,12 +333,12 @@ static void test_overwrite_and_extend(void)
 	size_t pos = BLK_SECTOR_SIZE - 2;
 	memcpy(expected + pos, patch, sizeof(patch));
 	check(vfs_write_at(&writer, pos, patch, sizeof(patch)) == sizeof(patch) &&
-	      file_matches(&reader, expected, size),
+	      test_ext2_file_matches(&reader, expected, size),
 	      "ext2: overwrite across sectors and preserve the remaining bytes and length");
 
 	memcpy(expected + size, append, sizeof(append));
 	check(vfs_write_at(&writer, size, append, sizeof(append)) == sizeof(append) &&
-	      file_matches(&reader, expected, after_append) &&
+	      test_ext2_file_matches(&reader, expected, after_append) &&
 	      !read_disk_inode(&fs, writer.inode->ino, raw, &sector) &&
 	      disk_u32(raw + 28) == initial_sectors,
 	      "ext2: extend inside an allocated block and preserve i_blocks");
@@ -364,7 +349,7 @@ static void test_overwrite_and_extend(void)
 	      "ext2: seed a stale byte just beyond EOF on the private copy");
 	memcpy(expected + growth_start, growth, sizeof(growth));
 	check(vfs_write_at(&writer, growth_start, growth, sizeof(growth)) == sizeof(growth) &&
-	      file_matches(&reader, expected, final_size),
+	      test_ext2_file_matches(&reader, expected, final_size),
 	      "ext2: allocate two direct blocks, zero bytes past the old EOF and keep the gap sparse");
 
 	check(!read_disk_inode(&fs, writer.inode->ino, raw, &sector) &&
@@ -385,7 +370,7 @@ static void test_overwrite_and_extend(void)
 	if (err)
 		return;
 	check(!vfs_open_path(&path, &path, child_path, O_RDONLY, &reader) &&
-	      file_matches(&reader, expected, final_size),
+	      test_ext2_file_matches(&reader, expected, final_size),
 	      "ext2: a fresh mount sees the exact modified contents and EOF");
 out:
 	vfs_umount_tree(path.mnt);
@@ -474,7 +459,7 @@ static void test_cross_indirect_boundary(void)
 	      "ext2: a failed inode write releases the new indirect table and data block");
 
 	check(vfs_write_at(&file, 0, expected, sizeof(expected)) == sizeof(expected) &&
-	      file_matches(&file, expected, sizeof(expected)),
+	      test_ext2_file_matches(&file, expected, sizeof(expected)),
 	      "ext2: write and read back 12 KiB plus 37 bytes across the direct boundary");
 	bool stored = !read_disk_inode(&fs, file.inode->ino, raw, &inode_sector);
 	check(stored && disk_u32(raw + 4) == sizeof(expected) &&
@@ -498,7 +483,7 @@ static void test_cross_indirect_boundary(void)
 	if (err)
 		return;
 	check(!vfs_open_path(&path, &path, name, O_RDONLY, &file) &&
-	      file_matches(&file, expected, sizeof(expected)),
+	      test_ext2_file_matches(&file, expected, sizeof(expected)),
 	      "ext2: a fresh mount reads all cross-boundary bytes and the exact EOF");
 out:
 	vfs_umount_tree(path.mnt);

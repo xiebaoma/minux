@@ -8,6 +8,7 @@
 #include <minux/paging.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
+#include <minux/selftest.h>
 #include <minux/string.h>
 
 /* 设备树规范规定：父节点没有写这两个属性时，默认分别为 2 和 1。 */
@@ -18,6 +19,9 @@ static u32 reserved_size_cells;
 static bool current_root_child_is_memory;
 static bool current_root_child_is_reserved;
 static bool current_root_child_is_cpus;
+#ifdef CONFIG_SELFTEST
+static bool current_root_child_is_chosen;
+#endif
 static bool reserved_available;
 static bool reserved_needs_translation;
 struct virt_boot_info virt_boot;
@@ -41,7 +45,10 @@ static void scan_fdt_node(const char *name, unsigned int depth)
 			strncmp(name, "memory@", 7) == 0;
 		current_root_child_is_reserved =
 			strcmp(name, "reserved-memory") == 0;
-			current_root_child_is_cpus = strcmp(name, "cpus") == 0;
+		current_root_child_is_cpus = strcmp(name, "cpus") == 0;
+#ifdef CONFIG_SELFTEST
+		current_root_child_is_chosen = strcmp(name, "chosen") == 0;
+#endif
 		if (current_root_child_is_reserved) {
 			reserved_address_cells = root_address_cells;
 			reserved_size_cells = root_size_cells;
@@ -103,6 +110,10 @@ static void scan_fdt_property(const char *name, const void *value,
 	if (depth <= 1 || (depth == 2 && current_root_child_is_reserved))
 		pr_debug("  FDT property: %s, value=%p, len=%u\n",
 			name, value, len);
+#ifdef CONFIG_SELFTEST
+	if (depth == 1 && current_root_child_is_chosen && !strcmp(name, "bootargs"))
+		selftest_set_bootargs(value, len);
+#endif
 	if (depth == 1 && current_root_child_is_cpus &&
 	    strcmp(name, "timebase-frequency") == 0) {
 		if (!fdt_read_u32(value, len, &virt_boot.timebase_frequency) ||

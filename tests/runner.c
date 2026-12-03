@@ -4,7 +4,9 @@
 #include <asm/selftest.h>
 #include <minux/selftest.h>
 #include <minux/console.h>
+#include <minux/fs.h>
 #include <minux/printk.h>
+#include <minux/reboot.h>
 #include <minux/string.h>
 #include "test.h"
 
@@ -35,6 +37,18 @@ static int failures;
 static int total;
 static int all_failures;
 static int all_total;
+static enum { EXT2_PERSIST_NONE, EXT2_PERSIST_WRITE, EXT2_PERSIST_VERIFY } ext2_persistence;
+
+void selftest_set_bootargs(const void *value, size_t len)
+{
+	static const char write[] = "minux.test=ext2-write";
+	static const char verify[] = "minux.test=ext2-verify";
+
+	if (len == sizeof(write) && !memcmp(value, write, len))
+		ext2_persistence = EXT2_PERSIST_WRITE;
+	else if (len == sizeof(verify) && !memcmp(value, verify, len))
+		ext2_persistence = EXT2_PERSIST_VERIFY;
+}
 
 void test_puts(const char *s)
 {
@@ -96,6 +110,17 @@ void run_selftests(void)
 
 void run_rootfs_selftests(void)
 {
+	if (ext2_persistence != EXT2_PERSIST_NONE) {
+		struct vfsmount *mnt = vfs_root.mnt;
+
+		if (ext2_persistence == EXT2_PERSIST_WRITE)
+			run_suite("ext2 persistence write", test_ext2_persistence_write);
+		else
+			run_suite("ext2 persistence verify", test_ext2_persistence_verify);
+		vfs_set_root(NULL);
+		vfs_umount_tree(mnt);
+		machine_power_off();
+	}
 	run_suite("block (virtio-mmio)", test_virtio_block);
 	run_suite("rootfs", test_rootfs);
 	run_suite("ext2", test_ext2);

@@ -56,7 +56,7 @@ USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
 DISK_CHILD := $(BUILD)/$(ARCH_CHILD_SRC:.S=.elf)
 PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
 
-.PHONY: all run test debug dump clean
+.PHONY: all run test test-ext2-persistence debug dump clean
 
 ifeq ($(TEST),1)
 EXT2_FIXTURE := $(BLOCK_FIXTURE)
@@ -89,6 +89,9 @@ $(BUILD)/blkdebug.conf: Makefile
 TEST_STAGE = sh tests/run_stage.sh
 QUIET_TEST = $(if $(filter 1,$(V)),,@)
 SERIAL_CHECK = $(QUIET_TEST)python3 $(SERIAL_TEST) $(if $(filter 1,$(V)),,--quiet)
+EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
+	$(if $(filter 1,$(V)),--verbose) "$(TEST_BUILD)/disk.ext2" \
+	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) -monitor none -serial stdio
 test:
 	@MAKE="$(MAKE)" $(TEST_STAGE) "architecture checks" python3 tests/test_build_arch.py
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/disk-alt.ext2
@@ -98,6 +101,11 @@ test:
 	$(QUIET_TEST)cp $(TEST_BUILD)/disk-alt.ext2 $(TEST_BUILD)/disk-alt-run.ext2
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
 	$(SERIAL_CHECK) --disk disk-alt.ext2 --origin $(TEST_BUILD)/disk-alt.ext2 --image $(TEST_BUILD)/disk-alt-run.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt-run.ext2) $(QEMU_TEST_FLAGS)
+	$(EXT2_PERSISTENCE_CHECK)
+
+test-ext2-persistence:
+	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf $(TEST_BUILD)/disk.ext2
+	$(EXT2_PERSISTENCE_CHECK)
 
 $(KERNEL): $(OBJS) $(KERNEL_LDSCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)

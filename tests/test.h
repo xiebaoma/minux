@@ -22,6 +22,9 @@ struct test_held_page;
 struct test_held_page *test_hold_all_but(u64 keep);
 void test_release_held(struct test_held_page *held);
 
+struct file;
+bool test_ext2_file_matches(const struct file *file, const u8 *expected, size_t size);
+
 /* ---- 测试套件 ---- */
 void test_string(void);
 void test_list(void);
@@ -43,6 +46,8 @@ void test_ext2_indirect_write(void);
 void test_ext2_create(void);
 void test_ext2_truncate(void);
 void test_ext2_recovery(void);
+void test_ext2_persistence_write(void);
+void test_ext2_persistence_verify(void);
 int test_rootfs_disk_copy(void);
 void test_initramfs(void);
 void test_task(void);
