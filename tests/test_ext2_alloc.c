@@ -90,29 +90,10 @@ static void reset_disk(void)
 	disk.dev.write_sector = write_sector;
 }
 
-int test_rootfs_writable_disk(void)
+int test_rootfs_disk_copy(void)
 {
-	struct path saved_root = vfs_root, at;
-	struct inode *root;
-
 	reset_disk();
-	int err = ext2_mount_writable(&disk.dev, &root);
-	if (err)
-		return err;
-	err = rootfs_init(NULL);
-	if (!err) {
-		struct path private_root = vfs_root;
-
-		err = path_walk(&private_root, &private_root, "/disk", 0, &at);
-		if (!err)
-			err = vfs_mount(&at, root, ext2_destroy);
-		if (!err)
-			return 0;
-		vfs_set_root(&saved_root);
-		vfs_umount_tree(private_root.mnt);
-	}
-	ext2_destroy(root);
-	return err;
+	return rootfs_init(&disk.dev);
 }
 
 static bool matches_origin(void)
@@ -280,8 +261,9 @@ static const char child_path[] = "/bin/child";
 static int mount_disk_copy(bool writable, struct path *path)
 {
 	struct inode *root;
-	int err = writable ? ext2_mount_writable(&disk.dev, &root) : ext2_mount(&disk.dev, &root);
 
+	disk.dev.read_only = !writable;
+	int err = ext2_mount(&disk.dev, &root);
 	if (err)
 		return err;
 	err = vfs_mount_root(root, ext2_destroy, path);

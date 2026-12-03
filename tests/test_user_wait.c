@@ -1,4 +1,3 @@
-#include <minux/block.h>
 #include <minux/buddy.h>
 #include <minux/console.h>
 #include <minux/errno.h>
@@ -187,7 +186,7 @@ void test_user_wait(void)
 		{ wait_probe_getdents, 0, 0, 0,
 		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
 		{ wait_probe_dirs, 0, 0, 0,
-		  "dirs: libc paths, multi-block getdents64, ext2 create and truncate, and shell ls" },
+		  "dirs: libc paths, multi-block getdents64, ext2 create and truncate, and shell redirection" },
 		{ wait_probe_signals, 0, 0, 0,
 		  "signals: libc pgrp/exec inheritance, group SIGINT paths, tty handoff and script kill" },
 		{ wait_probe_pgrp, 0, 0, 0,
@@ -216,8 +215,7 @@ void test_user_wait(void)
 		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
 		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents ||
 		    cases[i].entry == wait_probe_dirs || cases[i].entry == wait_probe_signals) {
-			int err = cases[i].entry == wait_probe_dirs ?
-				  test_rootfs_writable_disk() : rootfs_init(boot_disk);
+			int err = test_rootfs_disk_copy();
 			check(!err, "mount a private filesystem for the user file probe");
 			if (err)
 				continue;

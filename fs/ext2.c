@@ -1120,7 +1120,7 @@ static void free_fs(struct ext2_fs *fs)
 	kfree(fs);
 }
 
-static int mount_ext2(struct block_device *dev, bool writable, struct inode **out)
+int ext2_mount(struct block_device *dev, struct inode **out)
 {
 	struct inode *root;
 	struct ext2_fs *fs = kzalloc(sizeof(*fs));
@@ -1128,12 +1128,8 @@ static int mount_ext2(struct block_device *dev, bool writable, struct inode **ou
 		return -ENOMEM;
 	fs->dev = dev;
 	int err = ext2_read_super(fs);
-	if (!err && writable && !fs->writable)
-		err = -EROFS;
-	if (!err) {
-		fs->writable = writable;
+	if (!err)
 		err = load_inode(fs, EXT2_ROOT_INO, &root);
-	}
 	if (!err && !root->lookup)
 		err = -EIO;
 	if (err)
@@ -1141,16 +1137,6 @@ static int mount_ext2(struct block_device *dev, bool writable, struct inode **ou
 	else
 		*out = root;
 	return err;
-}
-
-int ext2_mount(struct block_device *dev, struct inode **out)
-{
-	return mount_ext2(dev, false, out);
-}
-
-int ext2_mount_writable(struct block_device *dev, struct inode **out)
-{
-	return mount_ext2(dev, true, out);
 }
 
 void ext2_destroy(struct inode *root)

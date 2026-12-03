@@ -43,7 +43,7 @@ void test_ext2_indirect_write(void);
 void test_ext2_create(void);
 void test_ext2_truncate(void);
 void test_ext2_recovery(void);
-int test_rootfs_writable_disk(void);
+int test_rootfs_disk_copy(void);
 void test_initramfs(void);
 void test_task(void);
 void test_sched(void);

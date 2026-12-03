@@ -328,7 +328,7 @@ static void test_execvp_and_shell(int writable)
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(status == (42 << 8) || status == (73 << 8));
 
-	/* 通过管道运行非交互 shell，验证内建 cd、pwd、ls、PATH 查找与 .. 跨挂载点。 */
+	/* 运行非交互 shell，覆盖路径查找、跨挂载点和 ext2 重定向。 */
 	static const char script[] =
 		"cd /disk/bin\n"
 		"pwd\n"
@@ -337,8 +337,12 @@ static void test_execvp_and_shell(int writable)
 		"cd /disk/..\n"
 		"pwd\n";
 	static const char extra[] =
+		"echo longer contents > /disk/share/probe/shell-out\n"
 		"ls /disk\n"
-		"ls /disk/share/probe\n";
+		"ls /disk/share/probe\n"
+		"cat /disk/share/probe/shell-out\n"
+		"echo short > /disk/share/probe/shell-out\n"
+		"cat /disk/share/probe/shell-out\n";
 	static const char expected[] =
 		"/disk/bin\n"
 		"child\n"
@@ -383,10 +387,18 @@ static void test_execvp_and_shell(int writable)
 	ssize_t n = read(ofd, actual, sizeof(actual));
 	REQUIRE(n >= (ssize_t)(sizeof(expected) - 1) && n < (ssize_t)sizeof(actual));
 	REQUIRE(!memcmp(actual, expected, sizeof(expected) - 1));
-	if (writable)
-		REQUIRE(listing_has(actual, n, "created-root") && listing_has(actual, n, "created-child"));
-	else
+	if (writable) {
+		static const char contents[] = "longer contents\nshort\n";
+		size_t size = sizeof(contents) - 1;
+
+		REQUIRE((size_t)n >= sizeof(expected) - 1 + size);
+		REQUIRE(!memcmp(actual + n - size, contents, size));
+		REQUIRE(listing_has(actual, n - size, "created-root") &&
+			listing_has(actual, n - size, "created-child") &&
+			listing_has(actual, n - size, "shell-out"));
+	} else {
 		REQUIRE(n == (ssize_t)(sizeof(expected) - 1));
+	}
 	REQUIRE(close(ofd) == 0);
 
 	environ = saved;
