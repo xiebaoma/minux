@@ -104,6 +104,7 @@ void run_rootfs_selftests(void)
 	run_suite("ext2 indirect write", test_ext2_indirect_write);
 	run_suite("ext2 create", test_ext2_create);
 	run_suite("ext2 truncate", test_ext2_truncate);
+	run_suite("ext2 recovery", test_ext2_recovery);
 	run_suite("user wait", test_user_wait);
 }
 

@@ -4,6 +4,7 @@
 #include <minux/ext2.h>
 #include <minux/fcntl.h>
 #include <minux/fs.h>
+#include <minux/sprintf.h>
 #include <minux/string.h>
 #include "../fs/ext2_internal.h"
 #include "test.h"
@@ -19,49 +20,60 @@ struct copied_sector {
 	u8 data[BLK_SECTOR_SIZE];
 };
 
+struct disk_snapshot {
+	struct copied_sector sectors[40];
+	unsigned int used;
+};
+
 /* 自测只在内存中保留改写过的扇区。 */
 static struct {
 	struct block_device dev;
-	struct copied_sector sectors[40];
-	unsigned int used, writes, fail_at;
+	struct disk_snapshot image;
+	unsigned int writes, fail_at;
 	u64 fail_sector;
 	bool fail_rollback, fail_sector_write;
 } disk;
 
-static struct copied_sector *find_copy(u64 sector)
+static int find_copy(const struct disk_snapshot *image, u64 sector)
 {
-	for (unsigned int i = 0; i < disk.used; i++)
-		if (disk.sectors[i].number == sector)
-			return &disk.sectors[i];
-	return NULL;
+	for (unsigned int i = 0; image && i < image->used; i++)
+		if (image->sectors[i].number == sector)
+			return i;
+	return -1;
+}
+
+static int read_snapshot(const struct disk_snapshot *image, u64 sector, void *dst)
+{
+	int i = find_copy(image, sector);
+
+	if (i < 0)
+		return blk_read(boot_disk, sector, 1, dst);
+	memcpy(dst, image->sectors[i].data, BLK_SECTOR_SIZE);
+	return 0;
 }
 
 static int read_sector(struct block_device *dev, u64 sector, void *dst)
 {
-	struct copied_sector *copy = find_copy(sector);
-
 	(void)dev;
-	if (!copy)
-		return blk_read(boot_disk, sector, 1, dst);
-	memcpy(dst, copy->data, BLK_SECTOR_SIZE);
-	return 0;
+	return read_snapshot(&disk.image, sector, dst);
 }
 
 static int write_sector(struct block_device *dev, u64 sector, const void *src)
 {
-	struct copied_sector *copy = find_copy(sector);
+	struct disk_snapshot *image = &disk.image;
+	int i = find_copy(image, sector);
 
 	(void)dev;
 	disk.writes++;
 	if (disk.fail_rollback && disk.writes == disk.fail_at + 1)
 		return -EIO;
-	if (!copy) {
-		if (disk.used == sizeof(disk.sectors) / sizeof(disk.sectors[0]))
+	if (i < 0) {
+		if (image->used == sizeof(image->sectors) / sizeof(image->sectors[0]))
 			return -EIO;
-		copy = &disk.sectors[disk.used++];
-		copy->number = sector;
+		i = image->used++;
+		image->sectors[i].number = sector;
 	}
-	memcpy(copy->data, src, BLK_SECTOR_SIZE);
+	memcpy(image->sectors[i].data, src, BLK_SECTOR_SIZE);
 	/* 模拟落盘后仍向上层报告错误的写入。 */
 	if (disk.fail_sector_write && disk.fail_sector == sector) {
 		disk.fail_sector_write = false;
@@ -107,9 +119,9 @@ static bool matches_origin(void)
 {
 	u8 original[BLK_SECTOR_SIZE];
 
-	for (unsigned int i = 0; i < disk.used; i++)
-		if (blk_read(boot_disk, disk.sectors[i].number, 1, original) ||
-		    memcmp(original, disk.sectors[i].data, sizeof(original)))
+	for (unsigned int i = 0; i < disk.image.used; i++)
+		if (blk_read(boot_disk, disk.image.sectors[i].number, 1, original) ||
+		    memcmp(original, disk.image.sectors[i].data, sizeof(original)))
 			return false;
 	return true;
 }
@@ -824,4 +836,280 @@ void test_ext2_truncate(void)
 {
 	test_truncate_file(child_path, false);
 	test_truncate_file("/share/probe/pattern", true);
+}
+
+/* 任一侧没有复制的扇区仍等于启动盘。空闲块里的残留数据可以不同。 */
+static bool match_allocated_sectors(const struct ext2_fs *fs, const u8 *bitmap,
+				    const struct disk_snapshot *touched,
+				    const struct disk_snapshot *other)
+{
+	u8 buf[BLK_SECTOR_SIZE];
+
+	for (unsigned int i = 0; touched && i < touched->used; i++) {
+		const struct copied_sector *copy = &touched->sectors[i];
+		u64 block = copy->number / (TEST_BLOCK_SIZE / BLK_SECTOR_SIZE);
+
+		if (block >= fs->blocks)
+			return false;
+		if (block >= fs->first_block) {
+			u32 bit = block - fs->first_block;
+
+			if (!(bitmap[bit / 8] & (1U << (bit % 8))))
+				continue;
+		}
+		if (read_snapshot(other, copy->number, buf) || memcmp(buf, copy->data, sizeof(buf)))
+			return false;
+	}
+	return true;
+}
+
+static bool matches_snapshot(const struct ext2_fs *fs, const struct disk_snapshot *expected)
+{
+	const u32 sectors_per_block = TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+	u8 desc[BLK_SECTOR_SIZE], bitmap[TEST_BLOCK_SIZE];
+
+	if (read_snapshot(expected, (u64)(fs->first_block + 1) * sectors_per_block, desc))
+		return false;
+	u64 first_sector = (u64)disk_u32(desc) * sectors_per_block;
+	for (u32 i = 0; i < sectors_per_block; i++)
+		if (read_snapshot(expected, first_sector + i, bitmap + i * BLK_SECTOR_SIZE))
+			return false;
+	return match_allocated_sectors(fs, bitmap, &disk.image, expected) &&
+	       match_allocated_sectors(fs, bitmap, expected, &disk.image);
+}
+
+static const char probe_dir[] = "/share/probe";
+
+/* 保留目录第一次增长前的盘面和将触发增长的文件名。 */
+static bool prepare_full_directory(struct disk_snapshot *before, char *name)
+{
+	struct path root;
+	struct file dir, created;
+
+	reset_disk();
+	if (mount_disk_copy(true, &root))
+		return false;
+	bool ready = false;
+	if (!vfs_open_path(&root, &root, probe_dir, O_RDONLY | O_DIRECTORY, &dir)) {
+		size_t size = dir.inode->size, prefix = sizeof(probe_dir);
+
+		memcpy(name, probe_dir, prefix - 1);
+		name[prefix - 1] = '/';
+		memset(name + prefix, 'n', VFS_PATH_MAX - prefix - 1);
+		name[VFS_PATH_MAX - 1] = 0;
+		for (unsigned int i = 0; i < 16; i++) {
+			name[VFS_PATH_MAX - 2] = 'a' + i;
+			*before = disk.image;
+			if (vfs_open_path(&root, &root, name, O_CREAT | O_EXCL | O_WRONLY, &created))
+				break;
+			if (dir.inode->size > size) {
+				ready = true;
+				break;
+			}
+		}
+	}
+	vfs_umount_tree(root.mnt);
+	return ready;
+}
+
+enum recovery_operation { RECOVERY_CREATE, RECOVERY_EXTEND, RECOVERY_TRUNCATE };
+
+struct recovery_case {
+	enum recovery_operation operation;
+	const char *label, *name, *observe;
+	const struct disk_snapshot *before;
+};
+
+#define EXTEND_PREFIX 7U
+#define EXTEND_OFFSET (DIRECT_LIMIT - EXTEND_PREFIX)
+static const char extend_data[] = "direct+indirect\n";
+
+static int start_recovery_case(const struct recovery_case *test, struct path *root, struct file *file)
+{
+	reset_disk();
+	if (test->before)
+		disk.image = *test->before;
+	int err = mount_disk_copy(true, root);
+
+	if (err)
+		return err;
+	int flags = test->operation == RECOVERY_EXTEND ? O_RDWR : O_RDONLY;
+	err = vfs_open_path(root, root, test->observe, flags, file);
+	if (err)
+		vfs_umount_tree(root->mnt);
+	return err;
+}
+
+static ssize_t run_recovery_case(const struct recovery_case *test, struct path *root,
+				 struct file *file, size_t skip, size_t count)
+{
+	struct file opened;
+
+	switch (test->operation) {
+	case RECOVERY_CREATE:
+		return vfs_open_path(root, root, test->name, O_CREAT | O_EXCL | O_WRONLY, &opened);
+	case RECOVERY_EXTEND:
+		return vfs_write_at(file, EXTEND_OFFSET + skip, extend_data + skip, count);
+	case RECOVERY_TRUNCATE:
+		return vfs_open_path(root, root, test->name, O_WRONLY | O_TRUNC, &opened);
+	}
+	return -EINVAL;
+}
+
+static void check_recovery(bool ok, const struct recovery_case *test, unsigned int write,
+			   const char *what)
+{
+	char message[128];
+
+	snprintf(message, sizeof(message), "ext2 recovery (%s, write %u): %s", test->label, write, what);
+	check(ok, message);
+}
+
+static bool recovery_visible(const struct recovery_case *test, struct path *root,
+			     struct file *file, size_t old_size, size_t committed)
+{
+	char buf[EXTEND_PREFIX];
+	struct file created;
+
+	switch (test->operation) {
+	case RECOVERY_CREATE:
+		return file->inode->size == old_size &&
+		       vfs_open_path(root, root, test->name, O_RDONLY, &created) == -ENOENT;
+	case RECOVERY_EXTEND:
+		if (committed &&
+		    (vfs_read_at(file, EXTEND_OFFSET, buf, committed) != (ssize_t)committed ||
+		     memcmp(buf, extend_data, committed)))
+			return false;
+		old_size = committed ? EXTEND_OFFSET + committed : old_size;
+		break;
+	case RECOVERY_TRUNCATE:
+		if (old_size && vfs_read_at(file, old_size - 1, buf, 1) != 1)
+			return false;
+		break;
+	}
+	return file->inode->size == old_size && vfs_read_at(file, old_size, buf, 1) == 0;
+}
+
+static void test_failed_rollback(const struct recovery_case *test, unsigned int fault, size_t count)
+{
+	struct path root;
+	struct file file, unrelated, opened;
+	char head, byte;
+	int err = start_recovery_case(test, &root, &file);
+
+	check_recovery(!err, test, fault, "mount a copy for a failed rollback");
+	if (err)
+		return;
+	bool ready = !vfs_open_path(&root, &root, child_path, O_RDWR, &unrelated) &&
+		     vfs_read_at(&unrelated, 0, &head, 1) == 1;
+	check_recovery(ready, test, fault, "open an unrelated file on the same mount");
+	if (!ready)
+		goto out;
+
+	disk.fail_at = fault;
+	disk.fail_rollback = true;
+	ssize_t expected = test->operation == RECOVERY_EXTEND ? (ssize_t)EXTEND_PREFIX : -EIO;
+	ssize_t result = run_recovery_case(test, &root, &file, 0, count);
+	check_recovery(result == expected && disk.writes > fault, test, fault,
+		       "report the error or committed prefix when rollback also fails");
+	if (test->operation == RECOVERY_TRUNCATE)
+		check_recovery(!file.inode->size && vfs_read_at(&file, 0, &byte, 1) == 0,
+			       test, fault, "keep the inode detached after bitmap rollback fails");
+
+	unsigned int writes = disk.writes;
+	bool rejected = vfs_open_path(&root, &root, "/share/probe/blocked",
+				      O_CREAT | O_EXCL | O_WRONLY, &opened) == -EIO;
+	rejected &= vfs_write_at(&unrelated, 0, &head, 1) == -EIO;
+	rejected &= vfs_open_path(&root, &root, child_path, O_WRONLY | O_TRUNC, &opened) == -EIO;
+	check_recovery(rejected && disk.writes == writes, test, fault,
+		       "reject create, write and truncate without issuing any more writes");
+	check_recovery(vfs_read_at(&unrelated, 0, &byte, 1) == 1 && byte == head, test, fault,
+		       "keep unrelated data readable");
+out:
+	vfs_umount_tree(root.mnt);
+}
+
+static void test_recovery_case(const struct recovery_case *test)
+{
+	static struct disk_snapshot after, prefix;
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path root;
+	struct file file;
+	size_t count = test->operation == RECOVERY_EXTEND ? sizeof(extend_data) - 1 : 0;
+	unsigned int prefix_writes = 0;
+	int err = start_recovery_case(test, &root, &file);
+
+	check_recovery(!err, test, 0, "mount a copy to record the successful operation");
+	if (err)
+		return;
+	bool ready = !ext2_read_super(&fs) &&
+		     run_recovery_case(test, &root, &file, 0, count) == (ssize_t)count && disk.writes;
+	unsigned int writes = disk.writes;
+	after = disk.image;
+	vfs_umount_tree(root.mnt);
+	check_recovery(ready, test, 0, "record the successful operation and its sector writes");
+	if (!ready)
+		return;
+
+	if (test->operation == RECOVERY_EXTEND) {
+		err = start_recovery_case(test, &root, &file);
+		check_recovery(!err, test, 0, "mount a copy to record the direct-block prefix");
+		if (err)
+			return;
+		ready = !file.inode->size &&
+			run_recovery_case(test, &root, &file, 0, EXTEND_PREFIX) == EXTEND_PREFIX &&
+			disk.writes && disk.writes < writes;
+		prefix_writes = disk.writes;
+		prefix = disk.image;
+		vfs_umount_tree(root.mnt);
+		check_recovery(ready, test, 0, "record the prefix committed before the indirect block");
+		if (!ready)
+			return;
+	}
+
+	for (unsigned int fault = 1; fault <= writes; fault++) {
+		err = start_recovery_case(test, &root, &file);
+		check_recovery(!err, test, fault, "mount a copy to replay a sector failure");
+		if (err)
+			return;
+		size_t old_size = file.inode->size;
+		size_t committed = prefix_writes && fault > prefix_writes ? EXTEND_PREFIX : 0;
+		ssize_t expected = committed ? (ssize_t)committed : -EIO;
+
+		disk.fail_at = fault;
+		ssize_t result = run_recovery_case(test, &root, &file, 0, count);
+		check_recovery(result == expected && disk.writes >= fault, test, fault,
+			       "return EIO or the exact length of the committed prefix");
+		check_recovery(matches_snapshot(&fs, committed ? &prefix : test->before), test, fault,
+			       "match the expected on-disk metadata and allocated blocks");
+		check_recovery(recovery_visible(test, &root, &file, old_size, committed), test, fault,
+			       "preserve the expected directory entries, file size and EOF");
+		result = run_recovery_case(test, &root, &file, committed, count - committed);
+		check_recovery(result == (ssize_t)(count - committed) && matches_snapshot(&fs, &after),
+			       test, fault, "retry the unfinished operation on the same mount");
+		vfs_umount_tree(root.mnt);
+	}
+	/* 截短的第二次写入已开始归还块，其他操作在最后一次写入时发布引用。 */
+	test_failed_rollback(test, test->operation == RECOVERY_TRUNCATE ? 2 : writes, count);
+}
+
+void test_ext2_recovery(void)
+{
+	static struct disk_snapshot full_dir;
+	char long_name[VFS_PATH_MAX];
+	const struct recovery_case cases[] = {
+		{ RECOVERY_CREATE, "create in existing block", "/share/probe/recover", probe_dir, NULL },
+		{ RECOVERY_EXTEND, "extend across direct blocks", NULL, "/share/many/entry-00-multi-block-dir", NULL },
+		{ RECOVERY_TRUNCATE, "truncate", "/share/probe/pattern", "/share/probe/pattern", NULL },
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+		test_recovery_case(&cases[i]);
+	bool ready = prepare_full_directory(&full_dir, long_name);
+	check(ready, "ext2 recovery: prepare a full directory");
+	if (ready) {
+		const struct recovery_case grow = { RECOVERY_CREATE, "grow directory", long_name, probe_dir, &full_dir };
+
+		test_recovery_case(&grow);
+	}
 }
