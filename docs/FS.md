@@ -94,3 +94,16 @@ v2.2 的扇区回归逐字节比较工作盘与模板的整个 ext2 卷，并核
 `dumpe2fs -h` 确认两张模板盘的 ext2 卷均为 2 MiB，采用修订版 1、1 KiB 块、单块组和 256 B inode，唯一开启的文件系统特性为 `filetype`。v2.3 首批写入支持采用这套格式，启用写入还要求文件系统状态为 `clean`、磁盘布局通过校验，且块设备的 `read_only` 为假并提供 `write_sector` 回调。能通过现有读路径校验的其他格式或不可写设备上的卷以只读方式挂载。在只读挂载上创建、截短或以写入模式打开普通文件时返回 `EROFS`。[镜像生成脚本](../tools/mkext2.py#L36) · [ext2 挂载校验](../fs/ext2.c#L419) · [块设备写入检查](../block/block.c#L78)
 
 `make test` 在双盘回归后执行持久化验收，也可单独运行 `make test-ext2-persistence`。第一轮从模板盘建立临时副本，在 `/disk/share/probe` 下创建两个 12 KiB + 37 B 的文件。保留文件的一次覆盖横跨直接块与一级间接块边界，另一个文件截短后写入 6 B。客体正常关机后，第二轮把同一副本作为只读设备挂载，按文件名打开并核对长度、全部字节和 EOF。第二次关机且 QEMU 正常退出后，宿主机对该副本运行 `e2fsck -fn`，要求返回 0。[客体验收](../tests/test_ext2_persistence.c) · [宿主机脚本](../tools/test_ext2_persistence.py)
+
+### v2.3 发布回归
+
+2026-12-04 运行 `make test`，架构检查、双盘回归和同镜像重启验收均通过。[测试入口](../Makefile#L95)
+
+| 测试盘模板 | 内核自测 | `/init` 回收的磁盘子程序退出码 | 串口集成 | 宿主机扇区回归 |
+|---|---:|---:|---|---|
+| `build/test/disk.ext2` | 28 组，993/993 通过 | 42 | 通过 | 通过 |
+| `build/test/disk-alt.ext2` | 28 组，993/993 通过 | 73 | 通过 | 通过 |
+
+每张盘的内存块设备和 virtio-mmio 套件各通过 29/29 项检查，ext2 写入故障回归通过 217/217 项。用户态测试通过 shell 重定向在可写副本上创建文件并覆盖成更短的内容。[块设备自测](../tests/test_block.c) · [ext2 故障回归](../tests/test_ext2_alloc.c) · [目录用户态测试](../tests/user/dirs.c)
+
+持久化副本的写入轮通过 5/5 项检查，重启读回轮通过 3/3 项检查。重启后 `persist-kept` 的 12,325 B 和 `persist-cut` 的 6 B 均逐字节匹配。两轮 QEMU 正常退出，宿主机 `e2fsck -fn` 返回 0。[持久化自测](../tests/test_ext2_persistence.c) · [宿主机验收](../tools/test_ext2_persistence.py)
