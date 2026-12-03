@@ -6,6 +6,7 @@
 #include <minux/fcntl.h>
 #include <minux/fs.h>
 #include <minux/string.h>
+#include "../fs/ext2_internal.h"
 #include "test.h"
 
 static const char pattern[] = "/disk/share/probe/pattern";
@@ -112,6 +113,97 @@ static void test_bad_metadata(void)
 	}
 }
 
+#define WRITE_TEST_BLOCK_SIZE 1024U
+#define WRITE_TEST_BLOCKS 4U
+#define WRITE_TEST_VOLUME_SIZE (WRITE_TEST_BLOCKS * WRITE_TEST_BLOCK_SIZE)
+
+static struct write_test_disk {
+	struct block_device dev;
+	unsigned int reads, writes;
+	u8 data[WRITE_TEST_VOLUME_SIZE + BLK_SECTOR_SIZE];
+} write_disk;
+
+static int read_test_sector(struct block_device *dev, u64 sector, void *dst)
+{
+	struct write_test_disk *disk = container_of(dev, struct write_test_disk, dev);
+
+	disk->reads++;
+	memcpy(dst, disk->data + sector * BLK_SECTOR_SIZE, BLK_SECTOR_SIZE);
+	return 0;
+}
+
+static int write_test_sector(struct block_device *dev, u64 sector, const void *src)
+{
+	struct write_test_disk *disk = container_of(dev, struct write_test_disk, dev);
+
+	disk->writes++;
+	memcpy(disk->data + sector * BLK_SECTOR_SIZE, src, BLK_SECTOR_SIZE);
+	return 0;
+}
+
+static void test_byte_writes(void)
+{
+	struct block_device *dev = &write_disk.dev;
+	struct ext2_fs fs = {
+		.dev = dev,
+		.blocks = WRITE_TEST_BLOCKS,
+		.block_size = WRITE_TEST_BLOCK_SIZE,
+	};
+	const u64 volume_end = WRITE_TEST_VOLUME_SIZE;
+	const u64 last_block = volume_end - WRITE_TEST_BLOCK_SIZE;
+	const u64 first_sector = last_block / BLK_SECTOR_SIZE;
+	const size_t patch_offset = BLK_SECTOR_SIZE - 2;
+	const u8 patch[] = { 0x12, 0x34, 0x56, 0x78 };
+	u8 expected[WRITE_TEST_BLOCK_SIZE], actual[WRITE_TEST_BLOCK_SIZE];
+
+	memset(&write_disk, 0, sizeof(write_disk));
+	dev->sectors = sizeof(write_disk.data) / BLK_SECTOR_SIZE;
+	dev->read_sector = read_test_sector;
+	dev->write_sector = write_test_sector;
+	memset(write_disk.data + last_block, 0x3c, BLK_SECTOR_SIZE);
+	memset(write_disk.data + last_block + BLK_SECTOR_SIZE, 0x52, BLK_SECTOR_SIZE);
+	memset(write_disk.data + volume_end, 0xa5, BLK_SECTOR_SIZE);
+	memcpy(expected, write_disk.data + last_block, sizeof(expected));
+	memcpy(expected + patch_offset, patch, sizeof(patch));
+	check(!blk_read_cached(dev, first_sector, 2, actual) &&
+	      !ext2_write_bytes(&fs, last_block + patch_offset, patch, sizeof(patch)) &&
+	      !blk_read_cached(dev, first_sector, 2, actual) &&
+	      !memcmp(actual, expected, sizeof(expected)) &&
+	      !memcmp(write_disk.data + last_block, expected, sizeof(expected)) &&
+	      write_disk.reads == 2 && write_disk.writes == 2,
+	      "ext2: unaligned cross-sector write updates cache and preserves surrounding bytes");
+
+	check(!ext2_write_bytes(&fs, 0, expected, BLK_SECTOR_SIZE) &&
+	      !memcmp(write_disk.data, expected, BLK_SECTOR_SIZE) &&
+	      write_disk.reads == 2 && write_disk.writes == 3,
+	      "ext2: full-sector write needs no preliminary read");
+
+	expected[sizeof(expected) - 1] = patch[0];
+	check(!ext2_write_bytes(&fs, volume_end - 1, patch, 1) &&
+	      !ext2_write_bytes(&fs, volume_end, NULL, 0) &&
+	      !memcmp(write_disk.data + last_block, expected, sizeof(expected)),
+	      "ext2: write the last volume byte and accept a zero-length write at the end");
+
+	unsigned int reads = write_disk.reads, writes = write_disk.writes;
+	memset(actual, 0xa5, BLK_SECTOR_SIZE);
+	check(ext2_write_bytes(&fs, volume_end - 1, patch + 1, 2) == -EINVAL &&
+	      ext2_write_bytes(&fs, volume_end, patch, 1) == -EINVAL &&
+	      ext2_write_bytes(&fs, ~0ULL, patch, sizeof(patch)) == -EINVAL &&
+	      write_disk.reads == reads && write_disk.writes == writes &&
+	      !memcmp(write_disk.data + last_block, expected, sizeof(expected)) &&
+	      !memcmp(write_disk.data + volume_end, actual, BLK_SECTOR_SIZE),
+	      "ext2: reject the entire out-of-volume write and protect the appended sector");
+
+	dev->read_only = true;
+	int err = ext2_write_bytes(&fs, BLK_SECTOR_SIZE + 1, patch, sizeof(patch));
+	dev->read_only = false;
+	dev->write_sector = NULL;
+	check(err == -EROFS &&
+	      ext2_write_bytes(&fs, BLK_SECTOR_SIZE + 1, patch, sizeof(patch)) == -EROFS &&
+	      write_disk.reads == reads && write_disk.writes == writes,
+	      "ext2: reject a non-writable device before reading a partial sector");
+}
+
 void test_ext2(void)
 {
 	struct inode *node;
@@ -214,4 +306,5 @@ void test_ext2(void)
 	      "ext2: iterate and lookup across a multi-block directory");
 
 	test_bad_metadata();
+	test_byte_writes();
 }
