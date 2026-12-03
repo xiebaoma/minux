@@ -187,7 +187,7 @@ void test_user_wait(void)
 		{ wait_probe_getdents, 0, 0, 0,
 		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
 		{ wait_probe_dirs, 0, 0, 0,
-		  "dirs: libc paths, multi-block getdents64, ext2 create and reopen, and shell ls" },
+		  "dirs: libc paths, multi-block getdents64, ext2 create and truncate, and shell ls" },
 		{ wait_probe_signals, 0, 0, 0,
 		  "signals: libc pgrp/exec inheritance, group SIGINT paths, tty handoff and script kill" },
 		{ wait_probe_pgrp, 0, 0, 0,

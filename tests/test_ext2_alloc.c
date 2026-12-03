@@ -677,3 +677,151 @@ void test_ext2_create(void)
 out:
 	vfs_umount_tree(path.mnt);
 }
+
+static int record_reclaimed_blocks(const struct ext2_fs *fs, const u8 *pointers,
+				   size_t count, u8 *reclaimed)
+{
+	int blocks = 0;
+
+	for (size_t i = 0; i < count; i++) {
+		u32 block = disk_u32(pointers + i * sizeof(u32));
+		if (!block)
+			continue;
+		if (block < fs->first_block || block >= fs->blocks)
+			return -EIO;
+		u32 bit = block - fs->first_block;
+		reclaimed[bit / 8] |= 1U << (bit % 8);
+		blocks++;
+	}
+	return blocks;
+}
+
+static bool can_reuse_reclaimed_blocks(struct ext2_fs *fs, const u8 *reclaimed,
+				      u32 free_count, u32 released)
+{
+	u8 reserved[TEST_BLOCK_SIZE] = { 0 };
+	u32 reused = 0;
+	bool restored = true;
+
+	for (u32 i = 0; i < free_count && reused < released; i++) {
+		u32 block;
+
+		if (ext2_alloc_block(fs, &block) || block < fs->first_block || block >= fs->blocks)
+			break;
+		u32 bit = block - fs->first_block;
+		u8 mask = 1U << (bit % 8);
+		if (reserved[bit / 8] & mask)
+			break;
+		reserved[bit / 8] |= mask;
+		if (reclaimed[bit / 8] & mask)
+			reused++;
+	}
+	for (u32 block = fs->first_block; block < fs->blocks; block++) {
+		u32 bit = block - fs->first_block;
+		if ((reserved[bit / 8] & (1U << (bit % 8))) && ext2_free_block(fs, block))
+			restored = false;
+	}
+	return reused == released && restored;
+}
+
+static void test_truncate_file(const char *name, bool inject_errors)
+{
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path path;
+	struct file reader, writer;
+	u8 before[128], raw[128], meta[BLK_SECTOR_SIZE], head[8], buf[8];
+	u8 expected[TEST_BLOCK_SIZE], actual[TEST_BLOCK_SIZE], reclaimed[TEST_BLOCK_SIZE] = { 0 };
+	u64 inode_sector;
+
+	reset_disk();
+	int err = mount_disk_copy(true, &path);
+	check(!err, "ext2: mount a private copy for O_TRUNC");
+	if (err)
+		return;
+	bool ready = !vfs_open_path(&path, &path, name, O_RDONLY, &reader) &&
+		     vfs_read_at(&reader, 0, head, sizeof(head)) == sizeof(head) &&
+		     !ext2_read_super(&fs) && !read_disk_inode(&fs, reader.inode->ino, before, &inode_sector);
+	check(ready, "ext2: keep an open reader and snapshot the original inode");
+	if (!ready)
+		goto out;
+
+	u32 ino = reader.inode->ino;
+	size_t old_size = reader.inode->size;
+	u64 desc_sector = (u64)(fs.first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+	err = blk_read(&disk.dev, desc_sector, 1, meta);
+	check(!err, "ext2: read the original block bitmap location and free counts");
+	if (err)
+		goto out;
+	u32 bitmap = disk_u32(meta), free_blocks = disk_u16(meta + 12), free_inodes = disk_u16(meta + 14);
+	u32 table = disk_u32(before + INDIRECT_POINTER);
+	int released = record_reclaimed_blocks(&fs, before + 40, 13, reclaimed);
+	if (table && released >= 0) {
+		err = read_disk_block(&disk.dev, table, actual);
+		int indirect = err ? err : record_reclaimed_blocks(&fs, actual, TEST_BLOCK_SIZE / sizeof(u32), reclaimed);
+
+		released = indirect < 0 ? indirect : released + indirect;
+	}
+	ready = released > 0 && disk_u32(before + 28) == (u32)released * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE &&
+		!read_disk_block(&disk.dev, bitmap, expected);
+	check(ready, "ext2: identify every original data block and the indirect table, if present");
+	if (!ready)
+		goto out;
+	for (size_t i = 0; i < sizeof(expected); i++)
+		expected[i] &= ~reclaimed[i];
+
+	if (inject_errors) {
+		const u64 fail_sectors[] = { inode_sector, desc_sector };
+
+		for (size_t i = 0; i < sizeof(fail_sectors) / sizeof(fail_sectors[0]); i++) {
+			disk.fail_sector = fail_sectors[i];
+			disk.fail_sector_write = true;
+			check(vfs_open_path(&path, &path, name, O_WRONLY | O_TRUNC, &writer) == -EIO &&
+			      !disk.fail_sector_write && matches_origin() && reader.inode->size == old_size &&
+			      vfs_read_at(&reader, 0, buf, sizeof(buf)) == sizeof(buf) &&
+			      !memcmp(buf, head, sizeof(buf)),
+			      "ext2: failed truncation restores the inode, bitmap and open reader");
+		}
+	}
+
+	err = vfs_open_path(&path, &path, name, O_RDWR | O_TRUNC, &writer);
+	check(!err && writer.inode == reader.inode && !reader.inode->size &&
+	      vfs_read_at(&reader, 0, buf, sizeof(buf)) == 0,
+	      "ext2: O_TRUNC keeps the same inode and makes an existing reader see EOF");
+	if (err)
+		goto out;
+
+	const u8 zero_pointers[15 * sizeof(u32)] = { 0 };
+	check(!read_disk_inode(&fs, ino, raw, &inode_sector) && !disk_u32(raw + 4) &&
+	      !disk_u32(raw + 28) && !disk_u32(raw + 108) &&
+	      !memcmp(raw + 40, zero_pointers, sizeof(zero_pointers)) &&
+	      disk_u16(raw) == disk_u16(before) && disk_u16(raw + 26) == disk_u16(before + 26),
+	      "ext2: the stored inode has zero length and pointers and keeps mode and links");
+	free_blocks += released;
+	check(!read_disk_block(&disk.dev, bitmap, actual) && !memcmp(expected, actual, sizeof(expected)) &&
+	      counts_match(desc_sector, false, free_blocks) && counts_match(desc_sector, true, free_inodes),
+	      "ext2: clear exactly the file's block bits and update both free-block counts");
+	unsigned int writes = disk.writes;
+	check(!vfs_open_path(&path, &path, name, O_WRONLY | O_TRUNC, &writer) && disk.writes == writes,
+	      "ext2: repeat O_TRUNC on an empty file without additional writes");
+	check(can_reuse_reclaimed_blocks(&fs, reclaimed, free_blocks, released) &&
+	      counts_match(desc_sector, false, free_blocks),
+	      "ext2: the allocator can reuse every reclaimed data and indirect block");
+
+	vfs_umount_tree(path.mnt);
+	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
+	err = mount_disk_copy(false, &path);
+	check(!err, "ext2: remount the truncated file with a cold cache");
+	if (err)
+		return;
+	check(!vfs_open_path(&path, &path, name, O_RDONLY, &reader) &&
+	      reader.inode->ino == ino && !reader.inode->size && vfs_read_at(&reader, 0, buf, sizeof(buf)) == 0,
+	      "ext2: the original name and inode survive remount at EOF");
+out:
+	vfs_umount_tree(path.mnt);
+}
+
+void test_ext2_truncate(void)
+{
+	test_truncate_file(child_path, false);
+	test_truncate_file("/share/probe/pattern", true);
+}

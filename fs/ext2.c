@@ -23,6 +23,7 @@
 #define EXT2_ROOT_INO 2
 #define EXT2_FIRST_INO 11
 #define EXT2_DIRECT_BLOCKS 12
+#define EXT2_INODE_BLOCKS (EXT2_DIRECT_BLOCKS + 3)
 #define EXT2_INODE_BASE_SIZE 128
 #define EXT2_WRITE_INODE_SIZE 256
 #define EXT2_SUPER_OFFSET 1024U
@@ -51,7 +52,7 @@ enum ext2_group_offset {
 
 enum ext2_inode_offset {
 	I_MODE = 0, I_SIZE = 4, I_DTIME = 20, I_LINKS = 26, I_BLOCKS = 28, I_FLAGS = 32,
-	I_BLOCK = 40, I_SIZE_HIGH = 108,
+	I_BLOCK = 40, I_FILE_ACL = 104, I_SIZE_HIGH = 108,
 };
 
 #define EXT2_FILETYPE 0x2U
@@ -351,6 +352,7 @@ static int inode_offset(struct ext2_fs *fs, u32 ino, u64 *pos)
 }
 
 static ssize_t ext2_write(struct inode *inode, size_t offset, const void *buf, size_t count);
+static int ext2_truncate(struct inode *inode);
 static int ext2_create(struct inode *parent, const char *name, size_t len, struct inode **out);
 
 static void cache_inode(struct ext2_fs *fs, struct ext2_node *node, u32 ino, u64 pos, const u8 *raw)
@@ -368,8 +370,10 @@ static void cache_inode(struct ext2_fs *fs, struct ext2_node *node, u32 ino, u64
 			node->inode.create = ext2_create;
 	} else {
 		node->inode.read = ext2_read;
-		if (fs->writable)
+		if (fs->writable) {
 			node->inode.write = ext2_write;
+			node->inode.truncate = ext2_truncate;
+		}
 	}
 	for (unsigned int i = 0; i <= EXT2_DIRECT_BLOCKS; i++)
 		node->block[i] = get32(raw + I_BLOCK + i * sizeof(u32));
@@ -465,6 +469,11 @@ struct ext2_alloc_bitmap {
 	u16 free_count;
 };
 
+static size_t alloc_bitmap_size(const struct ext2_alloc_bitmap *map)
+{
+	return (map->end - map->first + 7) / 8;
+}
+
 static int read_alloc_bitmap(struct ext2_fs *fs, bool inode, struct ext2_alloc_bitmap *map,
 			     u8 bits[EXT2_WRITE_BLOCK_SIZE])
 {
@@ -512,7 +521,7 @@ static int read_alloc_bitmap(struct ext2_fs *fs, bool inode, struct ext2_alloc_b
 		return err;
 	if (get32(super_count) != map->free_count)
 		return -EIO;
-	return disk_bytes(fs->dev, map->offset, bits, (map->end - map->first + 7) / 8);
+	return disk_bytes(fs->dev, map->offset, bits, alloc_bitmap_size(map));
 }
 
 static bool alloc_reserved(const struct ext2_alloc_bitmap *map, bool inode, u32 nr)
@@ -522,26 +531,47 @@ static bool alloc_reserved(const struct ext2_alloc_bitmap *map, bool inode, u32 
 			   (nr >= map->inode_table && nr < map->table_end)));
 }
 
-static int write_allocation(struct ext2_fs *fs, const struct ext2_alloc_bitmap *map,
-			    u32 bit, u8 byte, bool allocate)
+static int check_alloc_bitmap(const struct ext2_alloc_bitmap *map, bool inode, const u8 *bits,
+			      u32 *first_free)
 {
-	u8 mask = 1U << (bit % 8);
-	u16 free_after = allocate ? map->free_count - 1 : map->free_count + 1;
-	struct {
+	u32 first = 0, free_count = 0;
+
+	for (u32 nr = map->first; nr < map->end; nr++) {
+		u32 bit = nr - map->first;
+		if (bits[bit / 8] & (1U << (bit % 8)))
+			continue;
+		if (alloc_reserved(map, inode, nr))
+			return -EIO;
+		if (!free_count)
+			first = nr;
+		free_count++;
+	}
+	if (free_count != map->free_count)
+		return -EIO;
+	if (first_free)
+		*first_free = first;
+	return 0;
+}
+
+static int write_alloc_bitmap(struct ext2_fs *fs, const struct ext2_alloc_bitmap *map,
+			      size_t offset, const u8 *before, const u8 *after,
+			      size_t len, u16 free_after)
+{
+	u8 group_before[2], group_after[2], super_before[4], super_after[4];
+	const struct {
 		u64 pos;
 		size_t len;
-		u8 before[4], after[4];
+		const u8 *before, *after;
 	} changes[] = {
-		{ .pos = map->offset + bit / 8, .len = 1,
-		  .before = { byte }, .after = { allocate ? byte | mask : byte & ~mask } },
-		{ .pos = map->group_count_pos, .len = 2 },
-		{ .pos = map->super_count_pos, .len = 4 },
+		{ map->offset + offset, len, before, after },
+		{ map->group_count_pos, sizeof(group_before), group_before, group_after },
+		{ map->super_count_pos, sizeof(super_before), super_before, super_after },
 	};
 
-	put16(changes[1].before, map->free_count);
-	put16(changes[1].after, free_after);
-	put32(changes[2].before, map->free_count);
-	put32(changes[2].after, free_after);
+	put16(group_before, map->free_count);
+	put16(group_after, free_after);
+	put32(super_before, map->free_count);
+	put32(super_after, free_after);
 	for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
 		int err = ext2_write_bytes(fs, changes[i].pos, changes[i].after, changes[i].len);
 		if (!err)
@@ -571,28 +601,22 @@ static int change_allocation(struct ext2_fs *fs, bool inode, bool allocate, u32 
 	if (!allocate && (*number >= map.end || alloc_reserved(&map, inode, *number)))
 		return -EINVAL;
 
-	u32 first_free = 0, free_count = 0;
-	for (u32 nr = map.first; nr < map.end; nr++) {
-		u32 bit = nr - map.first;
-		if (bits[bit / 8] & (1U << (bit % 8)))
-			continue;
-		if (alloc_reserved(&map, inode, nr))
-			return -EIO;
-		if (!free_count)
-			first_free = nr;
-		free_count++;
-	}
-	if (free_count != map.free_count)
-		return -EIO;
-	if (allocate && !free_count)
+	u32 first_free;
+	err = check_alloc_bitmap(&map, inode, bits, &first_free);
+	if (err)
+		return err;
+	if (allocate && !first_free)
 		return -ENOSPC;
 
 	u32 nr = allocate ? first_free : *number;
 	u32 bit = nr - map.first;
+	u8 mask = 1U << (bit % 8);
 	u8 byte = bits[bit / 8];
-	if (!allocate && !(byte & (1U << (bit % 8))))
+	if (!allocate && !(byte & mask))
 		return -EINVAL;
-	err = write_allocation(fs, &map, bit, byte, allocate);
+	u8 updated = allocate ? byte | mask : byte & ~mask;
+	u16 free_after = allocate ? map.free_count - 1 : map.free_count + 1;
+	err = write_alloc_bitmap(fs, &map, bit / 8, &byte, &updated, 1, free_after);
 	if (!err && allocate)
 		*number = nr;
 	return err;
@@ -618,6 +642,14 @@ int ext2_free_inode(struct ext2_fs *fs, u32 ino)
 	return change_allocation(fs, true, false, &ino);
 }
 
+static int allocated_block_bit(const struct ext2_alloc_bitmap *map, const u8 *bits, u32 block)
+{
+	if (block >= map->end || alloc_reserved(map, false, block))
+		return -EIO;
+	u32 bit = block - map->first;
+	return (bits[bit / 8] & (1U << (bit % 8))) ? (int)bit : -EIO;
+}
+
 static int check_allocated_block(struct ext2_fs *fs, u32 block)
 {
 	struct ext2_alloc_bitmap map;
@@ -626,12 +658,8 @@ static int check_allocated_block(struct ext2_fs *fs, u32 block)
 
 	if (err)
 		return err;
-	if (block >= map.end || alloc_reserved(&map, false, block))
-		return -EIO;
-	u32 bit = block - map.first;
-	if (!(bits[bit / 8] & (1U << (bit % 8))))
-		return -EIO;
-	return 0;
+	int bit = allocated_block_bit(&map, bits, block);
+	return bit < 0 ? bit : 0;
 }
 
 static int check_file_data_block(const struct ext2_node *node, u32 block)
@@ -991,6 +1019,95 @@ static ssize_t ext2_write(struct inode *inode, size_t offset, const void *buf, s
 		done += n;
 	}
 	return done;
+}
+
+/* 在位图副本上清位，同一个块出现两次时会在第二次校验失败。 */
+static int stage_block_release(const struct ext2_alloc_bitmap *map, u8 *bits,
+			       const u8 *pointers, size_t len)
+{
+	int released = 0;
+
+	for (size_t off = 0; off < len; off += sizeof(u32)) {
+		u32 block = get32(pointers + off);
+		if (!block)
+			continue;
+		int bit = allocated_block_bit(map, bits, block);
+		if (bit < 0)
+			return bit;
+		bits[bit / 8] &= ~(1U << (bit % 8));
+		released++;
+	}
+	return released;
+}
+
+static int ext2_truncate(struct inode *inode)
+{
+	struct ext2_node *node = container_of(inode, struct ext2_node, inode);
+	struct ext2_fs *fs = node->fs;
+	struct ext2_alloc_bitmap map;
+	u8 before[EXT2_INODE_BASE_SIZE], raw[EXT2_INODE_BASE_SIZE];
+	u8 old_bits[EXT2_WRITE_BLOCK_SIZE], bits[EXT2_WRITE_BLOCK_SIZE];
+
+	if (fs->write_failed)
+		return -EIO;
+	int err = disk_bytes(fs->dev, node->inode_pos, before, sizeof(before));
+	if (err)
+		return err;
+	if (get32(before + I_BLOCK + sizeof(node->block)) ||
+	    get32(before + I_BLOCK + sizeof(node->block) + sizeof(u32)) ||
+	    get32(before + I_FILE_ACL))
+		return -ENOTSUP;
+	err = read_alloc_bitmap(fs, false, &map, old_bits);
+	if (!err)
+		err = check_alloc_bitmap(&map, false, old_bits, NULL);
+	if (err)
+		return err;
+
+	size_t bitmap_size = alloc_bitmap_size(&map);
+	memcpy(bits, old_bits, bitmap_size);
+	int released = stage_block_release(&map, bits, before + I_BLOCK, sizeof(node->block));
+	if (released < 0)
+		return released;
+	u32 table = get32(before + I_BLOCK + EXT2_DIRECT_BLOCKS * sizeof(u32));
+	if (table) {
+		u8 indirect[EXT2_WRITE_BLOCK_SIZE];
+
+		err = disk_bytes(fs->dev, (u64)table * fs->block_size, indirect, fs->block_size);
+		if (err)
+			return err;
+		int data_blocks = stage_block_release(&map, bits, indirect, fs->block_size);
+		if (data_blocks < 0)
+			return data_blocks;
+		released += data_blocks;
+	}
+	if (get32(before + I_BLOCKS) != (u32)released * (fs->block_size / BLK_SECTOR_SIZE))
+		return -EIO;
+	if (!inode->size && !released)
+		return 0;
+
+	memcpy(raw, before, sizeof(raw));
+	put32(raw + I_SIZE, 0);
+	put32(raw + I_SIZE_HIGH, 0);
+	put32(raw + I_BLOCKS, 0);
+	memset(raw + I_BLOCK, 0, EXT2_INODE_BLOCKS * sizeof(u32));
+	/* 先移除磁盘上的引用，再归还这些块。 */
+	err = ext2_write_bytes(fs, node->inode_pos, raw, sizeof(raw));
+	if (err) {
+		restore_bytes(fs, node->inode_pos, before, sizeof(before));
+		return err;
+	}
+	if (released) {
+		err = write_alloc_bitmap(fs, &map, 0, old_bits, bits, bitmap_size, map.free_count + released);
+		if (err) {
+			/* 位图恢复失败时保留已清空的 inode，避免重新引用已释放的块。 */
+			restore_bytes(fs, node->inode_pos, before, sizeof(before));
+			if (!fs->write_failed)
+				return err;
+		}
+	}
+	memset(node->block, 0, sizeof(node->block));
+	inode->size = 0;
+	return err;
 }
 
 static void free_fs(struct ext2_fs *fs)

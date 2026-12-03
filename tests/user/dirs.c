@@ -272,6 +272,22 @@ static void test_ext2_create(void)
 	REQUIRE(close(fd) == 0 && close(dir) == 0);
 }
 
+static void test_ext2_truncate(void)
+{
+	static const char path[] = "/disk/share/probe/pattern";
+	char buf[16];
+	int old = open(path, O_RDONLY);
+
+	REQUIRE(old >= 0 && read(old, buf, 4) == 4);
+	int writer = open(path, O_WRONLY | O_TRUNC);
+	REQUIRE(writer >= 0 && read(old, buf, sizeof(buf)) == 0);
+	int reader = open(path, O_RDONLY);
+	REQUIRE(reader >= 0 && read(reader, buf, sizeof(buf)) == 0);
+	REQUIRE(write(writer, "short", 5) == 5 && close(writer) == 0);
+	REQUIRE(read(reader, buf, sizeof(buf)) == 5 && !memcmp(buf, "short", 5));
+	REQUIRE(read(reader, buf, sizeof(buf)) == 0 && close(reader) == 0 && close(old) == 0);
+}
+
 static int listing_has(const char *text, size_t size, const char *name)
 {
 	size_t start = 0, len = strlen(name);
@@ -384,8 +400,10 @@ int main(int argc, char **argv)
 	test_relative_open_openat_and_execve();
 	test_batched_getdents_and_shared_cursor();
 	test_error_paths();
-	if (writable)
+	if (writable) {
 		test_ext2_create();
+		test_ext2_truncate();
+	}
 	test_execvp_and_shell(writable);
 	return 0;
 }
