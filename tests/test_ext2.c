@@ -9,6 +9,21 @@
 #include "../fs/ext2_internal.h"
 #include "test.h"
 
+bool test_ext2_file_matches(const struct file *file, const u8 *expected, size_t size)
+{
+	u8 buf[BLK_SECTOR_SIZE];
+
+	if (file->inode->size != size)
+		return false;
+	for (size_t pos = 0; pos < size; pos += sizeof(buf)) {
+		size_t n = size - pos < sizeof(buf) ? size - pos : sizeof(buf);
+
+		if (vfs_read_at(file, pos, buf, n) != (ssize_t)n || memcmp(buf, expected + pos, n))
+			return false;
+	}
+	return vfs_read_at(file, size, buf, 1) == 0;
+}
+
 static const char pattern[] = "/disk/share/probe/pattern";
 
 static bool check_pattern(struct file *f, size_t pos, size_t count, size_t expected)
