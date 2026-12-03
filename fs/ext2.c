@@ -24,9 +24,12 @@
 #define EXT2_FIRST_INO 11
 #define EXT2_DIRECT_BLOCKS 12
 #define EXT2_INODE_BASE_SIZE 128
+#define EXT2_WRITE_INODE_SIZE 256
 #define EXT2_SUPER_OFFSET 1024U
 #define EXT2_GROUP_DESC_SIZE 32
 #define EXT2_WRITE_BLOCK_SIZE 1024U
+#define EXT2_NAME_MAX 255
+#define EXT2_DIRENT_HEADER_SIZE 8
 #define TYPE_MASK 0170000
 #define TYPE_DIR  0040000
 #define TYPE_REG  0100000
@@ -47,11 +50,13 @@ enum ext2_group_offset {
 };
 
 enum ext2_inode_offset {
-	I_MODE = 0, I_SIZE = 4, I_DTIME = 20, I_LINKS = 26, I_BLOCKS = 28,
+	I_MODE = 0, I_SIZE = 4, I_DTIME = 20, I_LINKS = 26, I_BLOCKS = 28, I_FLAGS = 32,
 	I_BLOCK = 40, I_SIZE_HIGH = 108,
 };
 
 #define EXT2_FILETYPE 0x2U
+#define EXT2_FT_REG_FILE 1
+#define EXT2_INDEX_FL 0x1000U
 #define EXT2_COMPAT_SUPPORTED 0x38U	/* ext_attr, resize_inode, dir_index */
 #define EXT2_RO_SUPPORTED 0x3U		/* sparse_super, large_file */
 
@@ -219,7 +224,7 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out);
 static unsigned char ext2_dt(u8 ft)
 {
 	static const unsigned char map[] = {
-		[1] = DT_REG,
+		[EXT2_FT_REG_FILE] = DT_REG,
 		[2] = DT_DIR,
 		[3] = DT_CHR,
 		[4] = DT_BLK,
@@ -236,8 +241,27 @@ struct ext2_dirent {
 	u16 rec_len;
 	u16 name_len;
 	unsigned char type;
-	char name[255];
+	char name[EXT2_NAME_MAX];
 };
+
+static int decode_dirent(const struct ext2_fs *fs, const u8 *header, size_t left,
+			 struct ext2_dirent *out)
+{
+	if (left < EXT2_DIRENT_HEADER_SIZE)
+		return -EIO;
+	u32 ino = get32(header);
+	u16 rec = get16(header + 4);
+	u16 len = fs->filetype ? header[6] : get16(header + 6);
+	if (rec < EXT2_DIRENT_HEADER_SIZE || (rec & 3) || rec > left ||
+	    len > EXT2_NAME_MAX || len > rec - EXT2_DIRENT_HEADER_SIZE ||
+	    ino > fs->inodes || (ino && !len))
+		return -EIO;
+	out->ino = ino;
+	out->rec_len = rec;
+	out->name_len = len;
+	out->type = fs->filetype ? ext2_dt(header[7]) : DT_UNKNOWN;
+	return 0;
+}
 
 /* 跳过已删除的空槽，停在下一条有效目录项起点；到达末尾返回 0，找到返回 1。 */
 static int next_dirent(const struct inode *inode, size_t *pos, struct ext2_dirent *out)
@@ -246,32 +270,26 @@ static int next_dirent(const struct inode *inode, size_t *pos, struct ext2_diren
 	struct ext2_fs *fs = dir->fs;
 
 	while (*pos < inode->size) {
-		u8 header[8];
+		u8 header[EXT2_DIRENT_HEADER_SIZE];
 		size_t left = fs->block_size - *pos % fs->block_size;
 
-		if (left < sizeof(header) || inode->size - *pos < sizeof(header))
+		if (left > inode->size - *pos)
+			left = inode->size - *pos;
+		if (left < sizeof(header))
 			return -EIO;
 		ssize_t n = ext2_read(inode, *pos, header, sizeof(header));
 		if (n != sizeof(header))
 			return n < 0 ? (int)n : -EIO;
-		u32 ino = get32(header);
-		u16 rec = get16(header + 4);
-		u16 namesize = fs->filetype ? header[6] : get16(header + 6);
-		if (rec < sizeof(header) || (rec & 3) || rec > left || rec > inode->size - *pos ||
-		    namesize > sizeof(out->name) || namesize > rec - sizeof(header) ||
-		    ino > fs->inodes || (ino && !namesize))
-			return -EIO;
-		if (!ino) {
-			*pos += rec;
+		int err = decode_dirent(fs, header, left, out);
+		if (err)
+			return err;
+		if (!out->ino) {
+			*pos += out->rec_len;
 			continue;
 		}
-		n = ext2_read(inode, *pos + sizeof(header), out->name, namesize);
-		if (n != (ssize_t)namesize)
+		n = ext2_read(inode, *pos + sizeof(header), out->name, out->name_len);
+		if (n != (ssize_t)out->name_len)
 			return n < 0 ? (int)n : -EIO;
-		out->ino = ino;
-		out->rec_len = rec;
-		out->name_len = namesize;
-		out->type = fs->filetype ? ext2_dt(header[7]) : DT_UNKNOWN;
 		return 1;
 	}
 	return 0;
@@ -333,6 +351,31 @@ static int inode_offset(struct ext2_fs *fs, u32 ino, u64 *pos)
 }
 
 static ssize_t ext2_write(struct inode *inode, size_t offset, const void *buf, size_t count);
+static int ext2_create(struct inode *parent, const char *name, size_t len, struct inode **out);
+
+static void cache_inode(struct ext2_fs *fs, struct ext2_node *node, u32 ino, u64 pos, const u8 *raw)
+{
+	node->ino = ino;
+	node->fs = fs;
+	node->inode_pos = pos;
+	node->inode.ino = ino;
+	node->inode.mode = get16(raw + I_MODE);
+	node->inode.size = get32(raw + I_SIZE);
+	if ((node->inode.mode & TYPE_MASK) == TYPE_DIR) {
+		node->inode.lookup = ext2_lookup;
+		node->inode.iterate = ext2_iterate;
+		if (fs->writable && !(get32(raw + I_FLAGS) & EXT2_INDEX_FL))
+			node->inode.create = ext2_create;
+	} else {
+		node->inode.read = ext2_read;
+		if (fs->writable)
+			node->inode.write = ext2_write;
+	}
+	for (unsigned int i = 0; i <= EXT2_DIRECT_BLOCKS; i++)
+		node->block[i] = get32(raw + I_BLOCK + i * sizeof(u32));
+	node->next = fs->nodes;
+	fs->nodes = node;
+}
 
 static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 {
@@ -364,24 +407,7 @@ static int load_inode(struct ext2_fs *fs, u32 ino, struct inode **out)
 	struct ext2_node *node = kzalloc(sizeof(*node));
 	if (!node)
 		return -ENOMEM;
-	node->ino = ino;
-	node->fs = fs;
-	node->inode_pos = pos;
-	node->inode.ino = ino;
-	node->inode.mode = mode;
-	node->inode.size = size;
-	if (type == TYPE_DIR) {
-		node->inode.lookup = ext2_lookup;
-		node->inode.iterate = ext2_iterate;
-	} else {
-		node->inode.read = ext2_read;
-		if (fs->writable)
-			node->inode.write = ext2_write;
-	}
-	for (unsigned int i = 0; i <= EXT2_DIRECT_BLOCKS; i++)
-		node->block[i] = get32(raw + I_BLOCK + i * 4);
-	node->next = fs->nodes;
-	fs->nodes = node;
+	cache_inode(fs, node, ino, pos, raw);
 	*out = &node->inode;
 	return 0;
 }
@@ -426,7 +452,7 @@ int ext2_read_super(struct ext2_fs *fs)
 	    (u64)groups * EXT2_GROUP_DESC_SIZE > (u64)(fs->blocks - fs->first_block - 1) * fs->block_size)
 		return -EIO;
 	fs->writable = rev == 1 && fs->block_size == EXT2_WRITE_BLOCK_SIZE &&
-		       fs->inode_size == 256 && groups == 1 &&
+		       fs->inode_size == EXT2_WRITE_INODE_SIZE && groups == 1 &&
 		       !compat && incompat == EXT2_FILETYPE && !ro_compat &&
 		       !fs->dev->read_only && fs->dev->write_sector;
 	return 0;
@@ -608,14 +634,18 @@ static int check_allocated_block(struct ext2_fs *fs, u32 block)
 	return 0;
 }
 
+static int check_file_data_block(const struct ext2_node *node, u32 block)
+{
+	if (!block || block == node->block[EXT2_DIRECT_BLOCKS])
+		return -EIO;
+	return check_allocated_block(node->fs, block);
+}
+
 static int write_allocated_block(struct ext2_node *node, u32 block, size_t within,
 				 const void *buf, size_t count)
 {
 	struct ext2_fs *fs = node->fs;
-
-	if (block == node->block[EXT2_DIRECT_BLOCKS])
-		return -EIO;
-	int err = check_allocated_block(fs, block);
+	int err = check_file_data_block(node, block);
 	if (err)
 		return err;
 	return ext2_write_bytes(fs, (u64)block * fs->block_size + within, buf, count);
@@ -756,6 +786,145 @@ static int write_new_file_block(struct ext2_node *node, u32 index, size_t within
 	}
 	if (err)
 		release_failed_block(fs, block);
+	return err;
+}
+
+struct ext2_dir_slot {
+	u32 block;
+	size_t offset, rec_len, used;
+};
+
+static size_t dirent_size(size_t len)
+{
+	return (EXT2_DIRENT_HEADER_SIZE + len + 3) & ~3UL;
+}
+
+static int find_dir_slot(struct ext2_node *dir, size_t len, struct ext2_dir_slot *slot,
+			 u8 before[EXT2_WRITE_BLOCK_SIZE])
+{
+	struct ext2_fs *fs = dir->fs;
+	u32 table = dir->block[EXT2_DIRECT_BLOCKS];
+	size_t need = dirent_size(len);
+
+	if (table) {
+		int err = check_allocated_block(fs, table);
+
+		if (err)
+			return err;
+	}
+	for (size_t pos = 0; pos < dir->inode.size; pos += fs->block_size) {
+		u32 block;
+		int err = data_block(dir, pos / fs->block_size, &block);
+
+		if (!err)
+			err = check_file_data_block(dir, block);
+		if (!err)
+			err = disk_bytes(fs->dev, (u64)block * fs->block_size, before, fs->block_size);
+		if (err)
+			return err;
+		for (size_t offset = 0; offset < fs->block_size;) {
+			struct ext2_dirent ent;
+
+			err = decode_dirent(fs, before + offset, fs->block_size - offset, &ent);
+			if (err)
+				return err;
+			size_t used = ent.ino ? dirent_size(ent.name_len) : 0;
+			if (ent.rec_len - used >= need) {
+				*slot = (struct ext2_dir_slot){ block, offset, ent.rec_len, used };
+				return 0;
+			}
+			offset += ent.rec_len;
+		}
+	}
+
+	if (dir->inode.size >= max_file_size(fs))
+		return -EFBIG;
+	u32 block;
+	int err = data_block(dir, dir->inode.size / fs->block_size, &block);
+	if (err)
+		return err;
+	if (block)
+		return -EIO;
+	*slot = (struct ext2_dir_slot){ .rec_len = fs->block_size };
+	return 0;
+}
+
+static int insert_dirent(struct ext2_node *dir, const struct ext2_dir_slot *slot,
+			  const u8 *before, u32 ino, const char *name, size_t len)
+{
+	struct ext2_fs *fs = dir->fs;
+	u8 data[EXT2_WRITE_BLOCK_SIZE];
+	u8 *record = data + slot->offset;
+	size_t rec_len = slot->rec_len - slot->used;
+
+	if (slot->block)
+		memcpy(data, before, fs->block_size);
+	if (slot->used)
+		put16(record + 4, slot->used);
+	record += slot->used;
+	memset(record, 0, rec_len);
+	put32(record, ino);
+	put16(record + 4, rec_len);
+	record[6] = len;
+	record[7] = EXT2_FT_REG_FILE;
+	memcpy(record + EXT2_DIRENT_HEADER_SIZE, name, len);
+
+	if (!slot->block)
+		return write_new_file_block(dir, dir->inode.size / fs->block_size, 0, data, fs->block_size);
+	u64 pos = (u64)slot->block * fs->block_size;
+	int err = ext2_write_bytes(fs, pos, data, fs->block_size);
+	if (err)
+		restore_bytes(fs, pos, before, fs->block_size);
+	return err;
+}
+
+static int ext2_create(struct inode *parent, const char *name, size_t len, struct inode **out)
+{
+	struct ext2_node *dir = container_of(parent, struct ext2_node, inode);
+	struct ext2_fs *fs = dir->fs;
+	struct ext2_dir_slot slot;
+	u8 before_dir[EXT2_WRITE_BLOCK_SIZE];
+	u8 before_inode[EXT2_WRITE_INODE_SIZE], raw[EXT2_WRITE_INODE_SIZE] = { 0 };
+	u32 ino;
+	u64 pos;
+
+	if (fs->write_failed)
+		return -EIO;
+	if (!len || len > EXT2_NAME_MAX)
+		return -EINVAL;
+	int err = find_dir_slot(dir, len, &slot, before_dir);
+	if (err)
+		return err;
+	struct ext2_node *node = kzalloc(sizeof(*node));
+	if (!node)
+		return -ENOMEM;
+	err = ext2_alloc_inode(fs, &ino);
+	if (err)
+		goto free_node;
+	err = inode_offset(fs, ino, &pos);
+	if (!err)
+		err = disk_bytes(fs->dev, pos, before_inode, sizeof(before_inode));
+	if (err)
+		goto free_inode;
+
+	put16(raw + I_MODE, TYPE_REG | 0644);
+	put16(raw + I_LINKS, 1);
+	err = ext2_write_bytes(fs, pos, raw, sizeof(raw));
+	if (!err)
+		err = insert_dirent(dir, &slot, before_dir, ino, name, len);
+	if (err) {
+		restore_bytes(fs, pos, before_inode, sizeof(before_inode));
+		goto free_inode;
+	}
+	cache_inode(fs, node, ino, pos, raw);
+	*out = &node->inode;
+	return 0;
+
+free_inode:
+	if (!fs->write_failed && ext2_free_inode(fs, ino))
+		fs->write_failed = true;
+free_node:
+	kfree(node);
 	return err;
 }
 
