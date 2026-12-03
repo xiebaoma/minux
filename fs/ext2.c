@@ -5,6 +5,7 @@
 #include <minux/fs.h>
 #include <minux/slab.h>
 #include <minux/string.h>
+#include "ext2_internal.h"
 
 #define EXT2_ROOT_INO 2
 #define EXT2_DIRECT_BLOCKS 12
@@ -27,14 +28,6 @@ enum ext2_inode_offset {
 #define EXT2_FILETYPE 0x2U
 #define EXT2_COMPAT_SUPPORTED 0x38U	/* ext_attr, resize_inode, dir_index */
 #define EXT2_RO_SUPPORTED 0x3U		/* sparse_super, large_file */
-
-struct ext2_fs {
-	struct block_device *dev;
-	u32 blocks, inodes, first_block, block_size;
-	u32 blocks_per_group, inodes_per_group, inode_size;
-	bool filetype;
-	struct ext2_node *nodes;
-};
 
 struct ext2_node {
 	struct inode inode;
@@ -69,6 +62,44 @@ static int disk_bytes(struct block_device *dev, u64 pos, void *dst, size_t count
 		if (n > count)
 			n = count;
 		memcpy(p, sector + off, n);
+		pos += n;
+		p += n;
+		count -= n;
+	}
+	return 0;
+}
+
+int ext2_write_bytes(const struct ext2_fs *fs, u64 pos, const void *src, size_t count)
+{
+	struct block_device *dev = fs->dev;
+	u64 volume_size = (u64)fs->blocks * fs->block_size;
+	const u8 *p = src;
+	u8 sector_data[BLK_SECTOR_SIZE];
+
+	if (pos > volume_size || count > volume_size - pos || (!src && count))
+		return -EINVAL;
+	if (dev->read_only || !dev->write_sector)
+		return -EROFS;
+
+	while (count) {
+		u64 sector = pos / BLK_SECTOR_SIZE;
+		size_t off = pos % BLK_SECTOR_SIZE;
+		size_t n = BLK_SECTOR_SIZE - off;
+		const void *data = p;
+		int err;
+
+		if (n > count)
+			n = count;
+		if (n < BLK_SECTOR_SIZE) {
+			err = blk_read_cached(dev, sector, 1, sector_data);
+			if (err)
+				return err;
+			memcpy(sector_data + off, p, n);
+			data = sector_data;
+		}
+		err = blk_write(dev, sector, 1, data);
+		if (err)
+			return err;
 		pos += n;
 		p += n;
 		count -= n;
