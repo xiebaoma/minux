@@ -5,6 +5,7 @@
 
 struct block_device;
 struct ext2_node;
+struct inode;
 
 struct ext2_fs {
 	struct block_device *dev;
@@ -15,6 +16,7 @@ struct ext2_fs {
 };
 
 int ext2_read_super(struct ext2_fs *fs);
+int ext2_mount_writable(struct block_device *dev, struct inode **out);
 
 /*
  * 按卷内字节偏移写入。调用者串行化同一卷上的写入。
