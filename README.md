@@ -32,6 +32,28 @@ cat /disk/note
 
 重启时使用同一张镜像即可再次读取写入的内容。用 `make run DISK=/path/to/data.ext2` 可以指定已有的数据盘镜像。
 
+### Windows x64 原生启动
+
+Windows 同样运行 `make run`。启动脚本用 Zig 交叉编译 RV64 内核，用 Windows 自带的 `tar.exe` 打包 initramfs，再用原生 QEMU 启动。首次启动创建 `build/disk.ext2` 并挂载到 `/disk`，后续启动直接复用这个文件。
+
+首次使用需要 [Zig 0.15.2](https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip)、[Windows 版 QEMU](https://www.qemu.org/download/#windows)、[Git for Windows](https://gitforwindows.org/) 的 `sh.exe`、GNU Make 和 [Python 3](https://www.python.org/downloads/windows/)。把这些工具加入 `PATH`，或用 `MINUX_ZIG_DIR`、`MINUX_QEMU_DIR`、`MINUX_SH_DIR` 指定工具目录，用 `MINUX_MAKE`、`MINUX_PYTHON` 指定可执行文件。Python 只在创建默认镜像时使用。
+
+在仓库目录打开 PowerShell。
+
+```powershell
+make run
+```
+
+如果 GNU Make 的命令叫 `mingw32-make`，也可以运行 `mingw32-make run` 或 `.\tools\windows.cmd`。出现 `minux$` 后即可输入命令。按 `Ctrl+A`，再按 `X` 退出 QEMU。运行 `.\tools\windows.cmd --build-only` 只编译内核，运行 `.\tools\windows.cmd --no-disk` 使用内存文件系统。
+
+要继续使用 macOS 上的数据，退出两边的 QEMU 后复制 Mac 上实际挂载的镜像。可以用 `--disk` 挂载复制过来的文件；默认的 `build/disk.ext2` 也可以在首次启动前从 Mac 复制过来。
+
+```powershell
+.\tools\windows.cmd --disk '.\build\mac-disk.ext2'
+```
+
+Minux 把镜像挂载到 `/disk`。每次启动使用同一个可写镜像即可保留内容。清理 `build/` 前先备份其中的 `disk.ext2`。
+
 ## 回归测试
 
 `make test` 运行双盘内核自测、块层和串口回归，再用同一张临时镜像完成写入、关机、重启读回和宿主机 `e2fsck -fn` 验收。[v2.3 验收记录](docs/FS.md#v23-发布回归)
