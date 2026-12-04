@@ -88,7 +88,7 @@ $(BUILD)/blkdebug.conf: Makefile
 # 构建带自测的内核，在 QEMU 中验证内核自测和 UART/PLIC 中断
 TEST_STAGE = sh tests/run_stage.sh
 QUIET_TEST = $(if $(filter 1,$(V)),,@)
-SERIAL_CHECK = $(QUIET_TEST)python3 $(SERIAL_TEST) $(if $(filter 1,$(V)),,--quiet)
+SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) $(if $(filter 1,$(V)),,--quiet)
 EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
 	$(if $(filter 1,$(V)),--verbose) "$(TEST_BUILD)/disk.ext2" \
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) -monitor none -serial stdio

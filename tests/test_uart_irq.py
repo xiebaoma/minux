@@ -9,6 +9,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from mkext2 import probe_pattern
+
 
 TYPED = b"IRQ-onxy"
 EDITED_LINE = b"IRQ-one\r\n"
@@ -31,6 +34,16 @@ def written_sector(sector):
     head = (sector ^ 0x6d696e7578777232).to_bytes(8, "little")
     tail = bytes(((sector * 53 + i * 19 + i // 128) ^ 0xa5) & 255 for i in range(8, SECTOR_SIZE))
     return head + tail
+
+
+def host_cksum(data):
+    result = subprocess.run(["cksum"], input=data, capture_output=True, timeout=TIMEOUT)
+    if result.returncode:
+        raise RuntimeError(f"host cksum exited with status {result.returncode}: {result.stderr!r}")
+    fields = result.stdout.split()
+    if len(fields) != 2 or not all(field.isdigit() for field in fields) or int(fields[1]) != len(data):
+        raise RuntimeError(f"unexpected host cksum output: {result.stdout!r}")
+    return b" ".join(fields)
 
 
 def check_disk_persistence(origin_path, image_path):
@@ -69,6 +82,8 @@ def check_boot_reservations(output):
 
 def main(args):
     expected = str(args.expected_status).encode()
+    pattern_cksum = host_cksum(probe_pattern())
+    empty_cksum = host_cksum(b"")
     output = bytearray()
     line_start = 0
     suite_start = None
@@ -254,7 +269,26 @@ def main(args):
             if not re.search(wc_output, result):
                 raise RuntimeError(f"unexpected wc -l output or status for {path!r}")
 
-        empty_input = b" < /disk/share/many/entry-00-multi-block-dir"
+        pattern_path = b"/disk/share/probe/pattern"
+        empty_path = b"/disk/share/many/entry-00-multi-block-dir"
+        missing_path = b"/disk/share/probe/no-such-cksum-file"
+        pattern_file_output = pattern_cksum + b" " + pattern_path
+        missing_error = b"cksum: open " + missing_path + b": No such file or directory"
+        for command, text, status in [
+            (b"cksum " + pattern_path, pattern_file_output, b"0"),
+            (b"cat " + pattern_path + b" | cksum", pattern_cksum, b"0"),
+            (b"cksum " + empty_path, empty_cksum + b" " + empty_path, b"0"),
+            (b"cksum " + missing_path + b" " + pattern_path,
+             missing_error + b"\r\n" + pattern_file_output, b"1"),
+        ]:
+            result = command_output(command)
+            expected_output = (rb"user task (\d+): exec /bin/cksum\r\n"
+                               rb"(?:user task \d+: (?:exec /bin/cat|exit 0)\r\n)*"
+                               + re.escape(text) + rb"\r\nuser task \1: exit " + status + rb"\r\n")
+            if not re.search(expected_output, result):
+                raise RuntimeError(f"{command!r} expected {text!r} and exit {status!r}, got {result!r}")
+
+        empty_input = b" < " + empty_path
         for cksum_args, text, status in [
             (b"--format", b"4294967295 18446744073709551615 minux %", b"0"),
             (b"--short-write" + empty_input, b"4294967295 0", b"0"),
@@ -459,6 +493,7 @@ def main(args):
                 proc.wait()
 
     if args.quiet:
+        print("[       OK ] cksum (disk, pipe, empty file and missing file)")
         print(f"[       OK ] serial integration (disk child exited {args.expected_status})")
         if args.image:
             print("[       OK ] host disk persistence")
@@ -472,6 +507,7 @@ def main(args):
     print("UART/PLIC, canonical stdin, echo, erase and Ctrl-D integration test passed")
     print("Shell foreground commands, argument parsing and recovery after errors passed")
     print("Shell pipeline, input/output redirection, truncation and error recovery passed")
+    print("cksum file and pipe output matched host cksum, including empty and missing file cases")
     print("Script pipeline recovery after 32 failures, argv boundaries and exit status passed")
     print("Shell cd/pwd/ls, relative ./child, PATH lookup and .. across /disk mount passed")
     print("Foreground process groups, TTY Ctrl-C, SIGINT pipeline termination and recovery passed")
