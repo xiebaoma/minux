@@ -12,6 +12,10 @@ STAMP = "1700000000"
 MANY_COUNT = 36
 
 
+def probe_pattern():
+    return bytes((i * 17 + i // 1024) & 255 for i in range(17 * 1024 + 37))
+
+
 def tool(name):
     path = shutil.which(name)
     if path:
@@ -44,8 +48,7 @@ def build(output, child, tail):
                         "-U", UUID, "-E", f"hash_seed={UUID},lazy_itable_init=0",
                         str(image), "2048"], env=env, check=True)
         shutil.copyfile(child, work / "child")
-        (work / "pattern").write_bytes(bytes((i * 17 + i // 1024) & 255
-                                             for i in range(17 * 1024 + 37)))
+        (work / "pattern").write_bytes(probe_pattern())
         (work / "empty").write_bytes(b"")
         commands = ["mkdir bin", "mkdir share", "mkdir share/probe", "mkdir share/many",
                     "write child bin/child", "write pattern share/probe/pattern"]
