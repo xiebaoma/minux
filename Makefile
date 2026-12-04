@@ -117,7 +117,7 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
 USER_COMMANDS := hello echo cat pwd ls sh wc
-ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
+ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) bin/cksum
 ROOT_DIRS := bin tmp dev disk
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
@@ -167,6 +167,10 @@ $(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDS
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
+$(ROOTDIR)/bin/cksum: $(USER_CRT) $(SBASE_CKSUM_OBJS) $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
+
 $(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
@@ -190,6 +194,10 @@ $(BUILD)/initramfs.cpio: $(addprefix $(ROOTDIR)/,$(ROOT_FILES)) Makefile
 
 $(BUILD)/init/images.o: $(BUILD)/initramfs.cpio
 $(BUILD)/init/images.o: CPPFLAGS += -DINITRAMFS='"$(BUILD)/initramfs.cpio"'
+
+$(SBASE_CKSUM_OBJS): $(BUILD)/$(SBASE_DIR)/%.o: $(SBASE_DIR)/%.c Makefile $(ARCH_CONFIG)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.c Makefile $(ARCH_CONFIG)
 	@mkdir -p $(dir $@)
