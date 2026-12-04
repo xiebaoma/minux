@@ -96,18 +96,20 @@ static int build_stack(struct exec_image *img, const char *const argv[], const c
 static int prepare_image(const char *path, const char *const argv[], const char *const envp[],
 			 struct exec_image *img)
 {
-	struct path resolved;
-	struct inode *node;
-	struct file file;
-	int err = vfs_path_at(AT_FDCWD, path, 0, &resolved);
+	const struct fs_struct *fs = &task_current()->fs;
+	struct path root = fs->root.mnt ? fs->root : vfs_root;
+	struct path start = fs->pwd.mnt ? fs->pwd : root;
+	struct file file = { 0 };
+	int err = vfs_open_path(&start, &root, path, O_RDONLY, &file);
 
 	if (err)
 		return err;
-	node = resolved.dentry->inode;
-	if (node->lookup || node->stream || !node->read)
+	if (file.inode->lookup || file.stream || !file.inode->read) {
+		vfs_close(&file);
 		return -EACCES;
-	file = (struct file){ .path = resolved, .inode = node, .access = O_RDONLY, .refs = 1 };
+	}
 	err = elf_load(&file, &img->mm, &img->pc);
+	vfs_close(&file);
 	if (err)
 		return err;
 	err = build_stack(img, argv, envp);
@@ -139,7 +141,6 @@ int start_init_process(void)
 		err = -ENOMEM;
 		goto fail;
 	}
-	task->fs = (struct fs_struct){ .root = vfs_root, .pwd = vfs_root };
 	task->files = files;
 	tty_set_fg_pgrp(task->pgid);
 	pr_info("user task %d: start /init\n", task->pid);

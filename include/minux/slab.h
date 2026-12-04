@@ -16,5 +16,6 @@ void *kzalloc(size_t size);
 
 /* ptr 是 kmalloc()/kzalloc() 返回的尚未释放的地址，或 NULL。 */
 void kfree(const void *ptr);
+size_t slab_allocated_objects(void);
 
 #endif /* _MINUX_SLAB_H */

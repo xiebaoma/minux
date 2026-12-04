@@ -20,4 +20,6 @@
 #define SEEK_CUR 1
 #define SEEK_END 2
 
+#define RENAME_NOREPLACE (1U << 0)
+
 #endif

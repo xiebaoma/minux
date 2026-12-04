@@ -34,6 +34,7 @@ static void *task_stack_top(const struct task_struct *task)
 static void task_release_resources(struct task_struct *task)
 {
 	fdtable_release(&task->files);
+	vfs_fs_release(&task->fs);
 	mm_destroy(task->mm);
 	BUG_ON(!free_pages(task->stack_page, TASK_STACK_ORDER));
 	task->mm = NULL;
@@ -175,10 +176,10 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 	if (current->mm) {
 		task->parent = current;
 		task->pgid = current->pgid;
-		task->fs = current->fs;
+		vfs_fs_clone(&task->fs, &current->fs);
 	} else {
 		task->pgid = task->pid;
-		task->fs = (struct fs_struct){ .root = vfs_root, .pwd = vfs_root };
+		vfs_fs_init_root(&task->fs);
 	}
 	task->context = arch_init_user_thread(task_stack_top(task), task_start,
 					     user_pc, user_sp);
@@ -206,7 +207,7 @@ int task_fork(const struct pt_regs *regs)
 		goto out;
 	}
 	child->context = arch_init_fork_thread(task_stack_top(child), task_start, regs);
-	child->fs = current->fs;
+	vfs_fs_clone(&child->fs, &current->fs);
 	fdtable_inherit(&child->files, &current->files);
 	child->parent = current;
 	child->pgid = current->pgid;

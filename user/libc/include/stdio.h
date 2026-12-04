@@ -28,6 +28,11 @@ int fputs(const char *text, FILE *stream);
 int fflush(FILE *stream);
 int ferror(FILE *stream);
 int fclose(FILE *stream);
+int rename(const char *oldpath, const char *newpath);
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath);
+int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
+	      unsigned int flags);
+int remove(const char *path);
 void perror(const char *prefix);
 
 #endif

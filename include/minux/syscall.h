@@ -12,6 +12,8 @@ struct pt_regs;
 long sys_getcwd(uintptr_t buf, size_t size);
 long sys_dup3(int oldfd, int newfd, int flags);
 long sys_ioctl(int fd, unsigned int cmd, uintptr_t arg);
+long sys_mkdirat(int dirfd, uintptr_t pathname, unsigned int mode);
+long sys_unlinkat(int dirfd, uintptr_t pathname, int flags);
 long sys_chdir(uintptr_t pathname);
 long sys_fchdir(int fd);
 long sys_openat(int dirfd, uintptr_t pathname, int flags, unsigned int mode);
@@ -23,6 +25,8 @@ long sys_write(int fd, uintptr_t buf, size_t count);
 long sys_newfstatat(int dirfd, uintptr_t pathname, uintptr_t statbuf, int flags);
 long sys_fstat(int fd, uintptr_t statbuf);
 long sys_close(int fd);
+long sys_renameat2(int olddirfd, uintptr_t oldpath, int newdirfd, uintptr_t newpath,
+		   unsigned int flags);
 long sys_clone(unsigned long flags, uintptr_t stack, const struct pt_regs *regs);
 long sys_execve(uintptr_t filename, uintptr_t argv, uintptr_t envp, struct pt_regs *regs);
 long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, long offset);

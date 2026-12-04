@@ -142,7 +142,7 @@ static void test_read_only_disk(bool device_read_only)
 {
 	static const char new_file[] = "/disk/bin/new";
 	struct path saved_root = vfs_root;
-	struct file reader, file;
+	struct file reader = { 0 }, file = { 0 };
 
 	memset(&overlay, 0, sizeof(overlay));
 	overlay.sectors = boot_disk->sectors;
@@ -169,6 +169,7 @@ static void test_read_only_disk(bool device_read_only)
 	check(!err && reader.inode->size == 17 * 1024 + 37 &&
 	      check_pattern(&reader, 12 * 1024 - 19, 1059, 1059),
 	      "ext2: read the original file on the read-only mount");
+	vfs_close(&reader);
 
 	vfs_set_root(&saved_root);
 	vfs_umount_tree(mnt);
@@ -268,7 +269,7 @@ static void test_byte_writes(void)
 void test_ext2(void)
 {
 	struct inode *node;
-	struct file f;
+	struct file f = { 0 };
 	int err = vfs_open(root_inode, pattern, &f);
 
 	check(!err && f.inode->size == 17 * 1024 + 37, "ext2: lookup nested regular file");
@@ -279,7 +280,9 @@ void test_ext2(void)
 	check(check_pattern(&f, f.inode->size - 47, 100, 47) &&
 	      check_pattern(&f, f.inode->size, 8, 0), "ext2: short tail read and EOF");
 	check(vfs_write_at(&f, 0, "x", 1) == -EBADF, "ext2: reject writes through a read-only file handle");
+	vfs_close(&f);
 	check(!vfs_open_flags(root_inode, pattern, O_RDWR, &f), "ext2: allow a writable open on the boot mount");
+	vfs_close(&f);
 	check(!vfs_lookup(root_inode, "/disk/share/probe/../../..", &node) && node == root_inode &&
 	      vfs_open(root_inode, "/disk/bin", &f) == -EISDIR &&
 	      vfs_open(root_inode, "/disk/bin/child/sub", &f) == -ENOTDIR,
@@ -287,7 +290,7 @@ void test_ext2(void)
 	check(vfs_open(root_inode, "/bin/child", &f) == -ENOENT &&
 	      !vfs_open(root_inode, "/disk/bin/child", &f), "ext2: executable exists only on disk");
 
-	struct file disk_dir, bin_dir;
+	struct file disk_dir = { 0 }, bin_dir = { 0 };
 	struct ext2_collect full = { .ctx = { .actor = ext2_collect_actor }, .stop_at = 8 };
 	struct ext2_collect step = { .ctx = { .actor = ext2_collect_actor } };
 	struct ext2_collect bin_list = { .ctx = { .actor = ext2_collect_actor }, .stop_at = 8 };
@@ -328,8 +331,11 @@ void test_ext2(void)
 	      bin_list.entries[2].type == DT_REG &&
 	      bin_list.entries[2].ino == f.inode->ino && S_ISREG(f.inode->mode),
 	      "ext2: report directory and regular file ino and d_type");
+	vfs_close(&disk_dir);
+	vfs_close(&bin_dir);
+	vfs_close(&f);
 
-	struct file many_dir;
+	struct file many_dir = { 0 };
 	struct inode *first_many, *last_many;
 	struct ext2_collect many_full = { .ctx = { .actor = ext2_collect_actor }, .stop_at = 40 };
 	struct ext2_collect many_step = { .ctx = { .actor = ext2_collect_actor } };
@@ -363,6 +369,7 @@ void test_ext2(void)
 	      !strcmp(many_full.entries[37].name, "entry-35-multi-block-dir") &&
 	      many_full.entries[37].ino == last_many->ino,
 	      "ext2: iterate and lookup across a multi-block directory");
+	vfs_close(&many_dir);
 
 	test_bad_metadata();
 	test_read_only_disk(true);
