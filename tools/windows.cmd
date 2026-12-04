@@ -76,13 +76,13 @@ if not exist "%MINUX_MAKE%" (
 )
 for %%T in (zig.exe sh.exe) do (
     where.exe /q %%T || (
-        >&2 echo %%T was not found. See the Windows setup in README.md.
+        >&2 echo %%T was not found. See the Windows setup in docs/BUILD.md.
         exit /b 1
     )
 )
 if "%TARGET%"=="run" (
     where.exe /q qemu-system-riscv64.exe || (
-        >&2 echo qemu-system-riscv64.exe was not found. See the Windows setup in README.md.
+        >&2 echo qemu-system-riscv64.exe was not found. See the Windows setup in docs/BUILD.md.
         exit /b 1
     )
 )
