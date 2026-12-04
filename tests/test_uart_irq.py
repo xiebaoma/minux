@@ -249,6 +249,11 @@ def main(args):
         readback = command_output(b"/bin/cat < /tmp/out")
         if not re.search(rb": exec /bin/cat\r\nhello\r\nuser task \d+: exit 0\r\n", readback):
             raise RuntimeError("redirected file did not contain exactly the new line")
+        command_output(b"echo first>>/tmp/append-serial")
+        command_output(b"echo second | cat >> /tmp/append-serial")
+        appended = command_output(b"cat < /tmp/append-serial")
+        if not re.search(rb": exec /bin/cat\r\nfirst\r\nsecond\r\nuser task \d+: exit 0\r\n", appended):
+            raise RuntimeError("shell >> redirection did not create and append in order")
         command_output(b"cd /tmp")
         counted = command_output(b'echo "hello Minux" | cat | wc -l > count')
         count = command_output(b"cat < count")
@@ -322,6 +327,8 @@ def main(args):
             (b"echo bad||cat", b"invalid pipeline"),
             (b"echo bad|cat|  ", b"missing command"),
             (b"echo bad|cat|cat<", b"missing redirection path"),
+            (b"echo bad>>", b"missing redirection path"),
+            (b"echo bad>>>/tmp/x", b"missing redirection path"),
             (b"echo bad>|cat", b"missing redirection path"),
         ]:
             result = command_output(command)

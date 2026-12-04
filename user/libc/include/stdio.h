@@ -6,6 +6,12 @@
 #define EOF (-1)
 #define BUFSIZ 4096
 
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
 /* 当前只提供无缓冲的标准输出流和标准错误流。 */
 typedef struct minux_file FILE;
 extern FILE *stdout;

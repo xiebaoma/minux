@@ -46,19 +46,19 @@ static int push_arg(struct command *cmd, char *word)
 	return 0;
 }
 
-static int push_redirect(struct command *cmd, int target, char *path)
+static int push_redirect(struct command *cmd, int target, int append, char *path)
 {
 	if (cmd->nredirects == cmd->redirects_cap) {
 		size_t cap = cmd->redirects_cap ? cmd->redirects_cap * 2 : 4;
 		if (cap <= cmd->nredirects || cap > (size_t)-1 / sizeof(*cmd->redirects))
 			return -1;
-		struct redirect *grown = realloc(cmd->redirects, cap * sizeof(*cmd->redirects));
+		struct redirect *grown = realloc(cmd->redirects, cap * sizeof(*grown));
 		if (!grown)
 			return -1;
 		cmd->redirects = grown;
 		cmd->redirects_cap = cap;
 	}
-	cmd->redirects[cmd->nredirects++] = (struct redirect){ target, path };
+	cmd->redirects[cmd->nredirects++] = (struct redirect){ target, append, path };
 	return 0;
 }
 
@@ -93,10 +93,17 @@ static char *scan_word(char **cursor)
 	return quote ? NULL : dst;
 }
 
+enum redir_op {
+	REDIR_NONE = 0,
+	REDIR_IN,
+	REDIR_OUT,
+	REDIR_APPEND,
+};
+
 const char *parse_line(char *line, struct pipeline *pipeline)
 {
 	struct command *cmd = NULL;
-	char pending = 0;
+	enum redir_op pending = REDIR_NONE;
 
 	while (*line) {
 		if (*line == ' ' || *line == '\t') {
@@ -115,35 +122,43 @@ const char *parse_line(char *line, struct pipeline *pipeline)
 		/* 空引号消耗输入，但产生长度为零的单词。 */
 		int has_word = line != word;
 		char separator = *line;
-		if (separator)
+		int append_sep = 0;
+		if (separator) {
 			line++;
+			if (separator == '>' && *line == '>') {
+				append_sep = 1;
+				line++;
+			}
+		}
 		*end = '\0';
 		if (has_word) {
-			if (pending) {
-				int fd = pending == '<' ? STDIN_FILENO : STDOUT_FILENO;
-				if (push_redirect(cmd, fd, word) < 0)
+			if (pending != REDIR_NONE) {
+				int fd = pending == REDIR_IN ? STDIN_FILENO : STDOUT_FILENO;
+				int append = pending == REDIR_APPEND;
+				if (push_redirect(cmd, fd, append, word) < 0)
 					return "sh: out of memory\n";
-				pending = 0;
+				pending = REDIR_NONE;
 			} else if (push_arg(cmd, word) < 0) {
 				return "sh: out of memory\n";
 			}
 		}
 		if (!is_operator(separator))
 			continue;
-		if (pending)
+		if (pending != REDIR_NONE)
 			return "sh: missing redirection path\n";
 		if (separator == '|') {
 			if (!cmd->argc)
 				return "sh: invalid pipeline\n";
 			cmd = NULL;
+		} else if (separator == '<') {
+			pending = REDIR_IN;
 		} else {
-			pending = separator;
+			pending = append_sep ? REDIR_APPEND : REDIR_OUT;
 		}
 	}
-	if (pending)
+	if (pending != REDIR_NONE)
 		return "sh: missing redirection path\n";
 	if (pipeline->count && (!cmd || !cmd->argc))
 		return "sh: missing command\n";
 	return NULL;
 }
-

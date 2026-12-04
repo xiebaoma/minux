@@ -4,9 +4,18 @@
 #include <minux/signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <stddef.h>
 #include <unistd.h>
 #include "syscall_internal.h"
+
+_Static_assert(sizeof(struct stat) == sizeof(struct minux_stat), "stat size");
+_Static_assert(offsetof(struct stat, st_size) == offsetof(struct minux_stat, st_size),
+	       "stat st_size offset");
+_Static_assert(offsetof(struct stat, st_blocks) == offsetof(struct minux_stat, st_blocks),
+	       "stat st_blocks offset");
+_Static_assert(offsetof(struct stat, st_atim) == 72, "stat st_atim offset");
 
 int openat(int dirfd, const char *path, int flags, ...)
 {
@@ -34,6 +43,11 @@ int open(const char *path, int flags, ...)
 		__builtin_va_end(ap);
 	}
 	return openat(AT_FDCWD, path, flags, mode);
+}
+
+off_t lseek(int fd, off_t offset, int whence)
+{
+	return __syscall_ret(__syscall3(__NR_lseek, fd, offset, (unsigned int)whence));
 }
 
 ssize_t read(int fd, void *buf, size_t count)
@@ -92,6 +106,26 @@ char *getcwd(char *buf, size_t size)
 ssize_t getdents64(int fd, void *buf, size_t count)
 {
 	return __syscall_ret(__syscall3(__NR_getdents64, fd, (long)buf, count));
+}
+
+int fstat(int fd, struct stat *st)
+{
+	return __syscall_ret(__syscall2(__NR_fstat, fd, (long)st));
+}
+
+int fstatat(int dirfd, const char *path, struct stat *st, int flags)
+{
+	return __syscall_ret(__syscall4(__NR_newfstatat, dirfd, (long)path, (long)st, flags));
+}
+
+int stat(const char *path, struct stat *st)
+{
+	return fstatat(AT_FDCWD, path, st, 0);
+}
+
+int lstat(const char *path, struct stat *st)
+{
+	return fstatat(AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
 }
 
 pid_t fork(void)

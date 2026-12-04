@@ -92,7 +92,8 @@ int initramfs_unpack(struct ramfs_node *root, const u8 *archive, size_t size)
 		    (type == MODE_DIR && fields[FILESIZE]) ||
 		    (type == MODE_REG && fields[NLINK] != 1))
 			return -EINVAL;
-		err = ramfs_add(root, name, type == MODE_DIR, data, fields[FILESIZE]);
+		err = ramfs_add(root, name, fields[MODE] & (MODE_TYPE | 07777U),
+				data, fields[FILESIZE]);
 		if (err)
 			return err;
 	}

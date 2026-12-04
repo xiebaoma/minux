@@ -11,6 +11,10 @@
 #include <minux/uaccess.h>
 
 _Static_assert(offsetof(struct minux_dirent64, d_name) == 19, "minux_dirent64 ABI layout");
+_Static_assert(sizeof(struct minux_stat) == 128, "minux_stat ABI size");
+_Static_assert(offsetof(struct minux_stat, st_size) == 48, "minux_stat st_size offset");
+_Static_assert(offsetof(struct minux_stat, st_blocks) == 64, "minux_stat st_blocks offset");
+_Static_assert(offsetof(struct minux_stat, st_atime) == 72, "minux_stat st_atime offset");
 
 /* 每张表只由所属任务修改。不同进程的槽位可引用同一个打开文件。 */
 static void file_get(struct file *file)
@@ -329,7 +333,10 @@ static ssize_t read_to_user(struct file *file, uintptr_t addr, void *buf, size_t
 	if (n <= 0)
 		return n;
 	copied = n - copy_to_user(addr, buf, n);
-	return copied ? (ssize_t)copied : -EFAULT;
+	if (!copied)
+		return -EFAULT;
+	file->pos += copied;
+	return (ssize_t)copied;
 }
 
 static ssize_t write_from_user(struct file *file, uintptr_t addr, void *buf, size_t count)
@@ -338,7 +345,7 @@ static ssize_t write_from_user(struct file *file, uintptr_t addr, void *buf, siz
 
 	if (!copied)
 		return -EFAULT;
-	return vfs_write_at(file, file->pos, buf, copied);
+	return vfs_file_write(file, &file->pos, buf, copied);
 }
 
 static long file_io(int fd, uintptr_t addr, size_t count, bool write)
@@ -376,12 +383,105 @@ static long file_io(int fd, uintptr_t addr, size_t count, bool write)
 		if (n <= 0)
 			break;
 		done += n;
-		file->pos += n;
 		if ((size_t)n < chunk)
 			break;
 	}
 	spin_unlock_irqrestore(&file->pos_lock, irq);
 	return done ? (long)done : n;
+}
+
+long sys_lseek(int fd, ssize_t offset, unsigned int whence)
+{
+	struct file *file = fd_get_file(fd);
+	unsigned long irq;
+	ssize_t base;
+	long res;
+
+	if (!file)
+		return -EBADF;
+	if (file->stream || !file->inode)
+		return -ESPIPE;
+
+	irq = spin_lock_irqsave(&file->pos_lock);
+	switch (whence) {
+	case SEEK_SET:
+		base = 0;
+		break;
+	case SEEK_CUR:
+		base = (ssize_t)file->pos;
+		break;
+	case SEEK_END:
+		base = (ssize_t)vfs_inode_size(file->inode);
+		break;
+	default:
+		res = -EINVAL;
+		goto out;
+	}
+	if (offset < 0) {
+		u64 back = (u64)(-1 - offset) + 1;
+
+		if (back > (u64)base) {
+			res = -EINVAL;
+			goto out;
+		}
+		res = base - (ssize_t)back;
+	} else {
+		if (offset > LONG_MAX - base) {
+			res = -EOVERFLOW;
+			goto out;
+		}
+		res = base + offset;
+	}
+	file->pos = (size_t)res;
+out:
+	spin_unlock_irqrestore(&file->pos_lock, irq);
+	return res;
+}
+
+long sys_fstat(int fd, uintptr_t statbuf)
+{
+	struct file *file = fd_get_file(fd);
+	struct minux_stat st;
+	int err;
+
+	if (!file)
+		return -EBADF;
+	err = vfs_stat_file(file, &st);
+	if (err)
+		return err;
+	return copy_to_user_exact(statbuf, &st, sizeof(st));
+}
+
+long sys_newfstatat(int dirfd, uintptr_t pathname, uintptr_t statbuf, int flags)
+{
+	char path[VFS_PATH_MAX];
+	struct minux_stat st;
+	struct path resolved;
+	long err;
+
+	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+		return -EINVAL;
+	err = copy_string_from_user(path, pathname, sizeof(path));
+	if (err < 0)
+		return err == -E2BIG ? -ENAMETOOLONG : err;
+	if (!path[0]) {
+		const struct fs_struct *fs;
+
+		if (!(flags & AT_EMPTY_PATH))
+			return -ENOENT;
+		if (dirfd != AT_FDCWD)
+			return sys_fstat(dirfd, statbuf);
+		fs = &task_current()->fs;
+		resolved = fs->pwd.mnt ? fs->pwd : (fs->root.mnt ? fs->root : vfs_root);
+		if (!resolved.mnt)
+			return -EINVAL;
+	} else {
+		err = vfs_path_at(dirfd, path, 0, &resolved);
+		if (err)
+			return err;
+	}
+	vfs_stat_path(&resolved, &st);
+	return copy_to_user_exact(statbuf, &st, sizeof(st));
 }
 
 long sys_read(int fd, uintptr_t buf, size_t count)

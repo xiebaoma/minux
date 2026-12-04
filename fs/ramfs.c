@@ -148,7 +148,7 @@ static ssize_t ramfs_write(struct inode *inode, size_t offset, const void *buf, 
 static int ramfs_create(struct inode *parent, const char *name, size_t len, struct inode **out);
 
 static struct ramfs_node *add_child(struct ramfs_node *dir, const char *name, size_t len,
-				    bool directory, const struct stream_operations *stream)
+				    unsigned int mode, const struct stream_operations *stream)
 {
 	struct ramfs_node *node = kzalloc(sizeof(*node) + len);
 	struct ramfs_node **tail;
@@ -157,16 +157,18 @@ static struct ramfs_node *add_child(struct ramfs_node *dir, const char *name, si
 		return NULL;
 	node->parent = dir;
 	node->inode.ino = alloc_ramfs_ino();
-	if (directory) {
-		node->inode.mode = S_IFDIR;
+	node->inode.mode = mode;
+	if (S_ISDIR(mode)) {
+		node->inode.nlink = 2;
 		node->inode.lookup = ramfs_lookup;
 		node->inode.iterate = ramfs_iterate;
 		node->inode.create = ramfs_create;
+		dir->inode.nlink++;
 	} else if (stream) {
-		node->inode.mode = S_IFCHR;
+		node->inode.nlink = 1;
 		node->inode.stream = stream;
 	} else {
-		node->inode.mode = S_IFREG;
+		node->inode.nlink = 1;
 		node->inode.read = ramfs_read;
 		node->inode.write = ramfs_write;
 		node->inode.truncate = ramfs_truncate;
@@ -182,7 +184,7 @@ static struct ramfs_node *add_child(struct ramfs_node *dir, const char *name, si
 static int ramfs_create(struct inode *parent, const char *name, size_t len, struct inode **out)
 {
 	struct ramfs_node *dir = container_of(parent, struct ramfs_node, inode);
-	struct ramfs_node *node = add_child(dir, name, len, false, NULL);
+	struct ramfs_node *node = add_child(dir, name, len, S_IFREG | 0644, NULL);
 
 	if (!node)
 		return -ENOMEM;
@@ -199,10 +201,10 @@ int ramfs_add_device(struct inode *parent, const char *name, const struct stream
 		return -ENOTDIR;
 	if (find_child(dir, name, len))
 		return -EEXIST;
-	return add_child(dir, name, len, false, ops) ? 0 : -ENOMEM;
+	return add_child(dir, name, len, S_IFCHR | 0666, ops) ? 0 : -ENOMEM;
 }
 
-int ramfs_add(struct ramfs_node *root, const char *path, bool directory,
+int ramfs_add(struct ramfs_node *root, const char *path, unsigned int mode,
 	      const u8 *data, size_t size)
 {
 	struct ramfs_node *dir = root, *node;
@@ -212,8 +214,10 @@ int ramfs_add(struct ramfs_node *root, const char *path, bool directory,
 	/* cpio 常用 ./ 前缀。只接收相对成员名，目录须出现在子项之前。 */
 	while (path[0] == '.' && path[1] == '/')
 		path += 2;
-	if (directory && !strcmp(path, "."))
+	if (S_ISDIR(mode) && !strcmp(path, ".")) {
+		root->inode.mode = mode;
 		return 0;
+	}
 	for (;;) {
 		name = path;
 		while (*path && *path != '/')
@@ -234,7 +238,7 @@ int ramfs_add(struct ramfs_node *root, const char *path, bool directory,
 	}
 	if (node)
 		return -EEXIST;
-	node = add_child(dir, name, len, directory, NULL);
+	node = add_child(dir, name, len, mode, NULL);
 	if (!node)
 		return -ENOMEM;
 	node->archive_data = data;
@@ -272,7 +276,8 @@ int ramfs_mount(const void *archive, size_t size, struct inode **out)
 	if (!root)
 		return -ENOMEM;
 	root->inode.ino = alloc_ramfs_ino();
-	root->inode.mode = S_IFDIR;
+	root->inode.mode = S_IFDIR | 0755;
+	root->inode.nlink = 2;
 	root->inode.lookup = ramfs_lookup;
 	root->inode.iterate = ramfs_iterate;
 	root->inode.create = ramfs_create;

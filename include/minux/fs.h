@@ -9,6 +9,7 @@
 
 /* 包括字符串结尾；与 execve 复制用户路径时使用同一个上限。 */
 #define VFS_PATH_MAX 128
+#define VFS_PIPE_DEV 1UL
 
 struct file;
 struct dir_context {
@@ -22,6 +23,7 @@ struct stream_operations {
 	ssize_t (*read)(struct file *file, uintptr_t buf, size_t count);
 	ssize_t (*write)(struct file *file, uintptr_t buf, size_t count);
 	long (*ioctl)(struct file *file, unsigned int cmd, uintptr_t arg);
+	void (*stat)(struct file *file, struct minux_stat *out);
 	void (*release)(struct file *file);
 };
 
@@ -30,6 +32,7 @@ struct inode {
 	const struct stream_operations *stream;
 	u64 ino;
 	unsigned int mode;
+	unsigned int nlink;
 	size_t size;
 	/* 目录提供 lookup 和 iterate，普通文件提供 read。节点在挂载期间保持有效。 */
 	int (*lookup)(const struct inode *dir, const char *name, size_t len,
@@ -39,6 +42,7 @@ struct inode {
 	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out);
 	/* 截短为零字节，成功返回 0，失败返回负错误码。 */
 	int (*truncate)(struct inode *node);
+	void (*getattr)(const struct inode *node, struct minux_stat *out);
 	ssize_t (*write)(struct inode *node, size_t offset, const void *buf, size_t count);
 	ssize_t (*read)(const struct inode *node, size_t offset, void *buf, size_t count);
 };
@@ -59,6 +63,7 @@ struct dentry {
 
 /* 一个文件系统实例在名字空间中的一次挂载。 */
 struct vfsmount {
+	unsigned long dev;		/* 挂载实例的设备标识，用于区分不同挂载的 ino。 */
 	struct dentry *root;		/* 该文件系统的根目录项。 */
 	struct dentry *mountpoint;	/* 父挂载中的挂载点，根挂载为 NULL。 */
 	struct vfsmount *parent;	/* 根挂载为 NULL。 */
@@ -88,6 +93,7 @@ struct file {
 	size_t pos;
 	unsigned int refs;
 	int access;
+	int flags;
 	struct spinlock pos_lock;
 };
 
@@ -125,6 +131,10 @@ int vfs_open_path(const struct path *start, const struct path *root, const char 
 		  int flags, struct file *out);
 /* 从 ctx->pos 开始枚举已打开的目录，挂载点子项统一报告为 DT_DIR。 */
 int vfs_iterate(struct file *file, struct dir_context *ctx);
+void vfs_stat_path(const struct path *path, struct minux_stat *out);
+int vfs_stat_file(struct file *file, struct minux_stat *out);
+size_t vfs_inode_size(const struct inode *node);
+ssize_t vfs_file_write(struct file *file, size_t *pos, const void *buf, size_t count);
 
 /*
  * 兼容接口：只接受绝对路径。root 是当前根 inode 时使用常驻名字空间；

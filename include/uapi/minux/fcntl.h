@@ -9,6 +9,15 @@
 #define O_CREAT  0100
 #define O_EXCL   0200
 #define O_TRUNC  01000
+#define O_APPEND 02000
 #define O_DIRECTORY 0200000
+
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR 0x200
+#define AT_EMPTY_PATH 0x1000
+
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
 
 #endif

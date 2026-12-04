@@ -321,7 +321,7 @@ static void test_libc_v14(void)
 
 static void test_shell_parser(void)
 {
-	char line[] = "echo '' \"\" ab\" cd\"'ef' 'x|<>y'|\"cat\"<'in file'>\"out file\"|a|b|c";
+	char line[] = "echo '' \"\" ab\" cd\"'ef' 'x|<>>y'|\"cat\"<'in file'>\"out file\">>app|a|b|c";
 	struct pipeline pipeline = { 0 };
 	REQUIRE(parse_line(line, &pipeline) == NULL && pipeline.count == 5);
 
@@ -329,19 +329,36 @@ static void test_shell_parser(void)
 	REQUIRE(cmd->argc == 5 && cmd->argv[5] == NULL && cmd->nredirects == 0);
 	REQUIRE(!strcmp(cmd->argv[0], "echo") && !strcmp(cmd->argv[1], ""));
 	REQUIRE(!strcmp(cmd->argv[2], "") && !strcmp(cmd->argv[3], "ab cdef"));
-	REQUIRE(!strcmp(cmd->argv[4], "x|<>y"));
+	REQUIRE(!strcmp(cmd->argv[4], "x|<>>y"));
 
 	cmd = &pipeline.commands[1];
 	REQUIRE(cmd->argc == 1 && !strcmp(cmd->argv[0], "cat") && cmd->argv[1] == NULL);
-	REQUIRE(cmd->nredirects == 2);
-	REQUIRE(cmd->redirects[0].target == STDIN_FILENO && !strcmp(cmd->redirects[0].path, "in file"));
-	REQUIRE(cmd->redirects[1].target == STDOUT_FILENO && !strcmp(cmd->redirects[1].path, "out file"));
+	REQUIRE(cmd->nredirects == 3);
+	REQUIRE(cmd->redirects[0].target == STDIN_FILENO && !cmd->redirects[0].append &&
+		!strcmp(cmd->redirects[0].path, "in file"));
+	REQUIRE(cmd->redirects[1].target == STDOUT_FILENO && !cmd->redirects[1].append &&
+		!strcmp(cmd->redirects[1].path, "out file"));
+	REQUIRE(cmd->redirects[2].target == STDOUT_FILENO && cmd->redirects[2].append &&
+		!strcmp(cmd->redirects[2].path, "app"));
 	for (size_t i = 2; i < pipeline.count; i++) {
 		cmd = &pipeline.commands[i];
 		REQUIRE(cmd->argc == 1 && cmd->argv[1] == NULL && cmd->nredirects == 0);
 		REQUIRE(cmd->argv[0][0] == 'a' + (int)i - 2 && cmd->argv[0][1] == '\0');
 	}
 	free_pipeline(&pipeline);
+
+	static const char *const bad_lines[] = {
+		"echo hi >>",
+		"echo hi >>> out",
+		"echo hi > > out",
+		">> /tmp/only",
+	};
+	for (size_t i = 0; i < sizeof(bad_lines) / sizeof(bad_lines[0]); i++) {
+		char buf[32];
+		strcpy(buf, bad_lines[i]);
+		REQUIRE(parse_line(buf, &pipeline) != NULL);
+		free_pipeline(&pipeline);
+	}
 }
 
 static void check_script(const char *shell, const char *script, int expected, int limit_fds)
@@ -521,7 +538,9 @@ int main(int argc, char **argv, char **envp)
 		"cd /tmp\n"
 		"echo stale >first-out\n"
 		"echo middle | cat >first-out >middle-out | cat >downstream\n"
-		"echo upstream | cat <middle-out | cat >middle-in\n";
+		"echo upstream | cat <middle-out | cat >middle-in\n"
+		"echo first>>append-log\n"
+		"echo second | cat >> append-log\n";
 
 	fd = open("/tmp/script", O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	REQUIRE(fd >= 0 && write(fd, script, script_len) == (ssize_t)script_len);
@@ -537,6 +556,7 @@ int main(int argc, char **argv, char **envp)
 	check_file("/tmp/middle-out", "middle\n", 7);
 	check_file("/tmp/downstream", "", 0);
 	check_file("/tmp/middle-in", "middle\n", 7);
+	check_file("/tmp/append-log", "first\nsecond\n", 13);
 
 	fd = open("/tmp/long-out", O_RDONLY);
 	REQUIRE(fd >= 0);

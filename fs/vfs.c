@@ -1,14 +1,17 @@
+#include <minux/block.h>
 #include <minux/bug.h>
 #include <minux/container_of.h>
 #include <minux/errno.h>
 #include <minux/fcntl.h>
 #include <minux/fs.h>
 #include <minux/limits.h>
+#include <minux/page.h>
 #include <minux/slab.h>
 #include <minux/string.h>
 
 /* 串行化名字空间挂载、目录项缓存、路径查找、inode 缓存更新和 ramfs 文件修改。 */
 static struct spinlock fs_lock = SPINLOCK_INIT;
+static unsigned long next_vfs_dev = VFS_PIPE_DEV;
 
 struct path vfs_root;
 struct inode *root_inode;
@@ -75,6 +78,7 @@ static struct vfsmount *alloc_vfsmount(struct inode *root, void (*release)(struc
 	droot->inode = root;
 	INIT_LIST_HEAD(&mnt->mounts);
 	INIT_LIST_HEAD(&mnt->child);
+	mnt->dev = __atomic_add_fetch(&next_vfs_dev, 1, __ATOMIC_RELAXED);
 	mnt->root = droot;
 	mnt->release = release;
 	return mnt;
@@ -408,7 +412,8 @@ int vfs_lookup(struct inode *root, const char *path, struct inode **out)
 
 static int check_open_flags(int flags, bool allow_dir)
 {
-	int allowed = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | (allow_dir ? O_DIRECTORY : 0);
+	int allowed = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND |
+		      (allow_dir ? O_DIRECTORY : 0);
 	int access = flags & O_ACCMODE;
 
 	if ((flags & ~allowed) || access == O_ACCMODE ||
@@ -436,7 +441,10 @@ static int open_locked(const struct path *start, const struct path *root,
 	if (node->lookup) {
 		if (!allow_dir || access != O_RDONLY || (flags & (O_CREAT | O_TRUNC)))
 			return -EISDIR;
-		*out = (struct file){ .path = resolved, .inode = node, .access = O_RDONLY, .refs = 1 };
+		*out = (struct file){
+			.path = resolved, .inode = node, .access = O_RDONLY,
+			.flags = flags & (O_ACCMODE | O_APPEND), .refs = 1,
+		};
 		return 0;
 	}
 	if (flags & O_DIRECTORY)
@@ -457,7 +465,7 @@ static int open_locked(const struct path *start, const struct path *root,
 	}
 	*out = (struct file){
 		.path = resolved, .inode = node, .stream = node->stream,
-		.access = access, .refs = 1,
+		.access = access, .flags = flags & (O_ACCMODE | O_APPEND), .refs = 1,
 	};
 	return 0;
 }
@@ -603,4 +611,77 @@ ssize_t vfs_write_at(struct file *file, size_t offset, const void *buf, size_t c
 		n = node->write(node, offset, buf, count);
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return n;
+}
+
+ssize_t vfs_file_write(struct file *file, size_t *pos, const void *buf, size_t count)
+{
+	struct inode *node = file->inode;
+	unsigned long irq = spin_lock_irqsave(&fs_lock);
+	size_t offset = (file->flags & O_APPEND) ? node->size : *pos;
+	ssize_t n = 0;
+
+	if (file->access == O_RDONLY)
+		n = -EBADF;
+	else if (file->stream)
+		n = -ESPIPE;
+	else if (node->lookup)
+		n = -EISDIR;
+	else if (count)
+		n = node->write(node, offset, buf, count);
+	if (n > 0)
+		*pos = offset + (size_t)n;
+	spin_unlock_irqrestore(&fs_lock, irq);
+	return n;
+}
+
+static void stat_inode_locked(unsigned long dev, const struct inode *node, struct minux_stat *out)
+{
+	*out = (struct minux_stat){
+		.st_dev = dev,
+		.st_ino = node->ino,
+		.st_mode = node->mode,
+		.st_nlink = node->nlink,
+		.st_size = (long)node->size,
+		.st_blksize = PAGE_SIZE,
+		.st_blocks = S_ISREG(node->mode)
+			? (long)((node->size + BLK_SECTOR_SIZE - 1) / BLK_SECTOR_SIZE)
+			: 0,
+	};
+	if (node->getattr)
+		node->getattr(node, out);
+}
+
+void vfs_stat_path(const struct path *path, struct minux_stat *out)
+{
+	unsigned long irq = spin_lock_irqsave(&fs_lock);
+
+	stat_inode_locked(path->mnt ? path->mnt->dev : 0, path->dentry->inode, out);
+	spin_unlock_irqrestore(&fs_lock, irq);
+}
+
+int vfs_stat_file(struct file *file, struct minux_stat *out)
+{
+	if (!file || !out)
+		return -EINVAL;
+	if (file->inode) {
+		unsigned long irq = spin_lock_irqsave(&fs_lock);
+
+		stat_inode_locked(file->path.mnt ? file->path.mnt->dev : 0, file->inode, out);
+		spin_unlock_irqrestore(&fs_lock, irq);
+		return 0;
+	}
+	if (file->stream && file->stream->stat) {
+		file->stream->stat(file, out);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+size_t vfs_inode_size(const struct inode *node)
+{
+	unsigned long irq = spin_lock_irqsave(&fs_lock);
+	size_t size = node->size;
+
+	spin_unlock_irqrestore(&fs_lock, irq);
+	return size;
 }
