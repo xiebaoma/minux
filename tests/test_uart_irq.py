@@ -253,6 +253,23 @@ def main(args):
                          + rb"\r\nuser task \1: exit " + status + rb"\r\n")
             if not re.search(wc_output, result):
                 raise RuntimeError(f"unexpected wc -l output or status for {path!r}")
+
+        empty_input = b" < /disk/share/many/entry-00-multi-block-dir"
+        for cksum_args, text, status in [
+            (b"--format", b"4294967295 18446744073709551615 minux %", b"0"),
+            (b"--short-write" + empty_input, b"4294967295 0", b"0"),
+            (b"--fail-write" + empty_input,
+             b"\r\n/test/cksum: ferror <stdout>: Input/output error", b"1"),
+            (b"-x", b"usage: /test/cksum [file ...]", b"1"),
+            (b"/no-such-cksum-file",
+             b"/test/cksum: open /no-such-cksum-file: No such file or directory", b"1"),
+        ]:
+            result = command_output(b"/test/cksum " + cksum_args)
+            expected_output = (rb"user task (\d+): exec /test/cksum\r\n" + re.escape(text)
+                               + rb"\r\nuser task \1: exit " + status + rb"\r\n")
+            if not re.search(expected_output, result):
+                raise RuntimeError(f"unexpected cksum stdio output or status for {cksum_args!r}: {result!r}")
+
         for command, message in [
             (b"/bin/echo ignored |", b"sh: missing command"),
             (b"/bin/echo ignored >", b"sh: missing redirection path"),

@@ -121,6 +121,7 @@ ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
 ROOT_DIRS := bin tmp dev disk
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
+ROOT_FILES += test/cksum
 ROOT_DIRS += test
 endif
 
@@ -134,13 +135,19 @@ USER_SYSCALLS := $(BUILD)/$(ARCH_SYSCALLS_SRC:.S=.o)
 USER_OBJS := $(addprefix $(BUILD)/user/,$(addsuffix .o,$(USER_COMMANDS)))
 USER_OBJS += $(BUILD)/user/sh_parse.o
 USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o \
-                       $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o
+                       $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o \
+                       $(BUILD)/tests/user/cksum.o
+SBASE_DIR := user/third_party/sbase
+SBASE_CKSUM_OBJS := $(addprefix $(BUILD)/$(SBASE_DIR)/,cksum.o libutil/eprintf.o libutil/fshut.o)
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
              $(USER_LIBDIR)/string.o $(USER_LIBDIR)/malloc.o \
              $(USER_LIBDIR)/env.o $(USER_LIBDIR)/dirent.o \
-             $(USER_LIBDIR)/signal.o $(USER_LIBDIR)/write_all.o
+             $(USER_LIBDIR)/signal.o $(USER_LIBDIR)/write_all.o \
+             $(USER_LIBDIR)/stdio.o $(USER_LIBDIR)/exit.o
 
-$(USER_OBJS) $(USER_CRT) $(LIBC_OBJS) $(USER_TEST_LIBC_OBJS): CFLAGS := $(USER_CFLAGS)
+$(USER_OBJS) $(USER_CRT) $(LIBC_OBJS) $(USER_TEST_LIBC_OBJS) $(SBASE_CKSUM_OBJS): CFLAGS := $(USER_CFLAGS)
+# 上游只在 read 返回正数时比较 ssize_t 和 size_t。
+$(BUILD)/$(SBASE_DIR)/cksum.o: CFLAGS += -Wno-sign-compare
 $(USER_SYSCALLS) $(USER_LIBDIR)/sys.o $(USER_LIBDIR)/signal.o: CPPFLAGS += -I$(ARCH_DIR)/include
 $(BUILD)/tests/user/sh_fork.o: CFLAGS := $(USER_CFLAGS)
 
@@ -163,6 +170,10 @@ $(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDS
 $(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
+
+$(ROOTDIR)/test/cksum: $(USER_CRT) $(SBASE_CKSUM_OBJS) $(BUILD)/tests/user/cksum.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) --wrap=main --wrap=write -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
 $(ROOTDIR)/test/pipes: $(PIPE_TEST_OBJ) $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
@@ -204,5 +215,5 @@ clean:
 
 -include $(OBJS:.o=.d) $(USER_INIT:.elf=.d) $(DISK_CHILD:.elf=.d) $(BUILD)/user/child-alt.d $(PIPE_TEST_OBJ:.o=.d)
 -include $(USER_OBJS:.o=.d) $(USER_CRT:.o=.d) $(LIBC_OBJS:.o=.d) $(USER_TEST_LIBC_OBJS:.o=.d)
--include $(BUILD)/tests/user/sh_fork.d
+-include $(BUILD)/tests/user/sh_fork.d $(SBASE_CKSUM_OBJS:.o=.d)
 .SECONDARY: $(USER_INIT:.elf=.o) $(DISK_CHILD:.elf=.o)
