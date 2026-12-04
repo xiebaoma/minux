@@ -24,6 +24,13 @@
     bne t0, t1, .Lfail
     .endm
 
+    /* 同一套汇编可由 GNU as 和 LLVM 集成汇编器处理。 */
+    .macro load_message addr, len, label
+    la \addr, \label
+    la \len, \label\()_end
+    sub \len, \len, \addr
+    .endm
+
     .section .rodata
 sh_path: .asciz "/bin/sh"
 sh_env:  .asciz "PATH=/bin"
@@ -35,14 +42,14 @@ hello_arg:  .asciz "hello from Minux libc\n"
     .balign 8
 hello_argv: .dword hello_path, hello_arg, 0
 hello_reaped: .ascii "init: reaped /bin/hello, status 37\n"
-    .equ HELLO_REAPED_LEN, . - hello_reaped
+hello_reaped_end:
 pipe_message: .ascii "minux: hello through pipe\n"
-    .equ PIPE_MESSAGE_LEN, . - pipe_message
+pipe_message_end:
 
     .data
 status_message: .ascii "init: reaped disk child, status "
 status_digits:  .ascii "00\n"
-    .equ STATUS_LEN, . - status_message
+status_message_end:
 
     .text
     .globl _start
@@ -72,12 +79,11 @@ _start:
     li t1, (37 << 8)
     bne t0, t1, .Lfail
     li a0, 1
-    la a1, hello_reaped
-    li a2, HELLO_REAPED_LEN
+    load_message a1, s3, hello_reaped
+    mv a2, s3
     li a7, __NR_write
     ecall
-    li t0, HELLO_REAPED_LEN
-    bne a0, t0, .Lfail
+    bne a0, s3, .Lfail
 
     open_demo O_CREAT|O_WRONLY|O_TRUNC
     bltz a0, .Lfail
@@ -146,26 +152,24 @@ _start:
     sb t2, 0(t1)
     sb t0, 1(t1)
     li a0, 1
-    la a1, status_message
-    li a2, STATUS_LEN
+    load_message a1, s3, status_message
+    mv a2, s3
     li a7, __NR_write
     ecall
-    li t0, STATUS_LEN
-    bne a0, t0, .Lfail
+    bne a0, s3, .Lfail
     /* 子进程退出时关闭最后一个写端；先取出管道中剩余的数据。 */
     lw a0, 8(sp)
     addi a1, sp, 16
     li a2, 48
     li a7, __NR_read
     ecall
-    li t0, PIPE_MESSAGE_LEN
-    bne a0, t0, .Lfail
+    load_message t1, s3, pipe_message
+    bne a0, s3, .Lfail
     mv a2, a0
     li a0, 1
     li a7, __NR_write
     ecall
-    li t0, PIPE_MESSAGE_LEN
-    bne a0, t0, .Lfail
+    bne a0, s3, .Lfail
     lw a0, 8(sp)
     li a2, 1
     li a7, __NR_read
@@ -204,12 +208,11 @@ _start:
     ecall
     bnez a0, .Lfail
     lw a0, 12(sp)
-    la a1, pipe_message
-    li a2, PIPE_MESSAGE_LEN
+    load_message a1, s3, pipe_message
+    mv a2, s3
     li a7, __NR_write
     ecall
-    li t0, PIPE_MESSAGE_LEN
-    bne a0, t0, .Lfail
+    bne a0, s3, .Lfail
     la a0, child_path
     la a1, child_argv
     la t0, argument

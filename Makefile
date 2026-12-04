@@ -1,6 +1,7 @@
 # Minux 构建脚本
 
 ARCH ?= riscv
+MINUX_WINDOWS_BUILD ?= 0
 .DEFAULT_GOAL := all
 ARCH_DIR := arch/$(ARCH)
 ARCH_CONFIG := $(ARCH_DIR)/Makefile
@@ -13,6 +14,7 @@ CC      := $(CROSS_COMPILE)gcc
 LD      := $(CROSS_COMPILE)ld
 AR      := $(CROSS_COMPILE)ar
 OBJDUMP := $(CROSS_COMPILE)objdump
+CPIO_CREATE ?= cpio -o -H newc
 
 # TEST=1：把 tests/ 下的自测编进内核（`make test` 会自动设置）。
 # 测试版和正式版的目标文件放在不同目录，避免互相混用。
@@ -51,6 +53,7 @@ $(BUILD)/$(ARCH_DIR)/tests/%.o: CPPFLAGS += -Itests
 BLOCK_FIXTURE := $(BUILD)/block-test.img
 EXT2_DISK := $(BUILD)/disk.ext2
 DISK ?= $(EXT2_DISK)
+BOOT_DISK_PREREQ ?= $(DISK)
 QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK))
 USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
 DISK_CHILD := $(BUILD)/$(ARCH_CHILD_SRC:.S=.elf)
@@ -67,6 +70,13 @@ all: $(KERNEL) $(EXT2_DISK) $(BLKDEBUG_CONF)
 
 $(EXT2_DISK): $(DISK_CHILD) tools/mkext2.py $(EXT2_FIXTURE)
 	python3 tools/mkext2.py $@ $< $(if $(EXT2_FIXTURE),--sector-fixture $(EXT2_FIXTURE))
+
+ifeq ($(MINUX_WINDOWS_BUILD),1)
+MINUX_PYTHON ?= python.exe
+# A development boot disk is created once and reused even when the kernel changes.
+build/disk.ext2: | $(DISK_CHILD)
+	"$(MINUX_PYTHON)" tools/mkbootdisk.py $@ $(DISK_CHILD)
+endif
 
 $(BUILD)/user/child-alt.o: $(ARCH_CHILD_SRC) Makefile $(ARCH_CONFIG)
 	@mkdir -p $(dir $@)
@@ -117,8 +127,8 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
 USER_COMMANDS := hello echo cat pwd ls sh wc
-ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) bin/cksum
-ROOT_DIRS := bin tmp dev disk
+ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) bin/cksum disk/bin/child
+ROOT_DIRS := bin tmp dev disk disk/bin
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
 ROOT_FILES += test/cksum
@@ -126,6 +136,11 @@ ROOT_DIRS += test
 endif
 
 $(ROOTDIR)/init: $(USER_INIT)
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+# 无块设备时 /init 使用这份程序。挂载 ext2 时由盘上的同路径程序接管。
+$(ROOTDIR)/disk/bin/child: $(DISK_CHILD)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
@@ -189,7 +204,7 @@ $(ROOTDIR)/test/truncated: $(USER_INIT)
 
 $(BUILD)/initramfs.cpio: $(addprefix $(ROOTDIR)/,$(ROOT_FILES)) Makefile
 	@mkdir -p $(addprefix $(ROOTDIR)/,$(ROOT_DIRS))
-	cd $(ROOTDIR) && printf '%s\n' $(ROOT_DIRS) $(ROOT_FILES) | cpio -o -H newc > ../initramfs.cpio.tmp
+	cd $(ROOTDIR) && printf '%s\n' $(ROOT_DIRS) $(ROOT_FILES) | $(CPIO_CREATE) > ../initramfs.cpio.tmp
 	mv $@.tmp $@
 
 $(BUILD)/init/images.o: $(BUILD)/initramfs.cpio
@@ -207,11 +222,16 @@ $(BUILD)/%.o: %.S Makefile $(ARCH_CONFIG)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-run: $(KERNEL) $(DISK)
+ifeq ($(OS):$(MINUX_WINDOWS_BUILD),Windows_NT:0)
+run:
+	@cmd.exe /d /c "tools\windows.cmd"
+else
+run: $(KERNEL) $(BOOT_DISK_PREREQ)
 	$(QEMU) $(QEMUFLAGS)
+endif
 
 # 启动后暂停，等待 GDB 连接 localhost:1234
-debug: $(KERNEL) $(DISK)
+debug: $(KERNEL) $(BOOT_DISK_PREREQ)
 	$(QEMU) $(QEMUFLAGS) $(QEMU_DEBUG_FLAGS)
 
 dump: $(KERNEL)
