@@ -91,11 +91,11 @@ RISC-V 平台从设备树收集启用的 virtio-mmio 窗口，启动时选取第
 | `build/test/disk.ext2` | 22 组，678/678 通过 | 42 | 通过 | 通过 |
 | `build/test/disk-alt.ext2` | 22 组，678/678 通过 | 73 | 通过 | 通过 |
 
-v2.2 的扇区回归逐字节比较工作盘与模板的整个 ext2 卷，并核对卷尾外的 32 个测试扇区。QEMU 退出后，分别对 `build/test/disk-run.ext2` 和 `build/test/disk-alt-run.ext2` 运行 `e2fsck -fn`，两次均返回 0。[测试镜像副本](../Makefile#L92) · [宿主机读回检查](../tests/test_uart_irq.py#L36)
+v2.2 的扇区回归逐字节比较工作盘与模板的整个 ext2 卷，并核对卷尾外的 32 个测试扇区。QEMU 退出后，分别对 `build/test/disk-run.ext2` 和 `build/test/disk-alt-run.ext2` 运行 `e2fsck -fn`，两次均返回 0。[测试镜像副本](../Makefile#L98) · [宿主机读回检查](../tests/test_uart_irq.py#L49)
 
 ### v2.3 首批可写范围与验收
 
-`dumpe2fs -h` 确认两张模板盘的 ext2 卷均为 2 MiB，采用修订版 1、1 KiB 块、单块组和 256 B inode，唯一开启的文件系统特性为 `filetype`。v2.3 首批写入支持采用这套格式，启用写入还要求文件系统状态为 `clean`、磁盘布局通过校验，且块设备的 `read_only` 为假并提供 `write_sector` 回调。能通过现有读路径校验的其他格式或不可写设备上的卷以只读方式挂载。在只读挂载上创建、截短或以写入模式打开普通文件时返回 `EROFS`。[镜像生成脚本](../tools/mkext2.py#L36) · [ext2 挂载校验](../fs/ext2.c#L419) · [块设备写入检查](../block/block.c#L78)
+`dumpe2fs -h` 确认两张模板盘的 ext2 卷均为 2 MiB，采用修订版 1、1 KiB 块、单块组和 256 B inode，唯一开启的文件系统特性为 `filetype`。v2.3 首批写入支持采用这套格式，启用写入还要求文件系统状态为 `clean`、磁盘布局通过校验，且块设备的 `read_only` 为假并提供 `write_sector` 回调。能通过现有读路径校验的其他格式或不可写设备上的卷以只读方式挂载。在只读挂载上创建、截短或以写入模式打开普通文件时返回 `EROFS`。[镜像生成脚本](../tools/mkext2.py#L45) · [ext2 挂载校验](../fs/ext2.c#L419) · [块设备写入检查](../block/block.c#L78)
 
 `make test` 在双盘回归后执行持久化验收，也可单独运行 `make test-ext2-persistence`。第一轮从模板盘建立临时副本，在 `/disk/share/probe` 下创建两个 12 KiB + 37 B 的文件。保留文件的一次覆盖横跨直接块与一级间接块边界，另一个文件截短后写入 6 B。客体正常关机后，第二轮把同一副本作为只读设备挂载，按文件名打开并核对长度、全部字节和 EOF。第二次关机且 QEMU 正常退出后，宿主机对该副本运行 `e2fsck -fn`，要求返回 0。[客体验收](../tests/test_ext2_persistence.c) · [宿主机脚本](../tools/test_ext2_persistence.py)
 

@@ -38,4 +38,4 @@ DTB 是一块连续的扁平字节数据，不是已经展开的 C 节点树。�
 
 ## 验证
 
-在 QEMU `virt` 的 128 MiB、单 hart 配置下，`make test` 的启动日志包含 hart 0、`[0x80000000, 0x88000000)` 的 RAM，以及 OpenSBI 保留区。内核的 `fdt` 和 `memblock` 自测随完整回归一起运行，串口测试会逐段核对内核镜像、DTB 和固件声明的区间，确认它们都包含在 buddy 接管前的保留表中。[测试说明](../README.md#测试)
+在 QEMU `virt` 的 128 MiB、单 hart 配置下，`make test` 的启动日志包含 hart 0、`[0x80000000, 0x88000000)` 的 RAM，以及 OpenSBI 保留区。内核的 `fdt` 和 `memblock` 自测随完整回归一起运行，串口测试会逐段核对内核镜像、DTB 和固件声明的区间，确认它们都包含在 buddy 接管前的保留表中。[测试说明](../README.md#回归测试)
