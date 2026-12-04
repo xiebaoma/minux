@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -390,6 +391,103 @@ static void test_stat_and_lseek(int writable)
 	}
 }
 
+static void test_ramfs_mutations_user(void)
+{
+	static const char moved_long[] = "/tmp/u-b/user-renamed-directory-past-32-bytes-inline";
+	struct stat st, st_b;
+	char cwd[96], buf[16];
+
+	errno = 444;
+	REQUIRE(mkdir("/tmp/u-a", 0755) == 0 && errno == 444);
+	int a_dfd = open("/tmp/u-a", O_RDONLY | O_DIRECTORY);
+	REQUIRE(a_dfd >= 0);
+	REQUIRE(mkdirat(a_dfd, "nested", 0700) == 0 && mkdir("/tmp/u-b", 0755) == 0);
+	REQUIRE(stat("/tmp/u-a", &st) == 0 && S_ISDIR(st.st_mode) && st.st_nlink == 3);
+
+	/* 建删目录与错误路径。 */
+	REQUIRE(mkdir("", 0755) == -1 && errno == ENOENT);
+	REQUIRE(mkdir("/tmp/u-a", 0755) == -1 && errno == EEXIST);
+	REQUIRE(mkdir("/init/sub", 0755) == -1 && errno == ENOTDIR);
+	REQUIRE(rmdir("/tmp/u-a") == -1 && errno == ENOTEMPTY);
+	REQUIRE(unlink("/tmp/u-a") == -1 && errno == EISDIR);
+	REQUIRE(unlinkat(AT_FDCWD, "/tmp/u-a", 0x4000) == -1 && errno == EINVAL);
+	REQUIRE(rmdir("/disk") == -1 && errno == EBUSY);
+	REQUIRE(rename("/tmp/u-a", "/disk/u-a") == -1 && errno == EXDEV);
+	REQUIRE(rename("/tmp/u-a", "/tmp/u-a/nested/loop") == -1 && errno == EINVAL);
+
+	/* 打开中文件跨父子进程 unlink 后继续读写并延迟回收。 */
+	int ufd = openat(a_dfd, "ephemeral", O_CREAT | O_EXCL | O_RDWR, 0644);
+	REQUIRE(ufd >= 0 && write(ufd, "init-", 5) == 5);
+	REQUIRE(unlinkat(a_dfd, "ephemeral", 0) == 0);
+	REQUIRE(openat(a_dfd, "ephemeral", O_RDONLY) == -1 && errno == ENOENT);
+	REQUIRE(fstat(ufd, &st) == 0 && st.st_nlink == 0 && st.st_size == 5);
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		REQUIRE(write(ufd, "child", 5) == 5);
+		_exit(0);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
+	REQUIRE(lseek(ufd, 0, SEEK_SET) == 0 && read(ufd, buf, 10) == 10 &&
+		!memcmp(buf, "init-child", 10));
+	REQUIRE(close(ufd) == 0);
+
+	/* 重命名覆盖正在打开的目标文件，旧句柄保持旧内容，新路径看到新内容。 */
+	int src = open("/tmp/u-a/src-file", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	int victim = open("/tmp/u-b/victim-file", O_CREAT | O_EXCL | O_RDWR, 0644);
+	REQUIRE(src >= 0 && victim >= 0);
+	REQUIRE(write(src, "replacement", 11) == 11 && close(src) == 0);
+	REQUIRE(write(victim, "original", 8) == 8);
+	REQUIRE(renameat2(a_dfd, "src-file", AT_FDCWD, "/tmp/u-b/victim-file",
+			  RENAME_NOREPLACE) == -1 && errno == EEXIST);
+	REQUIRE(renameat(a_dfd, "src-file", AT_FDCWD, "/tmp/u-b/victim-file") == 0);
+	REQUIRE(openat(a_dfd, "src-file", O_RDONLY) == -1 && errno == ENOENT);
+	REQUIRE(lseek(victim, 0, SEEK_SET) == 0 && read(victim, buf, 8) == 8 &&
+		!memcmp(buf, "original", 8));
+	int rep = open("/tmp/u-b/victim-file", O_RDONLY);
+	REQUIRE(rep >= 0 && read(rep, buf, 11) == 11 && !memcmp(buf, "replacement", 11));
+	REQUIRE(close(rep) == 0 && close(victim) == 0);
+	REQUIRE(remove("/tmp/u-b/victim-file") == 0);
+
+	/* 进程位于目录中时：重命名实时更新 getcwd；目录被删后 getcwd 与新建均返回 ENOENT。 */
+	REQUIRE(chdir("/tmp/u-a/nested") == 0);
+	REQUIRE(mkdir(moved_long, 0755) == 0);
+	REQUIRE(rename("/tmp/u-a/nested", moved_long) == 0);
+	REQUIRE(stat("/tmp/u-a", &st) == 0 && st.st_nlink == 2);
+	REQUIRE(stat("/tmp/u-b", &st_b) == 0 && st_b.st_nlink == 3);
+	REQUIRE(getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, moved_long));
+	REQUIRE(rmdir(moved_long) == 0);
+	REQUIRE(getcwd(cwd, sizeof(cwd)) == NULL && errno == ENOENT);
+	REQUIRE(open("cannot-create", O_CREAT | O_WRONLY, 0644) == -1 && errno == ENOENT);
+	REQUIRE(mkdir("cannot-mkdir", 0755) == -1 && errno == ENOENT);
+	REQUIRE(chdir("..") == 0 && getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, "/tmp/u-b"));
+	REQUIRE(chdir("/") == 0 && close(a_dfd) == 0);
+
+	/* 边枚举边删除多批次目录项（模拟 rm -r），验证单调游标不漏项。 */
+	for (int i = 0; i < 40; i++) {
+		char entry_path[48] = "/tmp/u-a/batch-item-00";
+		entry_path[20] = '0' + i / 10;
+		entry_path[21] = '0' + i % 10;
+		int f = open(entry_path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+		REQUIRE(f >= 0 && close(f) == 0);
+	}
+	DIR *d = opendir("/tmp/u-a");
+	REQUIRE(d != NULL);
+	int unlinked = 0;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+			continue;
+		REQUIRE(unlinkat(dirfd(d), ent->d_name, 0) == 0);
+		unlinked++;
+	}
+	REQUIRE(closedir(d) == 0 && unlinked == 40);
+	errno = 777;
+	REQUIRE(remove("/tmp/u-a") == 0 && errno == 777);
+	REQUIRE(remove("/tmp/u-b") == 0 && errno == 777);
+}
+
 static void test_ext2_create(void)
 {
 	char buf[16];
@@ -554,6 +652,7 @@ int main(int argc, char **argv)
 	test_batched_getdents_and_shared_cursor();
 	test_error_paths();
 	test_stat_and_lseek(writable);
+	test_ramfs_mutations_user();
 	if (writable) {
 		test_ext2_create();
 		test_ext2_truncate();

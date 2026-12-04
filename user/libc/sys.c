@@ -1,7 +1,9 @@
 #include <asm/unistd.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <minux/signal.h>
+#include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -126,6 +128,60 @@ int stat(const char *path, struct stat *st)
 int lstat(const char *path, struct stat *st)
 {
 	return fstatat(AT_FDCWD, path, st, AT_SYMLINK_NOFOLLOW);
+}
+
+int mkdirat(int dirfd, const char *path, mode_t mode)
+{
+	return __syscall_ret(__syscall3(__NR_mkdirat, dirfd, (long)path, mode));
+}
+
+int mkdir(const char *path, mode_t mode)
+{
+	return mkdirat(AT_FDCWD, path, mode);
+}
+
+int unlinkat(int dirfd, const char *path, int flags)
+{
+	return __syscall_ret(__syscall3(__NR_unlinkat, dirfd, (long)path, flags));
+}
+
+int unlink(const char *path)
+{
+	return unlinkat(AT_FDCWD, path, 0);
+}
+
+int rmdir(const char *path)
+{
+	return unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
+}
+
+int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpath,
+	      unsigned int flags)
+{
+	return __syscall_ret(__syscall5(__NR_renameat2, olddirfd, (long)oldpath,
+					newdirfd, (long)newpath, flags));
+}
+
+int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
+{
+	return renameat2(olddirfd, oldpath, newdirfd, newpath, 0);
+}
+
+int rename(const char *oldpath, const char *newpath)
+{
+	return renameat2(AT_FDCWD, oldpath, AT_FDCWD, newpath, 0);
+}
+
+int remove(const char *path)
+{
+	int saved = errno;
+
+	if (unlink(path) == 0)
+		return 0;
+	if (errno != EISDIR)
+		return -1;
+	errno = saved;
+	return rmdir(path);
 }
 
 pid_t fork(void)

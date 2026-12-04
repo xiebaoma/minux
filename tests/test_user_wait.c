@@ -6,6 +6,7 @@
 #include <minux/page.h>
 #include <minux/ramfs.h>
 #include <minux/selftest.h>
+#include <minux/slab.h>
 #include <minux/string.h>
 #include <minux/task.h>
 #include "test.h"
@@ -209,8 +210,10 @@ void test_user_wait(void)
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		struct task_struct *parent;
 		struct path saved_root = vfs_root;
+		size_t slab_before_case = slab_allocated_objects();
+		bool private_fs = false;
 
-		/* 写文件的探针使用独立挂载，卸载后仍可精确核对页数。 */
+		/* 写文件的探针使用独立挂载，卸载后仍可精确核对页数与 slab 对象数。 */
 		if (cases[i].entry == wait_probe_exec || cases[i].entry == wait_probe_files ||
 		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
 		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents ||
@@ -219,6 +222,7 @@ void test_user_wait(void)
 			check(!err, "mount a private filesystem for the user file probe");
 			if (err)
 				continue;
+			private_fs = true;
 			if (cases[i].entry == wait_probe_files) {
 				struct inode *inode;
 
@@ -257,8 +261,9 @@ void test_user_wait(void)
 			vfs_umount_tree(private_mnt);
 		}
 		tty_set_fg_pgrp(0);
-		check(task_current() == boot && buddy_free_pages() == free_before,
-		      "wait4: all process records, address spaces and stacks are reclaimed");
+		check(task_current() == boot && buddy_free_pages() == free_before &&
+		      (!private_fs || slab_allocated_objects() == slab_before_case),
+		      "wait4: all process records, address spaces, dentries and inodes are reclaimed");
 	}
 	test_fork_oom();
 	arch_local_irq_restore(flags);

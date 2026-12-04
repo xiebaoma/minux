@@ -10,6 +10,7 @@
 /* 包括字符串结尾；与 execve 复制用户路径时使用同一个上限。 */
 #define VFS_PATH_MAX 128
 #define VFS_PIPE_DEV 1UL
+#define DNAME_INLINE_LEN 32
 
 struct file;
 struct dir_context {
@@ -33,32 +34,45 @@ struct inode {
 	u64 ino;
 	unsigned int mode;
 	unsigned int nlink;
+	unsigned int open_refs;
 	size_t size;
-	/* 目录提供 lookup 和 iterate，普通文件提供 read。节点在挂载期间保持有效。 */
+	/* 目录提供 lookup 和 iterate，普通文件提供 read。 */
 	int (*lookup)(const struct inode *dir, const char *name, size_t len,
 		      struct inode **out);
 	int (*iterate)(const struct inode *dir, struct dir_context *ctx);
-	/* 创建空的普通文件。 */
+	/* 创建空的普通文件或子目录。 */
 	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out);
+	int (*mkdir)(struct inode *dir, const char *name, size_t len,
+		     unsigned int mode, struct inode **out);
+	int (*unlink)(struct inode *dir, const char *name, size_t len, struct inode *target);
+	int (*rmdir)(struct inode *dir, const char *name, size_t len, struct inode *target);
+	int (*rename)(struct inode *old_dir, const char *old_name, size_t old_len,
+		      struct inode *new_dir, const char *new_name, size_t new_len,
+		      struct inode *source, struct inode *target);
 	/* 截短为零字节，成功返回 0，失败返回负错误码。 */
 	int (*truncate)(struct inode *node);
+	/* nlink 与 open_refs 均归零时由 VFS 触发底层回收。 */
+	void (*evict)(struct inode *node);
 	void (*getattr)(const struct inode *node, struct minux_stat *out);
 	ssize_t (*write)(struct inode *node, size_t offset, const void *buf, size_t count);
 	ssize_t (*read)(const struct inode *node, size_t offset, void *buf, size_t count);
 };
 
 /*
- * 目录项把名字绑定到 inode。与 inode 一样常驻：首次查找时创建，
- * 随所属挂载一起释放，期间指针始终有效，因此不需要引用计数。
+ * 目录项把名字绑定到 inode。名字在挂载树中时由父目录项持有 1 个引用，
+ * 打开文件与任务 fs_struct 额外持有引用；摘除后待全部引用归零再释放。
  */
 struct dentry {
 	struct inode *inode;
-	struct dentry *parent;		/* 文件系统根为 NULL。 */
+	struct dentry *parent;		/* 文件系统根为 NULL，非根节点持有父节点引用。 */
 	struct list_head children;	/* 已缓存的子目录项。 */
 	struct list_head sibling;	/* 挂在父目录项 children 上的节点。 */
+	char *name;
 	size_t namelen;
+	unsigned int refs;
 	unsigned int mounted;		/* 以此目录项为挂载点的挂载数。 */
-	char name[];
+	bool hashed;			/* 是否仍挂在有效名字空间树上。 */
+	char iname[DNAME_INLINE_LEN];
 };
 
 /* 一个文件系统实例在名字空间中的一次挂载。 */
@@ -114,6 +128,10 @@ int vfs_mount(const struct path *mountpoint, struct inode *root, void (*release)
 /* 卸载 mnt 及其下所有挂载，释放目录项并调用各自的 release。 */
 void vfs_umount_tree(struct vfsmount *mnt);
 void vfs_set_root(const struct path *root);
+void vfs_fs_init_root(struct fs_struct *fs);
+void vfs_fs_clone(struct fs_struct *dst, const struct fs_struct *src);
+void vfs_fs_set_pwd(struct fs_struct *fs, const struct path *pwd);
+void vfs_fs_release(struct fs_struct *fs);
 
 /*
  * 绝对路径从 root 开始，相对路径从 start 开始；".." 不越过 root。
@@ -129,6 +147,14 @@ int user_path_at(int dirfd, uintptr_t u_path, int flags, struct path *out);
 /* 按给定的起点和根打开文件或只读目录（支持 O_DIRECTORY），成功时初始化 *out。 */
 int vfs_open_path(const struct path *start, const struct path *root, const char *path,
 		  int flags, struct file *out);
+void vfs_close(struct file *file);
+int vfs_mkdir_path(const struct path *start, const struct path *root,
+		   const char *path, unsigned int mode);
+int vfs_unlink_path(const struct path *start, const struct path *root,
+		    const char *path, int flags);
+int vfs_rename_path(const struct path *old_start, const char *old_path,
+		    const struct path *new_start, const char *new_path,
+		    const struct path *root, unsigned int flags);
 /* 从 ctx->pos 开始枚举已打开的目录，挂载点子项统一报告为 DT_DIR。 */
 int vfs_iterate(struct file *file, struct dir_context *ctx);
 void vfs_stat_path(const struct path *path, struct minux_stat *out);

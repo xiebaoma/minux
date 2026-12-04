@@ -36,6 +36,7 @@ _Static_assert(sizeof(struct free_object) <= SLAB_MIN_SIZE,
 	       "free list link must fit in the smallest object");
 
 static struct kmalloc_cache caches[SLAB_MAX_SHIFT - SLAB_MIN_SHIFT + 1];
+static size_t slab_active_objects;
 static bool slab_ready;
 /* 保护缓存和 slab 页的元数据，需要分配或归还页时再取得 buddy 锁。 */
 static struct spinlock slab_lock = SPINLOCK_INIT;
@@ -120,6 +121,7 @@ static void *alloc_small(size_t size)
 	slot = ((char *)object - slab_objects(slab)) / cache->size;
 	slab->allocated[slot / 64] |= 1ULL << (slot % 64);
 	slab->inuse++;
+	slab_active_objects++;
 	if (!slab->freelist)
 		list_del(&slab->link);
 	return object;
@@ -172,6 +174,7 @@ static void free_object(struct page *page, struct slab *slab, const void *ptr)
 	object = (void *)ptr;
 	object->next = slab->freelist;
 	slab->freelist = object;
+	slab_active_objects--;
 	if (--slab->inuse == 0) {
 		list_del(&slab->link);
 		free_pages(page, 0);
@@ -201,4 +204,13 @@ void kfree(const void *ptr)
 
 out_unlock:
 	spin_unlock_irqrestore(&slab_lock, flags);
+}
+
+size_t slab_allocated_objects(void)
+{
+	unsigned long flags = spin_lock_irqsave(&slab_lock);
+	size_t active = slab_active_objects;
+
+	spin_unlock_irqrestore(&slab_lock, flags);
+	return active;
 }

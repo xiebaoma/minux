@@ -296,7 +296,7 @@ static void test_overwrite_and_extend(void)
 	static u8 expected[DIRECT_LIMIT];
 	struct ext2_fs fs = { .dev = &disk.dev };
 	struct path path;
-	struct file reader, writer;
+	struct file reader = { 0 }, writer = { 0 };
 	u8 raw[128];
 	u64 sector;
 
@@ -363,6 +363,8 @@ static void test_overwrite_and_extend(void)
 	unsigned int writes = disk.writes;
 	check(vfs_write_at(&writer, FILE_LIMIT, "x", 1) == -EFBIG && disk.writes == writes,
 	      "ext2: reject a write starting beyond the single-indirect region");
+	vfs_close(&reader);
+	vfs_close(&writer);
 	vfs_umount_tree(path.mnt);
 	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
 	err = mount_disk_copy(false, &path);
@@ -373,6 +375,8 @@ static void test_overwrite_and_extend(void)
 	      test_ext2_file_matches(&reader, expected, final_size),
 	      "ext2: a fresh mount sees the exact modified contents and EOF");
 out:
+	vfs_close(&reader);
+	vfs_close(&writer);
 	vfs_umount_tree(path.mnt);
 }
 
@@ -380,7 +384,7 @@ static void test_inode_write_failure(void)
 {
 	struct ext2_fs fs = { .dev = &disk.dev };
 	struct path path;
-	struct file file;
+	struct file file = { 0 };
 	u8 before[128], after[128], super[BLK_SECTOR_SIZE];
 	u64 sector;
 
@@ -408,6 +412,7 @@ static void test_inode_write_failure(void)
 	check(vfs_write_at(&file, pos, "x", 1) == 1 && file.inode->size == pos + 1,
 	      "ext2: retry a write after rolling back the inode update");
 out:
+	vfs_close(&file);
 	vfs_umount_tree(path.mnt);
 }
 
@@ -429,7 +434,7 @@ static void test_cross_indirect_boundary(void)
 	static u8 expected[DIRECT_LIMIT + 37];
 	struct ext2_fs fs = { .dev = &disk.dev };
 	struct path path;
-	struct file file;
+	struct file file = { 0 };
 	u8 before[128], raw[128], table[TEST_BLOCK_SIZE], super[BLK_SECTOR_SIZE];
 	u64 inode_sector;
 
@@ -476,6 +481,7 @@ static void test_cross_indirect_boundary(void)
 		table_ok = !table[i];
 	check(table_ok, "ext2: first indirect pointer is present and unused entries are zero");
 
+	vfs_close(&file);
 	vfs_umount_tree(path.mnt);
 	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
 	err = mount_disk_copy(false, &path);
@@ -486,6 +492,7 @@ static void test_cross_indirect_boundary(void)
 	      test_ext2_file_matches(&file, expected, sizeof(expected)),
 	      "ext2: a fresh mount reads all cross-boundary bytes and the exact EOF");
 out:
+	vfs_close(&file);
 	vfs_umount_tree(path.mnt);
 }
 
@@ -495,7 +502,7 @@ static void test_extend_indirect_table(void)
 	const size_t entry = TEST_BLOCK_SIZE - sizeof(u32);
 	struct ext2_fs fs = { .dev = &disk.dev };
 	struct path path;
-	struct file file;
+	struct file file = { 0 };
 	u8 before[128], raw[128], table[TEST_BLOCK_SIZE], updated[TEST_BLOCK_SIZE];
 	u8 super[BLK_SECTOR_SIZE], buf[4];
 	u64 inode_sector;
@@ -544,6 +551,7 @@ static void test_extend_indirect_table(void)
 	      disk_u32(updated + entry) != indirect,
 	      "ext2: reusing the table preserves existing entries and charges one data block");
 out:
+	vfs_close(&file);
 	vfs_umount_tree(path.mnt);
 }
 
@@ -585,7 +593,7 @@ void test_ext2_create(void)
 	static const char filename[] = "/share/probe/reused-slot";
 	struct ext2_fs fs = { .dev = &disk.dev };
 	struct path path;
-	struct file dir, file;
+	struct file dir = { 0 }, file = { 0 };
 	u8 raw[128], data[TEST_BLOCK_SIZE];
 	u64 sector;
 
@@ -620,11 +628,13 @@ void test_ext2_create(void)
 	      !read_disk_block(&disk.dev, block, data) && disk_u32(data + slot) == file.inode->ino &&
 	      data[slot + 7] == 1 && !memcmp(data + slot + 8, "reused-slot", 11),
 	      "ext2: reuse the unused slot with a regular-file directory entry");
+	vfs_close(&file);
 	check(!vfs_open_path(&path, &path, filename, O_RDONLY, &file) &&
 	      !read_disk_inode(&fs, file.inode->ino, raw, &sector) &&
 	      disk_u16(raw) == 0100644 && disk_u16(raw + 26) == 1 &&
 	      !disk_u32(raw + 4) && !disk_u32(raw + 28),
 	      "ext2: initialize an empty regular inode with one directory link");
+	vfs_close(&file);
 
 	char long_path[VFS_PATH_MAX] = "/share/probe/";
 	size_t prefix = sizeof("/share/probe/") - 1;
@@ -633,6 +643,7 @@ void test_ext2_create(void)
 	for (; created < 16 && dir.inode->size == TEST_BLOCK_SIZE; created++) {
 		long_path[sizeof(long_path) - 2] = 'a' + created;
 		err = vfs_open_path(&path, &path, long_path, O_CREAT | O_EXCL | O_WRONLY, &file);
+		vfs_close(&file);
 		if (err)
 			break;
 	}
@@ -642,18 +653,25 @@ void test_ext2_create(void)
 	      disk_u32(raw + 28) == dir_sectors + TEST_BLOCK_SIZE / BLK_SECTOR_SIZE,
 	      "ext2: split live record slack and grow the directory by one block once full");
 
+	vfs_close(&dir);
 	vfs_umount_tree(path.mnt);
 	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
 	err = mount_disk_copy(true, &path);
 	check(!err, "ext2: remount the expanded directory with a cold cache");
 	if (err)
 		return;
-	check(vfs_open_path(&path, &path, long_path, O_CREAT | O_EXCL | O_WRONLY, &file) == -EEXIST &&
-	      !vfs_open_path(&path, &path, long_path, O_RDONLY, &file) && !file.inode->size &&
-	      !vfs_open_path(&path, &path, filename, O_RDONLY, &file) && !file.inode->size &&
-	      !vfs_open_path(&path, &path, "/share/probe/pattern", O_RDONLY, &file),
+	bool remount_ok = vfs_open_path(&path, &path, long_path, O_CREAT | O_EXCL | O_WRONLY, &file) == -EEXIST;
+	remount_ok &= !vfs_open_path(&path, &path, long_path, O_RDONLY, &file) && !file.inode->size;
+	vfs_close(&file);
+	remount_ok &= !vfs_open_path(&path, &path, filename, O_RDONLY, &file) && !file.inode->size;
+	vfs_close(&file);
+	remount_ok &= !vfs_open_path(&path, &path, "/share/probe/pattern", O_RDONLY, &file);
+	vfs_close(&file);
+	check(remount_ok,
 	      "ext2: find new and original entries after remount and reject a duplicate");
 out:
+	vfs_close(&dir);
+	vfs_close(&file);
 	vfs_umount_tree(path.mnt);
 }
 
@@ -707,7 +725,7 @@ static void test_truncate_file(const char *name, bool inject_errors)
 {
 	struct ext2_fs fs = { .dev = &disk.dev };
 	struct path path;
-	struct file reader, writer;
+	struct file reader = { 0 }, writer = { 0 };
 	u8 before[128], raw[128], meta[BLK_SECTOR_SIZE], head[8], buf[8];
 	u8 expected[TEST_BLOCK_SIZE], actual[TEST_BLOCK_SIZE], reclaimed[TEST_BLOCK_SIZE] = { 0 };
 	u64 inode_sector;
@@ -780,12 +798,15 @@ static void test_truncate_file(const char *name, bool inject_errors)
 	      counts_match(desc_sector, false, free_blocks) && counts_match(desc_sector, true, free_inodes),
 	      "ext2: clear exactly the file's block bits and update both free-block counts");
 	unsigned int writes = disk.writes;
+	vfs_close(&writer);
 	check(!vfs_open_path(&path, &path, name, O_WRONLY | O_TRUNC, &writer) && disk.writes == writes,
 	      "ext2: repeat O_TRUNC on an empty file without additional writes");
 	check(can_reuse_reclaimed_blocks(&fs, reclaimed, free_blocks, released) &&
 	      counts_match(desc_sector, false, free_blocks),
 	      "ext2: the allocator can reuse every reclaimed data and indirect block");
 
+	vfs_close(&reader);
+	vfs_close(&writer);
 	vfs_umount_tree(path.mnt);
 	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
 	err = mount_disk_copy(false, &path);
@@ -796,6 +817,8 @@ static void test_truncate_file(const char *name, bool inject_errors)
 	      reader.inode->ino == ino && !reader.inode->size && vfs_read_at(&reader, 0, buf, sizeof(buf)) == 0,
 	      "ext2: the original name and inode survive remount at EOF");
 out:
+	vfs_close(&reader);
+	vfs_close(&writer);
 	vfs_umount_tree(path.mnt);
 }
 
@@ -851,7 +874,7 @@ static const char probe_dir[] = "/share/probe";
 static bool prepare_full_directory(struct disk_snapshot *before, char *name)
 {
 	struct path root;
-	struct file dir, created;
+	struct file dir = { 0 }, created = { 0 };
 
 	reset_disk();
 	if (mount_disk_copy(true, &root))
@@ -869,12 +892,14 @@ static bool prepare_full_directory(struct disk_snapshot *before, char *name)
 			*before = disk.image;
 			if (vfs_open_path(&root, &root, name, O_CREAT | O_EXCL | O_WRONLY, &created))
 				break;
+			vfs_close(&created);
 			if (dir.inode->size > size) {
 				ready = true;
 				break;
 			}
 		}
 	}
+	vfs_close(&dir);
 	vfs_umount_tree(root.mnt);
 	return ready;
 }
@@ -910,15 +935,20 @@ static int start_recovery_case(const struct recovery_case *test, struct path *ro
 static ssize_t run_recovery_case(const struct recovery_case *test, struct path *root,
 				 struct file *file, size_t skip, size_t count)
 {
-	struct file opened;
+	struct file opened = { 0 };
+	int err;
 
 	switch (test->operation) {
 	case RECOVERY_CREATE:
-		return vfs_open_path(root, root, test->name, O_CREAT | O_EXCL | O_WRONLY, &opened);
+		err = vfs_open_path(root, root, test->name, O_CREAT | O_EXCL | O_WRONLY, &opened);
+		vfs_close(&opened);
+		return err;
 	case RECOVERY_EXTEND:
 		return vfs_write_at(file, EXTEND_OFFSET + skip, extend_data + skip, count);
 	case RECOVERY_TRUNCATE:
-		return vfs_open_path(root, root, test->name, O_WRONLY | O_TRUNC, &opened);
+		err = vfs_open_path(root, root, test->name, O_WRONLY | O_TRUNC, &opened);
+		vfs_close(&opened);
+		return err;
 	}
 	return -EINVAL;
 }
@@ -960,7 +990,7 @@ static bool recovery_visible(const struct recovery_case *test, struct path *root
 static void test_failed_rollback(const struct recovery_case *test, unsigned int fault, size_t count)
 {
 	struct path root;
-	struct file file, unrelated, opened;
+	struct file file = { 0 }, unrelated = { 0 }, opened = { 0 };
 	char head, byte;
 	int err = start_recovery_case(test, &root, &file);
 
@@ -993,6 +1023,9 @@ static void test_failed_rollback(const struct recovery_case *test, unsigned int 
 	check_recovery(vfs_read_at(&unrelated, 0, &byte, 1) == 1 && byte == head, test, fault,
 		       "keep unrelated data readable");
 out:
+	vfs_close(&opened);
+	vfs_close(&unrelated);
+	vfs_close(&file);
 	vfs_umount_tree(root.mnt);
 }
 
@@ -1001,7 +1034,7 @@ static void test_recovery_case(const struct recovery_case *test)
 	static struct disk_snapshot after, prefix;
 	struct ext2_fs fs = { .dev = &disk.dev };
 	struct path root;
-	struct file file;
+	struct file file = { 0 };
 	size_t count = test->operation == RECOVERY_EXTEND ? sizeof(extend_data) - 1 : 0;
 	unsigned int prefix_writes = 0;
 	int err = start_recovery_case(test, &root, &file);
@@ -1013,6 +1046,7 @@ static void test_recovery_case(const struct recovery_case *test)
 		     run_recovery_case(test, &root, &file, 0, count) == (ssize_t)count && disk.writes;
 	unsigned int writes = disk.writes;
 	after = disk.image;
+	vfs_close(&file);
 	vfs_umount_tree(root.mnt);
 	check_recovery(ready, test, 0, "record the successful operation and its sector writes");
 	if (!ready)
@@ -1028,6 +1062,7 @@ static void test_recovery_case(const struct recovery_case *test)
 			disk.writes && disk.writes < writes;
 		prefix_writes = disk.writes;
 		prefix = disk.image;
+		vfs_close(&file);
 		vfs_umount_tree(root.mnt);
 		check_recovery(ready, test, 0, "record the prefix committed before the indirect block");
 		if (!ready)
@@ -1054,6 +1089,7 @@ static void test_recovery_case(const struct recovery_case *test)
 		result = run_recovery_case(test, &root, &file, committed, count - committed);
 		check_recovery(result == (ssize_t)(count - committed) && matches_snapshot(&fs, &after),
 			       test, fault, "retry the unfinished operation on the same mount");
+		vfs_close(&file);
 		vfs_umount_tree(root.mnt);
 	}
 	/* 截短的第二次写入已开始归还块，其他操作在最后一次写入时发布引用。 */

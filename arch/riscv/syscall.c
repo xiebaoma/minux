@@ -14,6 +14,10 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_dup3(regs->x[10], regs->x[11], regs->x[12]);
 	case __NR_ioctl:
 		return sys_ioctl((int)regs->x[10], (unsigned int)regs->x[11], regs->x[12]);
+	case __NR_mkdirat:
+		return sys_mkdirat((int)regs->x[10], regs->x[11], (unsigned int)regs->x[12]);
+	case __NR_unlinkat:
+		return sys_unlinkat((int)regs->x[10], regs->x[11], (int)regs->x[12]);
 	case __NR_chdir:
 		return sys_chdir(regs->x[10]);
 	case __NR_fchdir:
@@ -68,6 +72,10 @@ static long dispatch_syscall(struct pt_regs *regs)
 	case __NR_wait4:
 		return sys_wait4((int)regs->x[10], regs->x[11],
 				 (int)regs->x[12], regs->x[13]);
+	case __NR_renameat2:
+		return sys_renameat2((int)regs->x[10], regs->x[11],
+				     (int)regs->x[12], regs->x[13],
+				     (unsigned int)regs->x[14]);
 #ifdef CONFIG_SELFTEST
 	case __NR_test_copy:
 		return selftest_user_copy(regs->x[10], regs->x[11], regs->x[12]);

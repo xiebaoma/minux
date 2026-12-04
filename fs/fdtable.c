@@ -27,6 +27,7 @@ void file_put(struct file *file)
 	if (__atomic_sub_fetch(&file->refs, 1, __ATOMIC_ACQ_REL) == 0) {
 		if (file->stream && file->stream->release)
 			file->stream->release(file);
+		vfs_close(file);
 		kfree(file);
 	}
 }
@@ -221,7 +222,7 @@ long sys_chdir(uintptr_t pathname)
 		return err;
 	if (!path.dentry->inode->lookup)
 		return -ENOTDIR;
-	task_current()->fs.pwd = path;
+	vfs_fs_set_pwd(&task_current()->fs, &path);
 	return 0;
 }
 
@@ -233,8 +234,69 @@ long sys_fchdir(int fd)
 		return -EBADF;
 	if (!file->inode || !file->inode->lookup || !file->path.mnt)
 		return -ENOTDIR;
-	task_current()->fs.pwd = file->path;
+	vfs_fs_set_pwd(&task_current()->fs, &file->path);
 	return 0;
+}
+
+long sys_mkdirat(int dirfd, uintptr_t pathname, unsigned int mode)
+{
+	struct path start, root;
+	char path[VFS_PATH_MAX];
+	long err = copy_string_from_user(path, pathname, sizeof(path));
+
+	if (err < 0)
+		return err == -E2BIG ? -ENAMETOOLONG : err;
+	if (!path[0])
+		return -ENOENT;
+	err = resolve_task_base(dirfd, path, &start, &root);
+	if (err)
+		return err;
+	return vfs_mkdir_path(&start, &root, path, mode);
+}
+
+long sys_unlinkat(int dirfd, uintptr_t pathname, int flags)
+{
+	struct path start, root;
+	char path[VFS_PATH_MAX];
+	long err;
+
+	if (flags & ~AT_REMOVEDIR)
+		return -EINVAL;
+	err = copy_string_from_user(path, pathname, sizeof(path));
+	if (err < 0)
+		return err == -E2BIG ? -ENAMETOOLONG : err;
+	if (!path[0])
+		return -ENOENT;
+	err = resolve_task_base(dirfd, path, &start, &root);
+	if (err)
+		return err;
+	return vfs_unlink_path(&start, &root, path, flags);
+}
+
+long sys_renameat2(int olddirfd, uintptr_t oldpath, int newdirfd, uintptr_t newpath,
+		   unsigned int flags)
+{
+	struct path old_start, new_start, root;
+	char old_name[VFS_PATH_MAX], new_name[VFS_PATH_MAX];
+	long err;
+
+	if (flags & ~RENAME_NOREPLACE)
+		return -EINVAL;
+	err = copy_string_from_user(old_name, oldpath, sizeof(old_name));
+	if (err < 0)
+		return err == -E2BIG ? -ENAMETOOLONG : err;
+	err = copy_string_from_user(new_name, newpath, sizeof(new_name));
+	if (err < 0)
+		return err == -E2BIG ? -ENAMETOOLONG : err;
+	if (!old_name[0] || !new_name[0])
+		return -ENOENT;
+	err = resolve_task_base(olddirfd, old_name, &old_start, &root);
+	if (err)
+		return err;
+	err = resolve_task_base(newdirfd, new_name, &new_start, &root);
+	if (err)
+		return err;
+	return vfs_rename_path(&old_start, old_name, &new_start, new_name, &root, flags);
 }
 
 long sys_getcwd(uintptr_t buf, size_t size)
