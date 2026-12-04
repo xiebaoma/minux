@@ -8,7 +8,8 @@ import unittest
 def plan(*options, check=True):
     # Exercise the defaults even when the parent was invoked with ARCH or TEST.
     env = os.environ.copy()
-    for name in ("ARCH", "TEST", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES"):
+    for name in ("ARCH", "TEST", "OS", "MINUX_WINDOWS_BUILD", "MAKEFLAGS", "MFLAGS",
+                 "GNUMAKEFLAGS", "MAKEOVERRIDES"):
         env.pop(name, None)
     return subprocess.run(
         [env.get("MAKE", "make"), "-Bn", "--no-print-directory", *options, "run"],
@@ -37,6 +38,15 @@ class BuildSelectionTest(unittest.TestCase):
         result = plan("ARCH=missing-arch", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unsupported ARCH 'missing-arch'", result.stderr)
+
+    def test_windows_run_uses_native_launcher(self):
+        launch = plan("OS=Windows_NT").stdout
+        self.assertIn("tools\\windows.cmd", launch)
+        self.assertNotIn("riscv64-elf-gcc", launch)
+        native = plan("OS=Windows_NT", "MINUX_WINDOWS_BUILD=1",
+                      "ARCH_BUILD_DIR=build/windows", "DISK=build/disk.ext2").stdout
+        self.assertIn("tools/mkbootdisk.py build/disk.ext2", native)
+        self.assertIn('-drive if=none,id=vd0,format=raw,file="build/disk.ext2"', native)
 
 
 if __name__ == "__main__":
