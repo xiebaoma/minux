@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -250,6 +251,145 @@ static void test_error_paths(void)
 	REQUIRE(close(reg_fd) == 0 && close(dir_fd) == 0);
 }
 
+static void test_stat_and_lseek(int writable)
+{
+	struct stat root_st, disk_st, pat_st, pat_lst, f_st, p0_st, p1_st, p2_st, tty_st;
+	char buf[32];
+	int pfd[2], pfd2[2];
+
+	errno = 333;
+	REQUIRE(stat("/", &root_st) == 0 && errno == 333);
+	REQUIRE(stat("/disk", &disk_st) == 0 && errno == 333);
+	REQUIRE(S_ISDIR(root_st.st_mode) && S_ISDIR(disk_st.st_mode));
+	REQUIRE(root_st.st_dev != disk_st.st_dev && disk_st.st_ino == 2 && disk_st.st_nlink == 5);
+
+	REQUIRE(stat("/disk/share/probe/pattern", &pat_st) == 0);
+	REQUIRE(lstat("/disk/share/probe/pattern", &pat_lst) == 0);
+	REQUIRE(!memcmp(&pat_st, &pat_lst, sizeof(pat_st)));
+	REQUIRE(S_ISREG(pat_st.st_mode) && (pat_st.st_mode & 0777) == 0644);
+	REQUIRE(pat_st.st_dev == disk_st.st_dev && pat_st.st_nlink == 1);
+	REQUIRE(pat_st.st_size == 17 * 1024 + 37 && pat_st.st_blksize == 1024 &&
+		pat_st.st_blocks == 38 && pat_st.st_mtime == 1700000000L);
+
+	int pat_fd = open("/disk/share/probe/pattern", O_RDONLY);
+	int probe_dfd = open("/disk/share/probe", O_RDONLY | O_DIRECTORY);
+	int tty_fd = open("/dev/console", O_RDONLY);
+	REQUIRE(pat_fd >= 0 && probe_dfd >= 0 && tty_fd >= 0);
+	REQUIRE(fstat(pat_fd, &f_st) == 0 && !memcmp(&pat_st, &f_st, sizeof(pat_st)));
+	REQUIRE(fstatat(probe_dfd, "pattern", &f_st, 0) == 0 &&
+		!memcmp(&pat_st, &f_st, sizeof(pat_st)));
+	REQUIRE(fstatat(pat_fd, "", &f_st, AT_EMPTY_PATH) == 0 &&
+		!memcmp(&pat_st, &f_st, sizeof(pat_st)));
+	REQUIRE(chdir("/disk") == 0 &&
+		fstatat(AT_FDCWD, "", &f_st, AT_EMPTY_PATH) == 0 &&
+		f_st.st_dev == disk_st.st_dev && f_st.st_ino == disk_st.st_ino);
+	REQUIRE(chdir("/") == 0);
+
+	REQUIRE(stat("/dev/console", &tty_st) == 0 && S_ISCHR(tty_st.st_mode));
+	REQUIRE(fstat(tty_fd, &f_st) == 0 && !memcmp(&tty_st, &f_st, sizeof(tty_st)));
+
+	REQUIRE(pipe(pfd) == 0 && pipe(pfd2) == 0);
+	REQUIRE(fstat(pfd[0], &p0_st) == 0 && fstat(pfd[1], &p1_st) == 0);
+	REQUIRE(fstat(pfd2[0], &p2_st) == 0);
+	REQUIRE(S_ISFIFO(p0_st.st_mode) && !memcmp(&p0_st, &p1_st, sizeof(p0_st)));
+	REQUIRE(p0_st.st_dev != root_st.st_dev && p0_st.st_dev != disk_st.st_dev);
+	REQUIRE(p0_st.st_ino != p2_st.st_ino && p0_st.st_nlink == 1 && p0_st.st_blksize == 4096);
+	REQUIRE(fstatat(pfd[0], "", &f_st, AT_EMPTY_PATH) == 0 &&
+		!memcmp(&p0_st, &f_st, sizeof(p0_st)));
+
+	/* stat/fstatat 与 lseek 的错误边界。 */
+	REQUIRE(stat("", &f_st) == -1 && errno == ENOENT);
+	REQUIRE(stat("/no-such", &f_st) == -1 && errno == ENOENT);
+	REQUIRE(stat("/init/", &f_st) == -1 && errno == ENOTDIR);
+	REQUIRE(fstatat(pat_fd, "sub", &f_st, 0) == -1 && errno == ENOTDIR);
+	REQUIRE(fstat(-1, &f_st) == -1 && errno == EBADF);
+	REQUIRE(fstatat(99, "pattern", &f_st, 0) == -1 && errno == EBADF);
+	REQUIRE(fstatat(99, "", &f_st, AT_EMPTY_PATH) == -1 && errno == EBADF);
+	REQUIRE(fstatat(AT_FDCWD, "/", &f_st, 0x4000) == -1 && errno == EINVAL);
+	REQUIRE(stat(NULL, &f_st) == -1 && errno == EFAULT);
+	REQUIRE(stat("/", NULL) == -1 && errno == EFAULT);
+	REQUIRE(fstat(pat_fd, NULL) == -1 && errno == EFAULT);
+
+	REQUIRE(lseek(-1, 0, SEEK_SET) == -1 && errno == EBADF);
+	REQUIRE(lseek(pfd[0], 0, SEEK_SET) == -1 && errno == ESPIPE);
+	REQUIRE(lseek(pfd[1], 0, SEEK_CUR) == -1 && errno == ESPIPE);
+	REQUIRE(lseek(tty_fd, 0, SEEK_END) == -1 && errno == ESPIPE);
+	REQUIRE(lseek(pat_fd, 0, 99) == -1 && errno == EINVAL);
+	REQUIRE(lseek(pat_fd, -1, SEEK_SET) == -1 && errno == EINVAL);
+	REQUIRE(lseek(pat_fd, -((off_t)pat_st.st_size + 1), SEEK_END) == -1 && errno == EINVAL);
+	REQUIRE(lseek(pat_fd, (-9223372036854775807L - 1), SEEK_CUR) == -1 && errno == EINVAL);
+	REQUIRE(lseek(pat_fd, 9223372036854775807L, SEEK_END) == -1 && errno == EOVERFLOW);
+
+	REQUIRE(close(pfd[0]) == 0 && close(pfd[1]) == 0);
+	REQUIRE(close(pfd2[0]) == 0 && close(pfd2[1]) == 0);
+	REQUIRE(close(pat_fd) == 0 && close(probe_dfd) == 0 && close(tty_fd) == 0);
+
+	/* lseek 空洞、fork 共享偏移以及 O_APPEND 原子追加。 */
+	int sfd = open("/tmp/seek-append", O_CREAT | O_TRUNC | O_RDWR, 0644);
+	REQUIRE(sfd >= 0 && write(sfd, "abcdef", 6) == 6);
+	REQUIRE(lseek(sfd, 0, SEEK_CUR) == 6);
+	REQUIRE(lseek(sfd, -4, SEEK_END) == 2 && read(sfd, buf, 3) == 3 && !memcmp(buf, "cde", 3));
+	REQUIRE(lseek(sfd, 10, SEEK_SET) == 10 && read(sfd, buf, 4) == 0 && lseek(sfd, 0, SEEK_CUR) == 10);
+	REQUIRE(write(sfd, "Z", 1) == 1 && lseek(sfd, 0, SEEK_SET) == 0);
+	REQUIRE(read(sfd, buf, 11) == 11 && !memcmp(buf, "abcdef\0\0\0\0Z", 11));
+
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		REQUIRE(lseek(sfd, 2, SEEK_SET) == 2);
+		_exit(0);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
+	REQUIRE(lseek(sfd, 0, SEEK_CUR) == 2);
+	REQUIRE(close(sfd) == 0);
+
+	int afd1 = open("/tmp/append-race", O_CREAT | O_TRUNC | O_RDWR | O_APPEND, 0644);
+	int afd2 = open("/tmp/append-race", O_WRONLY | O_APPEND);
+	REQUIRE(afd1 >= 0 && afd2 >= 0);
+	REQUIRE(write(afd1, "111", 3) == 3 && lseek(afd1, 0, SEEK_SET) == 0);
+	/* O_APPEND 不影响读取位置，但写操作必须跳回当前文件尾。 */
+	REQUIRE(read(afd1, buf, 2) == 2 && !memcmp(buf, "11", 2) && lseek(afd1, 0, SEEK_CUR) == 2);
+	REQUIRE(write(afd2, "222", 3) == 3);
+	REQUIRE(lseek(afd1, 0, SEEK_SET) == 0 && write(afd1, "333", 3) == 3);
+	REQUIRE(lseek(afd1, 0, SEEK_CUR) == 9);
+
+	pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		for (int i = 0; i < 8; i++)
+			REQUIRE(write(afd2, "C", 1) == 1);
+		_exit(0);
+	}
+	for (int i = 0; i < 8; i++)
+		REQUIRE(write(afd1, "P", 1) == 1);
+	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
+	REQUIRE(fstat(afd1, &f_st) == 0 && f_st.st_size == 25 && f_st.st_blocks == 1);
+	REQUIRE(lseek(afd1, 0, SEEK_SET) == 0 && read(afd1, buf, 9) == 9 &&
+		!memcmp(buf, "111222333", 9));
+	int c_cnt = 0, p_cnt = 0;
+	REQUIRE(read(afd1, buf, 16) == 16);
+	for (int i = 0; i < 16; i++) {
+		if (buf[i] == 'C')
+			c_cnt++;
+		else if (buf[i] == 'P')
+			p_cnt++;
+	}
+	REQUIRE(c_cnt == 8 && p_cnt == 8);
+	REQUIRE(close(afd1) == 0 && close(afd2) == 0);
+
+	if (writable) {
+		int efd = open("/disk/share/probe/ext2-append", O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0644);
+		REQUIRE(efd >= 0 && fstat(efd, &f_st) == 0 && f_st.st_size == 0 && f_st.st_blocks == 0);
+		REQUIRE(write(efd, "alpha", 5) == 5);
+		REQUIRE(fstat(efd, &f_st) == 0 && f_st.st_size == 5 && f_st.st_blocks == 2);
+		REQUIRE(lseek(efd, 0, SEEK_SET) == 0 && write(efd, "-beta", 5) == 5);
+		REQUIRE(lseek(efd, 0, SEEK_SET) == 0 && read(efd, buf, 16) == 10 &&
+			!memcmp(buf, "alpha-beta", 10));
+		REQUIRE(close(efd) == 0);
+	}
+}
+
 static void test_ext2_create(void)
 {
 	char buf[16];
@@ -342,6 +482,7 @@ static void test_execvp_and_shell(int writable)
 		"ls /disk/share/probe\n"
 		"cat /disk/share/probe/shell-out\n"
 		"echo short > /disk/share/probe/shell-out\n"
+		"echo appended>> /disk/share/probe/shell-out\n"
 		"cat /disk/share/probe/shell-out\n";
 	static const char expected[] =
 		"/disk/bin\n"
@@ -381,14 +522,14 @@ static void test_execvp_and_shell(int writable)
 	}
 	REQUIRE(waitpid(pid, &status, 0) == pid && status == 0);
 
-	char actual[256];
+	char actual[512];
 	int ofd = open("/tmp/dirs-sh.out", O_RDONLY);
 	REQUIRE(ofd >= 0);
 	ssize_t n = read(ofd, actual, sizeof(actual));
 	REQUIRE(n >= (ssize_t)(sizeof(expected) - 1) && n < (ssize_t)sizeof(actual));
 	REQUIRE(!memcmp(actual, expected, sizeof(expected) - 1));
 	if (writable) {
-		static const char contents[] = "longer contents\nshort\n";
+		static const char contents[] = "longer contents\nshort\nappended\n";
 		size_t size = sizeof(contents) - 1;
 
 		REQUIRE((size_t)n >= sizeof(expected) - 1 + size);
@@ -412,6 +553,7 @@ int main(int argc, char **argv)
 	test_relative_open_openat_and_execve();
 	test_batched_getdents_and_shared_cursor();
 	test_error_paths();
+	test_stat_and_lseek(writable);
 	if (writable) {
 		test_ext2_create();
 		test_ext2_truncate();

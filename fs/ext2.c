@@ -51,7 +51,8 @@ enum ext2_group_offset {
 };
 
 enum ext2_inode_offset {
-	I_MODE = 0, I_SIZE = 4, I_DTIME = 20, I_LINKS = 26, I_BLOCKS = 28, I_FLAGS = 32,
+	I_MODE = 0, I_SIZE = 4, I_ATIME = 8, I_CTIME = 12, I_MTIME = 16,
+	I_DTIME = 20, I_LINKS = 26, I_BLOCKS = 28, I_FLAGS = 32,
 	I_BLOCK = 40, I_FILE_ACL = 104, I_SIZE_HIGH = 108,
 };
 
@@ -66,7 +67,7 @@ struct ext2_node {
 	struct ext2_fs *fs;
 	struct ext2_node *next;
 	u64 inode_pos;
-	u32 ino, block[EXT2_DIRECT_BLOCKS + 1];
+	u32 ino, blocks, atime, mtime, ctime, block[EXT2_DIRECT_BLOCKS + 1];
 };
 
 /* 磁盘字段允许非对齐，统一按小端解码。 */
@@ -355,14 +356,31 @@ static ssize_t ext2_write(struct inode *inode, size_t offset, const void *buf, s
 static int ext2_truncate(struct inode *inode);
 static int ext2_create(struct inode *parent, const char *name, size_t len, struct inode **out);
 
+static void ext2_getattr(const struct inode *inode, struct minux_stat *out)
+{
+	const struct ext2_node *node = container_of(inode, struct ext2_node, inode);
+
+	out->st_blksize = (int)node->fs->block_size;
+	out->st_blocks = node->blocks;
+	out->st_atime = node->atime;
+	out->st_mtime = node->mtime;
+	out->st_ctime = node->ctime;
+}
+
 static void cache_inode(struct ext2_fs *fs, struct ext2_node *node, u32 ino, u64 pos, const u8 *raw)
 {
 	node->ino = ino;
 	node->fs = fs;
 	node->inode_pos = pos;
+	node->blocks = get32(raw + I_BLOCKS);
+	node->atime = get32(raw + I_ATIME);
+	node->mtime = get32(raw + I_MTIME);
+	node->ctime = get32(raw + I_CTIME);
 	node->inode.ino = ino;
 	node->inode.mode = get16(raw + I_MODE);
+	node->inode.nlink = get16(raw + I_LINKS);
 	node->inode.size = get32(raw + I_SIZE);
+	node->inode.getattr = ext2_getattr;
 	if ((node->inode.mode & TYPE_MASK) == TYPE_DIR) {
 		node->inode.lookup = ext2_lookup;
 		node->inode.iterate = ext2_iterate;
@@ -741,6 +759,7 @@ static int update_file_inode(struct ext2_node *node, size_t end, u32 slot,
 	}
 	if (pointer)
 		node->block[slot] = pointer;
+	node->blocks = get32(raw + I_BLOCKS);
 	node->inode.size = size;
 	return 0;
 }
@@ -1106,6 +1125,7 @@ static int ext2_truncate(struct inode *inode)
 		}
 	}
 	memset(node->block, 0, sizeof(node->block));
+	node->blocks = 0;
 	inode->size = 0;
 	return err;
 }

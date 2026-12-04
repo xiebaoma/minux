@@ -5,6 +5,7 @@
 
 struct redirect {
 	int target;
+	int append;
 	char *path;
 };
 

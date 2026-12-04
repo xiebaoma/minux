@@ -203,6 +203,34 @@ static void test_path_objects(void)
 			    &reg_file) == -EINVAL &&
 	      vfs_open_path(&vfs_root, &vfs_root, "/tmp/no-dir", O_RDONLY, &reg_file) == -ENOENT,
 	      "vfs: open directories read-only and enforce O_DIRECTORY and EISDIR");
+
+	struct minux_stat root_st, disk_st, bin_st, pat_st, pat_fst, tty_st;
+	struct path tty_path;
+	struct file pat_file, tty_file;
+	vfs_stat_path(&vfs_root, &root_st);
+	vfs_stat_path(&disk, &disk_st);
+	vfs_stat_path(&disk_bin, &bin_st);
+	vfs_stat_path(&pattern, &pat_st);
+	check(root_st.st_dev > VFS_PIPE_DEV && disk_st.st_dev > VFS_PIPE_DEV &&
+	      root_st.st_dev != disk_st.st_dev && disk_st.st_dev == bin_st.st_dev &&
+	      S_ISDIR(root_st.st_mode) && root_st.st_nlink >= 6 &&
+	      S_ISDIR(disk_st.st_mode) && disk_st.st_ino == 2 && disk_st.st_nlink == 5 &&
+	      S_ISDIR(bin_st.st_mode) && bin_st.st_nlink == 2 && bin_st.st_blksize == 1024,
+	      "stat: report distinct mount devices and directory link counts across ramfs and ext2");
+	check(!vfs_open_path(&vfs_root, &vfs_root, "/disk/share/probe/pattern", O_RDONLY, &pat_file) &&
+	      !vfs_stat_file(&pat_file, &pat_fst) &&
+	      pat_st.st_dev == disk_st.st_dev && pat_st.st_ino == pattern_inode->ino &&
+	      S_ISREG(pat_st.st_mode) && pat_st.st_nlink == 1 &&
+	      pat_st.st_size == 17 * 1024 + 37 && pat_st.st_blksize == 1024 &&
+	      pat_st.st_blocks == 38 && pat_st.st_mtime == 1700000000L &&
+	      !memcmp(&pat_st, &pat_fst, sizeof(pat_st)),
+	      "stat: match path and open-file metadata including ext2 blocks and timestamps");
+	check(!path_walk(&vfs_root, &vfs_root, "/dev/console", 0, &tty_path) &&
+	      !vfs_open_path(&vfs_root, &vfs_root, "/dev/console", O_RDWR, &tty_file) &&
+	      (vfs_stat_path(&tty_path, &tty_st), S_ISCHR(tty_st.st_mode)) &&
+	      tty_st.st_dev == root_st.st_dev && tty_st.st_nlink == 1 &&
+	      tty_st.st_size == 0 && tty_st.st_blocks == 0,
+	      "stat: report character device mode and mount device for /dev/console");
 }
 
 void test_rootfs(void)
@@ -316,11 +344,20 @@ static void test_writable_tree(struct inode *root)
 	err = vfs_open_flags(root, name, O_RDWR | O_CREAT | O_EXCL, &other);
 	check(!err, "open: exclusively create a regular file");
 	if (!err) {
+		size_t pos = 0;
+		struct minux_stat st;
+
 		name[3] = 'X';
 		check(!vfs_open(root, "/d/new", &reader) && !reader.inode->size &&
 		      vfs_write_at(&other, 0, "n", 1) == 1 &&
 		      vfs_read_at(&reader, 0, buf, 1) == 1 && buf[0] == 'n',
 		      "ramfs: created inode owns its name and remains visible across opens");
+		check(!vfs_open_flags(root, "/d/new", O_RDWR | O_APPEND, &writer) &&
+		      vfs_file_write(&writer, &pos, "ext", 3) == 3 && pos == 4 &&
+		      vfs_inode_size(writer.inode) == 4 && !vfs_stat_file(&writer, &st) &&
+		      st.st_size == 4 && st.st_blocks == 1 &&
+		      vfs_read_at(&reader, 0, buf, 4) == 4 && !memcmp(buf, "next", 4),
+		      "vfs: O_APPEND writes at current EOF and updates size and stat blocks");
 	}
 
 	struct path priv_root;

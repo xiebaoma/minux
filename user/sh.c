@@ -103,7 +103,9 @@ static int apply_redirects(const struct command *cmd, int keep_fds)
 {
 	for (size_t i = 0; i < cmd->nredirects; i++) {
 		const struct redirect *r = &cmd->redirects[i];
-		int flags = r->target == STDIN_FILENO ? O_RDONLY : O_WRONLY | O_CREAT | O_TRUNC;
+		int flags = r->target == STDIN_FILENO
+			? O_RDONLY
+			: O_WRONLY | O_CREAT | (r->append ? O_APPEND : O_TRUNC);
 		int fd = open(r->path, flags, 0666);
 
 		if (fd < 0) {

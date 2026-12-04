@@ -8,9 +8,16 @@
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
 
+#ifndef SEEK_SET
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+#endif
+
 extern char **environ;
 
 /* 失败时返回 -1（getcwd 返回 NULL，isatty 返回 0）并设置 errno；成功时不修改 errno。 */
+off_t lseek(int fd, off_t offset, int whence);
 ssize_t read(int fd, void *buf, size_t count);
 ssize_t write(int fd, const void *buf, size_t count);
 /* 完整写出 count 字节返回 0；短写后续写，EINTR 时重试。 */

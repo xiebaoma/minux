@@ -10,10 +10,13 @@
 
 struct pipe {
 	struct wait_queue readers, writers;
+	u64 ino;
 	bool read_open, write_open;
 	size_t head, used;
 	u8 data[PIPE_BUF];
 };
+
+static u64 next_pipe_ino;
 
 struct pipe_write_wait {
 	struct pipe *pipe;
@@ -123,8 +126,21 @@ static void pipe_release(struct file *file)
 	arch_local_irq_restore(irq);
 }
 
+static void pipe_stat(struct file *file, struct minux_stat *out)
+{
+	const struct pipe *p = file->private_data;
+
+	*out = (struct minux_stat){
+		.st_dev = VFS_PIPE_DEV,
+		.st_ino = p->ino,
+		.st_mode = S_IFIFO | 0600,
+		.st_nlink = 1,
+		.st_blksize = PIPE_BUF,
+	};
+}
+
 static const struct stream_operations pipe_ops = {
-	.read = pipe_read, .write = pipe_write, .release = pipe_release,
+	.read = pipe_read, .write = pipe_write, .stat = pipe_stat, .release = pipe_release,
 };
 
 long sys_pipe2(uintptr_t pipefd, int flags)
@@ -151,6 +167,7 @@ long sys_pipe2(uintptr_t pipefd, int flags)
 	}
 	init_wait_queue(&p->readers);
 	init_wait_queue(&p->writers);
+	p->ino = __atomic_add_fetch(&next_pipe_ino, 1, __ATOMIC_RELAXED);
 	p->read_open = p->write_open = true;
 	*reader = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1, .access = O_RDONLY };
 	*writer = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1, .access = O_WRONLY };

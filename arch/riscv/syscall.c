@@ -24,10 +24,18 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_pipe2(regs->x[10], regs->x[11]);
 	case __NR_getdents64:
 		return sys_getdents64(regs->x[10], regs->x[11], regs->x[12]);
+	case __NR_lseek:
+		return sys_lseek((int)regs->x[10], (ssize_t)regs->x[11],
+				 (unsigned int)regs->x[12]);
 	case __NR_read:
 		return sys_read(regs->x[10], regs->x[11], regs->x[12]);
 	case __NR_write:
 		return sys_write(regs->x[10], regs->x[11], regs->x[12]);
+	case __NR_newfstatat:
+		return sys_newfstatat((int)regs->x[10], regs->x[11],
+				      regs->x[12], (int)regs->x[13]);
+	case __NR_fstat:
+		return sys_fstat((int)regs->x[10], regs->x[11]);
 	case __NR_close:
 		return sys_close(regs->x[10]);
 	case __NR_exit:
