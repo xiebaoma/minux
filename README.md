@@ -32,9 +32,20 @@ cat /disk/note
 
 重启时使用同一张镜像即可再次读取写入的内容。用 `make run DISK=/path/to/data.ext2` 可以指定已有的数据盘镜像。
 
+从 v2.4 起，可以用 `cksum` 查看文件或标准输入的 CRC 校验值和字节数。
+
+```sh
+cksum /disk/note
+cat /disk/note | cksum
+```
+
+如果 `/disk/note` 由上面的 `echo minux` 命令写入，两条命令都输出 `681398194 6`。第一条还会在行尾输出文件名。
+
 ## 回归测试
 
 `make test` 运行双盘内核自测、块层和串口回归，再用同一张临时镜像完成写入、关机、重启读回和宿主机 `e2fsck -fn` 验收。[v2.3 验收记录](docs/FS.md#v23-发布回归)
+
+串口回归用宿主机的 `cksum` 核对 Minux 读取磁盘文件和管道时输出的校验值与字节数，并检查空文件和多个文件中有一个打不开的情况。[v2.4 验收记录](docs/FS.md#v24-发布回归)
 
 测试按盘显示各套件通过数，失败时展开断言，串口超时时显示最后收到的输出。用 `make test V=1` 可查看完整构建和串口日志，`make test-ext2-persistence` 可单独运行重启验收。
 

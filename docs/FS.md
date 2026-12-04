@@ -7,7 +7,7 @@
 | 路径 | 来源和用途 |
 |---|---|
 | `/init` | initramfs 中的 ELF，由内核启动 |
-| `/bin` | initramfs 中的命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`） |
+| `/bin` | initramfs 中的命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`、`cksum`） |
 | `/tmp` | 可写 ramfs，保存本次启动创建的文件 |
 | `/dev/console` | 串口 TTY，连接初始进程的标准输入、输出和错误 |
 | `/disk/bin/child` | ext2 中的 ELF，可由 `/init` 或交互式 shell 执行 |
@@ -51,6 +51,10 @@ shell 逐段创建数据管道。父进程在两次 `fork` 之间只保留下一
 脚本模式下，各段继承调用者的进程组。脚本在 EOF 返回最后一条有效命令的状态，空脚本返回 0。管道状态取自末段，末段被信号终止时返回 `128 + 信号号`。父进程建管或派生失败时，关闭剩余端点，终止并回收已经启动的子进程，该行返回 1。
 
 libc 的 `write_all` 在短写后继续写出剩余字节，遇到 `EINTR` 时重试，完整写出时返回 0。`wc -l` 分块读取标准输入，统计换行符，并将十进制计数和换行写到标准输出。读写失败时返回 1。
+
+v2.4 将 suckless sbase 0.1 的 `cksum` 静态链接到正式和测试镜像。命令分块读取指定文件或标准输入，输出 CRC 和字节数。指定文件时，输出行还包含文件名。遇到打不开的文件会报错，继续处理其余文件并在结束时返回 1。[上游版本、校验值与许可证](../user/third_party/sbase/README.md)
+
+Minux libc 的 `stdout` 和 `stderr` 是无缓冲流，复用 `write_all` 完成输出。格式化支持 `%u`（含 `PRIu32`）、`%zu`、`%s` 和 `%%`。写失败后，流保留错误标记，供上游 `fshut` 在结束前检查并返回非零状态。[libc 标准流实现](../user/libc/stdio.c)
 
 ## 串口按行输入与前台进程组
 
@@ -107,3 +111,16 @@ v2.2 的扇区回归逐字节比较工作盘与模板的整个 ext2 卷，并核
 每张盘的内存块设备和 virtio-mmio 套件各通过 29/29 项检查，ext2 写入故障回归通过 217/217 项。用户态测试通过 shell 重定向在可写副本上创建文件并覆盖成更短的内容。[块设备自测](../tests/test_block.c) · [ext2 故障回归](../tests/test_ext2_alloc.c) · [目录用户态测试](../tests/user/dirs.c)
 
 持久化副本的写入轮通过 5/5 项检查，重启读回轮通过 3/3 项检查。重启后 `persist-kept` 的 12,325 B 和 `persist-cut` 的 6 B 均逐字节匹配。两轮 QEMU 正常退出，宿主机 `e2fsck -fn` 返回 0。[持久化自测](../tests/test_ext2_persistence.c) · [宿主机验收](../tools/test_ext2_persistence.py)
+
+### v2.4 发布回归
+
+2026-12-04 从独立构建目录运行 `make test`，架构检查、双盘回归和同镜像重启验收全部通过。[测试入口](../Makefile#L95)
+
+| 测试盘模板 | 内核自测 | `/init` 回收的磁盘子程序退出码 | 串口 `cksum` 回归 |
+|---|---:|---:|---|
+| `build/test/disk.ext2` | 28 组，993/993 通过 | 42 | 通过 |
+| `build/test/disk-alt.ext2` | 28 组，993/993 通过 | 73 | 通过 |
+
+两张盘都用 `cksum /disk/share/probe/pattern` 和 `cat /disk/share/probe/pattern | cksum` 校验同一份二进制样本，均得到与宿主机一致的 `225307667 17445`。空文件得到 `4294967295 0`。第一个文件不存在时，命令报告错误，仍输出第二个文件的校验结果，最后以状态 1 退出。故障注入还覆盖了短写、`EINTR` 和写错误后的退出状态。[串口回归脚本](../tests/test_uart_irq.py) · [写故障注入](../tests/user/cksum.c)
+
+ext2 持久化写入通过 5/5 项检查，重启读回通过 3/3 项检查，宿主机 `e2fsck -fn` 返回 0。[重启测试脚本](../tools/test_ext2_persistence.py)
