@@ -19,7 +19,7 @@
 
 ## 复现
 
-安装 [构建依赖](../README.md#构建依赖) 后，在宿主机执行：
+安装 [构建依赖](BUILD.md#构建依赖) 后，在宿主机执行：
 
 ```sh
 git clone --branch v2.0 https://github.com/xiebaoma/minux.git
