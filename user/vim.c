@@ -9,6 +9,7 @@
 #define TEXT_ROWS 23
 #define SCREEN_ROWS 24
 #define DEFAULT_COLS 80
+#define TAB_WIDTH 8
 #define MAX_COLS 160
 #define COMMAND_SIZE 64
 #define STATUS_SIZE 192
@@ -83,9 +84,41 @@ static size_t line_end(size_t pos)
 	return pos;
 }
 
+static size_t next_visual_col(size_t col, unsigned char ch)
+{
+	if (ch == '\t')
+		return col + TAB_WIDTH - col % TAB_WIDTH;
+	return col + 1;
+}
+
+static size_t visual_col(size_t start, size_t end)
+{
+	size_t col = 0;
+
+	for (size_t pos = start; pos < end; pos++)
+		col = next_visual_col(col, editor.data[pos]);
+	return col;
+}
+
+static size_t position_at_visual_col(size_t start, size_t end, size_t target)
+{
+	size_t pos = start;
+	size_t col = 0;
+
+	while (pos < end && col < target) {
+		size_t next = next_visual_col(col, editor.data[pos]);
+
+		if (next > target)
+			break;
+		col = next;
+		pos++;
+	}
+	return pos;
+}
+
 static size_t current_col(void)
 {
-	return editor.cur - line_start(editor.cur);
+	return visual_col(line_start(editor.cur), editor.cur);
 }
 
 static size_t line_offset(size_t target)
@@ -132,10 +165,9 @@ static void move_up(void)
 		return;
 	size_t previous_end = start - 1;
 	size_t previous_start = line_start(previous_end);
-	size_t previous_len = previous_end - previous_start;
-	size_t col = editor.preferred_col < previous_len
-		? editor.preferred_col : previous_len;
-	editor.cur = previous_start + col;
+
+	editor.cur = position_at_visual_col(previous_start, previous_end,
+		editor.preferred_col);
 }
 
 static void move_down(void)
@@ -146,10 +178,9 @@ static void move_down(void)
 		return;
 	size_t next_start = end + 1;
 	size_t next_end = line_end(next_start);
-	size_t next_len = next_end - next_start;
-	size_t col = editor.preferred_col < next_len
-		? editor.preferred_col : next_len;
-	editor.cur = next_start + col;
+
+	editor.cur = position_at_visual_col(next_start, next_end,
+		editor.preferred_col);
 }
 
 static int reserve(size_t needed)
@@ -324,18 +355,25 @@ static int render(void)
 			continue;
 		}
 		size_t end = line_end(pos);
-		size_t line_len = end - pos;
 		char display[MAX_COLS];
 		size_t used = 0;
+		size_t col = 0;
 
-		for (size_t col = editor.left; col < line_len && used < editor.cols; col++) {
-			unsigned char ch = editor.data[pos + col];
+		for (size_t p = pos; p < end && used < editor.cols; p++) {
+			unsigned char ch = editor.data[p];
+			unsigned char shown = ch;
+			size_t width = 1;
 
-			if (ch == '\t')
-				ch = ' ';
-			else if (ch < 32 || ch == 127)
-				ch = '?';
-			display[used++] = ch;
+			if (ch == '\t') {
+				shown = ' ';
+				width = TAB_WIDTH - col % TAB_WIDTH;
+			} else if (ch < 32 || ch == 127) {
+				shown = '?';
+			}
+			for (size_t i = 0; i < width && used < editor.cols; i++, col++) {
+				if (col >= editor.left)
+					display[used++] = shown;
+			}
 		}
 		if (used && emit(display, used))
 			return -1;
@@ -453,7 +491,7 @@ static void handle_key(char ch, int *quit)
 		backspace();
 	else if (ch == '\r' || ch == '\n')
 		insert_byte('\n');
-	else if (ch >= 32 && ch != 127)
+	else if (ch == '\t' || (ch >= 32 && ch != 127))
 		insert_byte(ch);
 }
 
