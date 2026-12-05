@@ -22,6 +22,8 @@ static u8 input[TTY_BUF_SIZE];
 static size_t head, committed, cursor, tail;
 static enum { KEY_PLAIN, KEY_ESC, KEY_ARROW, KEY_SKIP_CSI } key_state;
 static int tty_fg_pgrp;
+static unsigned int tty_mode = MINUX_TTY_CANONICAL;
+static int raw_owner_pid;
 static struct wait_queue readers = { .tasks = LIST_HEAD_INIT(readers.tasks) };
 
 void tty_set_fg_pgrp(int pgid)
@@ -133,13 +135,48 @@ static bool handle_cursor_key(u8 ch)
 	return false;
 }
 
+/* 调用者已经关闭本地中断，模式切换和任务退出都丢弃未消费的输入。 */
+static void reset_input_locked(void)
+{
+	head = committed = cursor = tail = 0;
+	key_state = KEY_PLAIN;
+}
+
+void tty_task_exit(struct task_struct *task)
+{
+	unsigned long irq = arch_local_irq_save();
+
+	if (task->pid > 0 && raw_owner_pid == task->pid) {
+		tty_mode = MINUX_TTY_CANONICAL;
+		raw_owner_pid = 0;
+		reset_input_locked();
+		early_console_write("\033[0m\033[?25h\033[?1049l", 18);
+		wake_up_all(&readers);
+	}
+	arch_local_irq_restore(irq);
+}
+
 void tty_receive_char(u8 ch)
 {
+	if (tty_mode == MINUX_TTY_RAW) {
+		if (ch == TTY_INTR) {
+			reset_input_locked();
+			if (tty_fg_pgrp > 0)
+				signal_send_pgid(tty_fg_pgrp, SIGINT);
+			return;
+		}
+		if (tail - head >= TTY_BUF_SIZE)
+			return;
+		input[tail++ % TTY_BUF_SIZE] = ch;
+		committed = cursor = tail;
+		wake_up_all(&readers);
+		return;
+	}
 	if (handle_cursor_key(ch))
 		return;
 	if (ch == TTY_INTR) {
 		echo_range(cursor, tail);
-		head = committed = cursor = tail = 0;
+		reset_input_locked();
 		early_console_write("^C\n", 3);
 		if (tty_fg_pgrp > 0)
 			signal_send_pgid(tty_fg_pgrp, SIGINT);
@@ -213,14 +250,14 @@ static ssize_t console_read(struct file *file, uintptr_t addr, size_t count)
 	}
 	while (head + n != committed) {
 		u8 ch = input[(head + n) % TTY_BUF_SIZE];
-		if (ch == TTY_EOF) {
+		if (tty_mode != MINUX_TTY_RAW && ch == TTY_EOF) {
 			eof = true;
 			break;
 		}
 		if (n == count)
 			break;
 		line[n++] = ch;
-		if (ch == '\n')
+		if (tty_mode != MINUX_TTY_RAW && ch == '\n')
 			break;
 	}
 	size_t copied = n - copy_to_user(addr, line, n);
@@ -274,6 +311,36 @@ static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 		tty_fg_pgrp = pgrp;
 		arch_local_irq_restore(irq);
 		return 0;
+	case TIOCGMODE: {
+		unsigned long irq = arch_local_irq_save();
+		unsigned int mode = tty_mode;
+
+		arch_local_irq_restore(irq);
+		return copy_to_user_exact(arg, &mode, sizeof(mode));
+	}
+	case TIOCSMODE: {
+		unsigned int mode;
+		int pid = task_current()->pid;
+		int err = 0;
+
+		if (copy_from_user(&mode, arg, sizeof(mode)))
+			return -EFAULT;
+		if (mode != MINUX_TTY_CANONICAL && mode != MINUX_TTY_RAW)
+			return -EINVAL;
+		unsigned long irq = arch_local_irq_save();
+		if (mode == MINUX_TTY_RAW && pid <= 0) {
+			err = -EPERM;
+		} else if (raw_owner_pid && raw_owner_pid != pid) {
+			err = -EBUSY;
+		} else {
+			tty_mode = mode;
+			raw_owner_pid = mode == MINUX_TTY_RAW ? pid : 0;
+			reset_input_locked();
+			wake_up_all(&readers);
+		}
+		arch_local_irq_restore(irq);
+		return err;
+	}
 	case TIOCGWINSZ: {
 		/* 串口没有真实的窗口尺寸，报告传统的 80×24 供工具排版。 */
 		struct winsize size = {
