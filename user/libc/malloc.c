@@ -149,6 +149,22 @@ void *malloc(size_t size)
 	return b + 1;
 }
 
+void *calloc(size_t nmemb, size_t size)
+{
+	if (!nmemb || !size)
+		return NULL;
+	if (nmemb > (size_t)-1 / size) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	size_t total = nmemb * size;
+	void *ptr = malloc(total);
+
+	if (ptr)
+		memset(ptr, 0, total);
+	return ptr;
+}
+
 void free(void *ptr)
 {
 	struct block *b;

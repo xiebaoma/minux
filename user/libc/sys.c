@@ -67,9 +67,30 @@ int close(int fd)
 	return __syscall_ret(__syscall1(__NR_close, fd));
 }
 
+int dup2(int oldfd, int newfd)
+{
+	if (oldfd == newfd) {
+		struct stat st;
+
+		return fstat(oldfd, &st) < 0 ? -1 : newfd;
+	}
+	return dup3(oldfd, newfd, 0);
+}
+
 int dup3(int oldfd, int newfd, int flags)
 {
 	return __syscall_ret(__syscall3(__NR_dup3, oldfd, newfd, flags));
+}
+
+int access(const char *path, int mode)
+{
+	struct stat st;
+
+	if (mode & ~(F_OK | R_OK | W_OK | X_OK)) {
+		errno = EINVAL;
+		return -1;
+	}
+	return stat(path, &st);
 }
 
 int ioctl(int fd, unsigned long request, ...)
@@ -140,6 +161,37 @@ int mkdir(const char *path, mode_t mode)
 	return mkdirat(AT_FDCWD, path, mode);
 }
 
+static mode_t process_umask = 0022;
+
+mode_t umask(mode_t mask)
+{
+	mode_t prev = process_umask;
+
+	process_umask = mask & 0777U;
+	return prev;
+}
+
+int fchmodat(int dirfd, const char *path, mode_t mode, int flags)
+{
+	struct stat st;
+
+	(void)mode;
+	return fstatat(dirfd, path, &st, flags);
+}
+
+int chmod(const char *path, mode_t mode)
+{
+	return fchmodat(AT_FDCWD, path, mode, 0);
+}
+
+int fchmod(int fd, mode_t mode)
+{
+	struct stat st;
+
+	(void)mode;
+	return fstat(fd, &st);
+}
+
 int unlinkat(int dirfd, const char *path, int flags)
 {
 	return __syscall_ret(__syscall3(__NR_unlinkat, dirfd, (long)path, flags));
@@ -192,6 +244,26 @@ pid_t fork(void)
 pid_t getpid(void)
 {
 	return __syscall0(__NR_getpid);
+}
+
+uid_t getuid(void)
+{
+	return 0;
+}
+
+uid_t geteuid(void)
+{
+	return 0;
+}
+
+gid_t getgid(void)
+{
+	return 0;
+}
+
+gid_t getegid(void)
+{
+	return 0;
 }
 
 int setpgid(pid_t pid, pid_t pgid)

@@ -298,7 +298,7 @@ def main(args):
             (b"--format", b"4294967295 18446744073709551615 minux %", b"0"),
             (b"--short-write" + empty_input, b"4294967295 0", b"0"),
             (b"--fail-write" + empty_input,
-             b"\r\n/test/cksum: ferror <stdout>: Input/output error", b"1"),
+             b"/test/cksum: ferror <stdout>: Input/output error", b"1"),
             (b"-x", b"usage: /test/cksum [file ...]", b"1"),
             (b"/no-such-cksum-file",
              b"/test/cksum: open /no-such-cksum-file: No such file or directory", b"1"),

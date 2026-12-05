@@ -131,7 +131,7 @@ ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) bin/cksum disk/bin/child
 ROOT_DIRS := bin tmp dev disk disk/bin
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
-ROOT_FILES += test/cksum
+ROOT_FILES += test/cksum test/libc
 ROOT_DIRS += test
 endif
 
@@ -151,11 +151,12 @@ USER_OBJS := $(addprefix $(BUILD)/user/,$(addsuffix .o,$(USER_COMMANDS)))
 USER_OBJS += $(BUILD)/user/sh_parse.o
 USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o \
                        $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o \
-                       $(BUILD)/tests/user/cksum.o
+                       $(BUILD)/tests/user/cksum.o $(BUILD)/tests/user/libc.o
 SBASE_DIR := user/third_party/sbase
 SBASE_CKSUM_OBJS := $(addprefix $(BUILD)/$(SBASE_DIR)/,cksum.o libutil/eprintf.o libutil/fshut.o)
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
-             $(USER_LIBDIR)/string.o $(USER_LIBDIR)/malloc.o \
+             $(USER_LIBDIR)/ctype.o $(USER_LIBDIR)/string.o $(USER_LIBDIR)/stdlib.o \
+             $(USER_LIBDIR)/libgen.o $(USER_LIBDIR)/regex.o $(USER_LIBDIR)/malloc.o \
              $(USER_LIBDIR)/env.o $(USER_LIBDIR)/dirent.o \
              $(USER_LIBDIR)/signal.o $(USER_LIBDIR)/write_all.o \
              $(USER_LIBDIR)/stdio.o $(USER_LIBDIR)/exit.o
@@ -186,7 +187,7 @@ $(ROOTDIR)/bin/cksum: $(USER_CRT) $(SBASE_CKSUM_OBJS) $(USER_LIBDIR)/libc.a $(US
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
-$(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+$(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals $(ROOTDIR)/test/libc: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
