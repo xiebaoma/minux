@@ -1,7 +1,7 @@
 #ifndef MINUX_USER_SYS_QUEUE_H
 #define MINUX_USER_SYS_QUEUE_H
 
-/* BSD 风格侵入式链表宏（供 sbase 等 POSIX 工具使用）。 */
+/* BSD 风格侵入式链表宏（供用户态 POSIX 工具使用）。 */
 
 #define SLIST_HEAD(name, type) \
 	struct name { \

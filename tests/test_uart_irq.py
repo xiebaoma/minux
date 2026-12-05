@@ -338,6 +338,20 @@ def main(args):
         if b"\r\na|b<c>d  ab cd\r\n" not in readback:
             raise RuntimeError("quoted pipeline output changed or shell failed to recover")
 
+        command_output(b"mkdir -p /tmp/tooltest/sub")
+        command_output(b"echo alpha | tee /tmp/tooltest/log")
+        command_output(b"echo beta-2 >> /tmp/tooltest/log")
+        command_output(b"echo gamma-3 >> /tmp/tooltest/log")
+        command_output(b"cp /tmp/tooltest/log /tmp/tooltest/sub/copy")
+        command_output(b"mv /tmp/tooltest/sub/copy /tmp/tooltest/sub/moved")
+        pipe_out = command_output(b"grep -E '[0-9]' /tmp/tooltest/sub/moved | head -n 1")
+        if b"\r\nbeta-2\r\n" not in pipe_out:
+            raise RuntimeError(f"unexpected grep | head output: {pipe_out!r}")
+        tail_out = command_output(b"tail -n 1 /tmp/tooltest/sub/moved")
+        if b"\r\ngamma-3\r\n" not in tail_out:
+            raise RuntimeError(f"unexpected tail output: {tail_out!r}")
+        command_output(b"rm -rf /tmp/tooltest")
+
         recovery = command_output(b"/test/commands pipeline-recovery")
         probe = re.search(rb"user task (\d+): exec /test/commands\r\n", recovery)
         if not probe or b"user task " + probe[1] + b": exit 0\r\n" not in recovery:
