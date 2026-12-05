@@ -250,11 +250,13 @@ def main(args):
 
         # New file: arrows are parsed by vim, erase/Enter edit data, and :w writes exact bytes.
         screen = open_vim(b"/tmp/vim-test", b"[New File]")
-        send(b"iabc\x1b[D\x7f\rB\x1b[A\x1b[B\x1b[C\x1b[D\x1b:w\r")
-        written = wait_for(b"4 bytes written", screen)
+        send(b"iabc\x1b[D\x7f\rB\t\x1b[A\x1b[B\x1b[C\x1b[D\x1b:w\r")
+        written = wait_for(b"5 bytes written", screen)
+        if b"B       c" not in output[screen:written]:
+            raise RuntimeError("vim did not expand a tab to the next 8-column tab stop")
         send(b":q\r")
         wait_vim_exit(written)
-        vim_cksum = host_cksum(b"a\nBc") + b" /tmp/vim-test"
+        vim_cksum = host_cksum(b"a\nB\tc") + b" /tmp/vim-test"
         if vim_cksum not in command_output(b"cksum /tmp/vim-test"):
             raise RuntimeError("vim did not save the exact edited bytes")
 
@@ -273,7 +275,7 @@ def main(args):
         screen = open_vim(b"/tmp/vim-test", b"\x1b[1;1H\x1b[2Ka")
         send(b"iZ\x1b:wq\r")
         wait_vim_exit(screen)
-        vim_cksum = host_cksum(b"Za\nBc") + b" /tmp/vim-test"
+        vim_cksum = host_cksum(b"Za\nB\tc") + b" /tmp/vim-test"
         if vim_cksum not in command_output(b"cksum /tmp/vim-test"):
             raise RuntimeError("vim :wq did not update an existing file")
 
