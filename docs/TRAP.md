@@ -18,10 +18,10 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。
 
-| v3.0 支持范围 | 系统调用（RV64 编号） | 参数和行为 |
+| v3.1 支持范围（30 个） | 系统调用（RV64 编号） | 参数和行为 |
 |---|---|---|
-| 路径与目录 | `getcwd`（17）、`chdir`（49）、`fchdir`（50）、`openat`（56）、`getdents64`（61） | 相对路径按工作目录或目录 fd 解析，目录可分批枚举。[VFS 路径与目录](FS.md#vfs-路径工作目录与目录枚举) |
-| 文件与管道 | `dup3`（24）、`close`（57）、`pipe2`（59）、`read`（63）、`write`（64） | `dup3` 和 `pipe2` 的 flags 需为 0，管道容量为 4096 字节。[文件描述符与管道](FS.md#标准流复制与管道) |
+| 路径、目录与元数据 | `getcwd`（17）、`mkdirat`（34）、`unlinkat`（35）、`chdir`（49）、`fchdir`（50）、`openat`（56）、`getdents64`（61）、`newfstatat`（79）、`fstat`（80）、`renameat2`（276） | 相对路径按工作目录或目录 fd 解析；支持建删目录、重命名（含 `RENAME_NOREPLACE`）、`unlinkat(AT_REMOVEDIR)`、128B RV64 `stat`（覆盖文件/目录/TTY/管道）与目录分批枚举。[VFS 路径与目录](FS.md#vfs-路径工作目录与目录枚举) |
+| 文件与管道 | `dup3`（24）、`close`（57）、`pipe2`（59）、`lseek`（62）、`read`（63）、`write`（64） | `dup3` 和 `pipe2` 的 flags 需为 0，管道容量 4096 字节；`lseek` 支持 `SEEK_SET`/`SEEK_CUR`/`SEEK_END`（对流设备返回 `-ESPIPE`），普通文件支持 `O_APPEND` 原子追加写。[文件描述符与管道](FS.md#标准流复制与管道) |
 | 控制台 | `ioctl`（29） | 串口 TTY 支持 `TIOCGPGRP` 和 `TIOCSPGRP`。[串口与前台进程组](FS.md#串口按行输入与前台进程组) |
 | 进程 | `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）、`wait4`（260） | `clone` 提供 `fork` 语义，flags 为 `SIGCHLD`，栈参数为 0。`execve` 加载静态 RV64 ELF。`wait4` 支持阻塞等待和 `WNOHANG`，`rusage` 需为 `NULL`。[退出与等待](SCHED.md#v06-退出与等待) · [ELF 与初始栈](MM.md#v06-静态-elf-与初始栈) |
 | 信号与进程组 | `kill`（129）、`rt_sigaction`（134）、`rt_sigprocmask`（135）、`rt_sigpending`（136）、`setpgid`（154）、`getpgid`（155） | 信号处理方式支持 `SIG_DFL` 和 `SIG_IGN`，信号位图参数为 8 字节。[进程组与信号](SCHED.md#v14-进程组与信号) · [挂起信号查询](SCHED.md#v15-挂起信号查询) |

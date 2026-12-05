@@ -51,6 +51,7 @@ struct task_struct {
 /* 启动时调用一次，将当前启动栈交给首个任务。 */
 void task_init(void);
 struct task_struct *task_current(void);
+bool task_has_user_tasks(void);
 
 /*
  * 创建和销毁都保留调用者的本地中断状态。

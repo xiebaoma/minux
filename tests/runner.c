@@ -37,17 +37,30 @@ static int failures;
 static int total;
 static int all_failures;
 static int all_total;
-static enum { EXT2_PERSIST_NONE, EXT2_PERSIST_WRITE, EXT2_PERSIST_VERIFY } ext2_persistence;
+static enum {
+	EXT2_PERSIST_NONE,
+	EXT2_PERSIST_WRITE,
+	EXT2_PERSIST_VERIFY,
+	EXT2_PERSIST_SHELL,
+} ext2_persistence;
+
+bool selftest_ext2_shell_mode(void)
+{
+	return ext2_persistence == EXT2_PERSIST_SHELL;
+}
 
 void selftest_set_bootargs(const void *value, size_t len)
 {
 	static const char write[] = "minux.test=ext2-write";
 	static const char verify[] = "minux.test=ext2-verify";
+	static const char shell[] = "minux.test=ext2-shell";
 
 	if (len == sizeof(write) && !memcmp(value, write, len))
 		ext2_persistence = EXT2_PERSIST_WRITE;
 	else if (len == sizeof(verify) && !memcmp(value, verify, len))
 		ext2_persistence = EXT2_PERSIST_VERIFY;
+	else if (len == sizeof(shell) && !memcmp(value, shell, len))
+		ext2_persistence = EXT2_PERSIST_SHELL;
 }
 
 void test_puts(const char *s)
@@ -103,6 +116,8 @@ static void run_suite(const char *name, void (*run)(void))
 
 void run_selftests(void)
 {
+	if (ext2_persistence == EXT2_PERSIST_SHELL)
+		return;
 	test_puts("==== selftest ====\n");
 	for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++)
 		run_suite(suites[i].name, suites[i].run);
@@ -110,6 +125,8 @@ void run_selftests(void)
 
 void run_rootfs_selftests(void)
 {
+	if (ext2_persistence == EXT2_PERSIST_SHELL)
+		return;
 	if (ext2_persistence != EXT2_PERSIST_NONE) {
 		struct vfsmount *mnt = vfs_root.mnt;
 
@@ -136,6 +153,10 @@ void run_rootfs_selftests(void)
 
 void run_runtime_selftests(void)
 {
+	if (ext2_persistence == EXT2_PERSIST_SHELL) {
+		console_loglevel = CONSOLE_LOGLEVEL_ALL;
+		return;
+	}
 	run_suite("preempt", test_preempt);
 	run_suite("user preempt", test_user_preempt);
 	run_suite("user fault", test_user_fault);
