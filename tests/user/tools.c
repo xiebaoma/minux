@@ -264,9 +264,42 @@ static void test_head_tail_grep_tee(void)
 	(void)unlink("/tmp/tools-err");
 }
 
+static void test_ls_lah(void)
+{
+	char out[2048];
+
+	/* 已知的 ext2 样本可完整校验长格式、UTC 时间和人性化大小。 */
+	char *ls_file[] = { "/bin/ls", "-lah", "/disk/share/probe/pattern", NULL };
+	REQUIRE(run_cmd(ls_file, NULL, out, sizeof(out)) == 0);
+	REQUIRE(!strcmp(out, "-rw-r--r-- 1 root root 18K Nov 14 22:13 "
+			     "/disk/share/probe/pattern\n"));
+
+	REQUIRE(mkdir("/tmp/ls-lah", 0755) == 0);
+	REQUIRE(write_file_str("/tmp/ls-lah/.hidden", "secret") == 0);
+	REQUIRE(write_file_str("/tmp/ls-lah/visible", "shown") == 0);
+
+	char *ls_dir[] = { "/bin/ls", "-lah", "/tmp/ls-lah", NULL };
+	REQUIRE(run_cmd(ls_dir, NULL, out, sizeof(out)) == 0);
+	REQUIRE(!strncmp(out, "total ", 6));
+	REQUIRE(strstr(out, "root root"));
+	REQUIRE(strstr(out, " .\n"));
+	REQUIRE(strstr(out, " ..\n"));
+	REQUIRE(strstr(out, " .hidden\n"));
+	REQUIRE(strstr(out, " visible\n"));
+
+	char *ls_plain[] = { "/bin/ls", "/tmp/ls-lah", NULL };
+	REQUIRE(run_cmd(ls_plain, NULL, out, sizeof(out)) == 0);
+	REQUIRE(!strcmp(out, "visible\n"));
+	REQUIRE(unlink("/tmp/ls-lah/.hidden") == 0);
+	REQUIRE(unlink("/tmp/ls-lah/visible") == 0);
+	REQUIRE(rmdir("/tmp/ls-lah") == 0);
+	(void)unlink("/tmp/tools-err");
+}
+
 int main(void)
 {
 	test_mkdir_cp_mv_rm();
 	test_head_tail_grep_tee();
+	test_ls_lah();
 	return 0;
 }

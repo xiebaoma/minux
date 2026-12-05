@@ -1,13 +1,21 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define DEFAULT_WIDTH 80
 #define COLUMN_GAP    2
+
+struct ls_options {
+	int all;
+	int long_format;
+	int human_readable;
+};
 
 struct name_list {
 	char **names;
@@ -178,7 +186,168 @@ static int emit_grid(char *const *names, size_t count, size_t width)
 	return emit_plain(names, count);
 }
 
-static int list_one(const char *path)
+static void format_mode(mode_t st_mode, char mode[11])
+{
+	switch (st_mode & S_IFMT) {
+	case S_IFREG: mode[0] = '-'; break;
+	case S_IFDIR: mode[0] = 'd'; break;
+	case S_IFCHR: mode[0] = 'c'; break;
+	case S_IFBLK: mode[0] = 'b'; break;
+	case S_IFIFO: mode[0] = 'p'; break;
+	case S_IFLNK: mode[0] = 'l'; break;
+	case S_IFSOCK: mode[0] = 's'; break;
+	default: mode[0] = '?'; break;
+	}
+	mode[1] = st_mode & S_IRUSR ? 'r' : '-';
+	mode[2] = st_mode & S_IWUSR ? 'w' : '-';
+	mode[3] = st_mode & S_IXUSR ? 'x' : '-';
+	mode[4] = st_mode & S_IRGRP ? 'r' : '-';
+	mode[5] = st_mode & S_IWGRP ? 'w' : '-';
+	mode[6] = st_mode & S_IXGRP ? 'x' : '-';
+	mode[7] = st_mode & S_IROTH ? 'r' : '-';
+	mode[8] = st_mode & S_IWOTH ? 'w' : '-';
+	mode[9] = st_mode & S_IXOTH ? 'x' : '-';
+	if (st_mode & S_ISUID)
+		mode[3] = st_mode & S_IXUSR ? 's' : 'S';
+	if (st_mode & S_ISGID)
+		mode[6] = st_mode & S_IXGRP ? 's' : 'S';
+	if (st_mode & S_ISVTX)
+		mode[9] = st_mode & S_IXOTH ? 't' : 'T';
+	mode[10] = '\0';
+}
+
+static void format_size(off_t size, int human, char buf[32])
+{
+	static const char units[] = " KMGTPE";
+	unsigned long bytes = size > 0 ? (unsigned long)size : 0;
+	unsigned long unit = 1;
+	size_t index = 0;
+
+	if (!human) {
+		snprintf(buf, 32, "%ld", (long)size);
+		return;
+	}
+	while (units[index + 1] && bytes >= unit * 1024) {
+		unit *= 1024;
+		index++;
+	}
+	if (unit == 1) {
+		snprintf(buf, 32, "%lu", bytes);
+		return;
+	}
+
+	unsigned long whole = bytes / unit;
+	unsigned long remainder = bytes % unit;
+
+	if (whole < 10) {
+		unsigned long tenths = (remainder * 10 + unit - 1) / unit;
+
+		if (tenths == 10) {
+			whole++;
+			tenths = 0;
+		}
+		if (whole == 10)
+			snprintf(buf, 32, "%lu%c", whole, units[index]);
+		else
+			snprintf(buf, 32, "%lu.%lu%c", whole, tenths, units[index]);
+	} else {
+		if (remainder)
+			whole++;
+		snprintf(buf, 32, "%lu%c", whole, units[index]);
+	}
+}
+
+/* 系统尚无本地时区与 time 接口，修改时间按 UTC 显示。 */
+static void format_time(time_t timestamp, char buf[32])
+{
+	static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+	static const unsigned char month_days[] = {
+		31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+	};
+	unsigned long seconds = timestamp > 0 ? (unsigned long)timestamp : 0;
+	unsigned long days = seconds / 86400;
+	unsigned int hour = (seconds % 86400) / 3600;
+	unsigned int minute = (seconds % 3600) / 60;
+	unsigned int year = 1970;
+	unsigned int month = 0;
+
+	for (;;) {
+		unsigned int year_days = 365 +
+			(year % 4 == 0 && (year % 100 != 0 || year % 400 == 0));
+
+		if (days < year_days)
+			break;
+		days -= year_days;
+		year++;
+	}
+	for (month = 0; month < 12; month++) {
+		unsigned int length = month_days[month];
+
+		if (month == 1 && year % 4 == 0 &&
+		    (year % 100 != 0 || year % 400 == 0))
+			length++;
+		if (days < length)
+			break;
+		days -= length;
+	}
+	snprintf(buf, 32, "%.3s %02lu %02u:%02u", months + month * 3,
+		 days + 1, hour, minute);
+}
+
+static int emit_long_entry(const struct stat *st, const char *name, int human)
+{
+	char mode[11];
+	char size[32];
+	char time[32];
+
+	format_mode(st->st_mode, mode);
+	format_size(st->st_size, human, size);
+	format_time(st->st_mtime, time);
+	return dprintf(STDOUT_FILENO, "%s %u root root %s %s %s\n", mode,
+		       (unsigned int)st->st_nlink, size, time, name) < 0;
+}
+
+static int emit_long_dir(DIR *dir, char *const *names, size_t count, int human)
+{
+	struct stat *stats = NULL;
+	long total = 0;
+	int status = 0;
+
+	if (count) {
+		stats = malloc(count * sizeof(*stats));
+		if (!stats) {
+			write_all(STDERR_FILENO, "ls: out of memory\n",
+				  sizeof("ls: out of memory\n") - 1);
+			return 1;
+		}
+	}
+	for (size_t i = 0; i < count; i++) {
+		if (fstatat(dirfd(dir), names[i], &stats[i], AT_SYMLINK_NOFOLLOW) < 0) {
+			report_error(names[i]);
+			stats[i].st_mode = 0;
+			status = 1;
+			continue;
+		}
+		total += (stats[i].st_blocks + 1) / 2;
+	}
+	if (human) {
+		char size[32];
+
+		format_size(total * 1024, 1, size);
+		if (dprintf(STDOUT_FILENO, "total %s\n", size) < 0)
+			status = 1;
+	} else if (dprintf(STDOUT_FILENO, "total %ld\n", total) < 0) {
+		status = 1;
+	}
+	for (size_t i = 0; i < count; i++) {
+		if (stats[i].st_mode && emit_long_entry(&stats[i], names[i], human))
+			status = 1;
+	}
+	free(stats);
+	return status;
+}
+
+static int list_one(const char *path, const struct ls_options *options)
 {
 	DIR *dir = opendir(path);
 	struct dirent *ent;
@@ -187,11 +356,19 @@ static int list_one(const char *path)
 
 	if (!dir) {
 		if (errno == ENOTDIR) {
-			int fd = open(path, O_RDONLY);
+			if (options->long_format) {
+				struct stat st;
 
-			if (fd >= 0) {
-				close(fd);
-				return emit_line(path) ? 1 : 0;
+				if (lstat(path, &st) == 0)
+					return emit_long_entry(&st, path,
+							       options->human_readable) ? 1 : 0;
+			} else {
+				int fd = open(path, O_RDONLY);
+
+				if (fd >= 0) {
+					close(fd);
+					return emit_line(path) ? 1 : 0;
+				}
 			}
 		}
 		report_error(path);
@@ -207,7 +384,7 @@ static int list_one(const char *path)
 			}
 			break;
 		}
-		if (ent->d_name[0] == '.')
+		if (!options->all && ent->d_name[0] == '.')
 			continue;
 		if (name_list_add(&list, ent->d_name)) {
 			write_all(STDERR_FILENO, "ls: out of memory\n",
@@ -216,12 +393,15 @@ static int list_one(const char *path)
 			break;
 		}
 	}
-	if (closedir(dir) < 0)
-		status = 1;
-	if (list.count) {
+	if (list.count)
+		qsort(list.names, list.count, sizeof(*list.names), compare_names);
+	if (options->long_format) {
+		if (emit_long_dir(dir, list.names, list.count,
+				  options->human_readable))
+			status = 1;
+	} else if (list.count) {
 		int failed;
 
-		qsort(list.names, list.count, sizeof(*list.names), compare_names);
 		if (isatty(STDOUT_FILENO))
 			failed = emit_grid(list.names, list.count, output_width());
 		else
@@ -229,18 +409,43 @@ static int list_one(const char *path)
 		if (failed)
 			status = 1;
 	}
+	if (closedir(dir) < 0)
+		status = 1;
 	name_list_free(&list);
 	return status;
 }
 
 int main(int argc, char **argv)
 {
+	struct ls_options options = { 0 };
 	char *here[] = { ".", NULL };
-	char **paths = argc > 1 ? argv + 1 : here;
+	char **paths;
+	int argi = 1;
 	int status = 0;
 
+	while (argi < argc && argv[argi][0] == '-' && argv[argi][1]) {
+		const char *option = argv[argi] + 1;
+
+		if (!strcmp(option, "-")) {
+			argi++;
+			break;
+		}
+		for (; *option; option++) {
+			switch (*option) {
+			case 'a': options.all = 1; break;
+			case 'l': options.long_format = 1; break;
+			case 'h': options.human_readable = 1; break;
+			default:
+				fprintf(stderr, "ls: invalid option -- '%c'\n", *option);
+				fprintf(stderr, "usage: ls [-alh] [file ...]\n");
+				return 2;
+			}
+		}
+		argi++;
+	}
+	paths = argi < argc ? argv + argi : here;
 	for (; *paths; paths++) {
-		if (list_one(*paths))
+		if (list_one(*paths, &options))
 			status = 1;
 	}
 	return status;
