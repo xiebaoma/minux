@@ -184,6 +184,42 @@ def main(args):
         failed = wait_for(b"sh: cannot execute /bin/missing\r\n", prompt)
         prompt = wait_for(PROMPT, wait_for(b": exit 127\r\n", failed))
 
+        # Both successful and failed commands are recalled; Down restores the draft.
+        send(b"echo draft")
+        draft = wait_for(b"echo draft", prompt)
+        send(b"\x1b[A")
+        recalled = wait_for(b"/bin/missing\x1b[K", draft)
+        send(b"\x1bOA")
+        recalled = wait_for(b"/bin/echo hello\x1b[K", recalled)
+        # An extra Up at the oldest entry must not wrap to the newest one.
+        send(b"\x1b[A\x1b[B")
+        recalled = wait_for(b"/bin/missing\x1b[K", recalled)
+        send(b"\x1bOB")
+        restored = wait_for(b"echo draft\x1b[K", recalled)
+        # An extra Down at the draft is a no-op, and the restored line is executable.
+        send(b"\x1b[B!\n")
+        echo_pid, echo_start = wait_for_child_exec(b"/bin/echo", restored, init[1])
+        draft_output = wait_for(b"draft!\r\n", echo_start)
+        prompt = wait_for(PROMPT, wait_for(b"user task " + echo_pid + b": exit 0\r\n", draft_output))
+
+        # Re-execute the failed command through history, not by typing it again.
+        send(b"\x1b[A")
+        recalled = wait_for(b"echo draft!\x1b[K", prompt)
+        send(b"\x1b[A")
+        recalled = wait_for(b"/bin/missing\x1b[K", recalled)
+        send(b"\n")
+        failed = wait_for(b"sh: cannot execute /bin/missing\r\n", recalled)
+        prompt = wait_for(PROMPT, wait_for(b": exit 127\r\n", failed))
+        # Blank lines and Ctrl-C-cancelled input do not become history entries.
+        send(b" \t\n")
+        prompt = wait_for(PROMPT, prompt)
+        send(b"abandoned-history\x03")
+        cancelled = wait_for(b"abandoned-history^C\r\n", prompt)
+        send(b"\x1b[A")
+        recalled = wait_for(b"/bin/missing\x1b[K", cancelled)
+        send(b"\x03")
+        prompt = wait_for(b"^C\r\n", recalled)
+
         long_text = b"long-" + b"x" * 260 + b"-end"
         send(b"/bin/echo " + long_text + b"\n")
         echo_pid, echo_start = wait_for_child_exec(b"/bin/echo", prompt, init[1])
@@ -228,6 +264,11 @@ def main(args):
         if PROMPT in output[cat_start:cat_exit]:
             raise RuntimeError("shell prompted while cat still owned stdin")
         prompt = wait_for(PROMPT, cat_exit)
+        # cat's canonical stdin must not leak into the shell command history.
+        send(b"\x1b[A")
+        cat_recalled = wait_for(b"/bin/cat\x1b[K", prompt)
+        send(b"\x1b[B")
+        wait_for(b"\x1b8\x1b[K", cat_recalled)
 
         def command_output(command):
             nonlocal prompt
@@ -256,6 +297,11 @@ def main(args):
             raise RuntimeError("vim did not expand a tab to the next 8-column tab stop")
         send(b":q\r")
         wait_vim_exit(written)
+        # Leaving raw mode preserves shell history; vim's input is not recorded.
+        send(b"\x1b[A")
+        vim_recalled = wait_for(b"/bin/vim /tmp/vim-test\x1b[K", prompt)
+        send(b"\x1b[B")
+        wait_for(b"\x1b8\x1b[K", vim_recalled)
         vim_cksum = host_cksum(b"a\nB\tc") + b" /tmp/vim-test"
         if vim_cksum not in command_output(b"cksum /tmp/vim-test"):
             raise RuntimeError("vim did not save the exact edited bytes")
@@ -533,6 +579,20 @@ def main(args):
             raise RuntimeError("test shell did not recover after interrupted group assembly")
         send(b"\x04")
         prompt = wait_for(PROMPT, wait_for(b"user task " + nested + b": exit 0\r\n", prompt))
+
+        # Seventeen distinct commands evict the oldest one from the 16-entry ring.
+        for i in range(17):
+            command_output(f"echo cap-{i:02d}".encode())
+        painted = prompt
+        for i in range(16, 0, -1):
+            send(b"\x1b[A" if i % 2 else b"\x1bOA")
+            painted = wait_for(f"echo cap-{i:02d}\x1b[K".encode(), painted)
+        # The oldest retained entry is cap-01; extra Up cannot wrap to cap-16.
+        send(b"\x1b[A\x1b[B")
+        painted = wait_for(b"echo cap-02\x1b[K", painted)
+        send(b"\x03")
+        prompt = wait_for(b"^C\r\n", painted)
+        command_output(b"echo history-cap-ok")
 
         send(b"\x04")
         wait_for(b"user task " + init[1] + b": exit 0\r\n", prompt)

@@ -9,6 +9,8 @@
 #include <minux/wait.h>
 
 #define TTY_BUF_SIZE 512
+#define TTY_HISTORY_SIZE 16
+#define TTY_HISTORY_MAX (TTY_BUF_SIZE - 1)
 #define TTY_INTR 3 /* Ctrl-C 清空输入环并向前台进程组发送 SIGINT。 */
 #define TTY_EOF  4 /* Ctrl-D 在队列中标记行结束，读时不交给用户。 */
 
@@ -24,6 +26,14 @@ static enum { KEY_PLAIN, KEY_ESC, KEY_ARROW, KEY_SKIP_CSI } key_state;
 static int tty_fg_pgrp;
 static unsigned int tty_mode = MINUX_TTY_CANONICAL;
 static int raw_owner_pid;
+static struct {
+	size_t len;
+	u8 text[TTY_HISTORY_MAX];
+} history[TTY_HISTORY_SIZE];
+static size_t history_head, history_count, history_pos;
+static u8 history_draft[TTY_HISTORY_MAX];
+static size_t history_draft_len;
+static int history_owner_pid, history_owner_pgrp;
 static struct wait_queue readers = { .tasks = LIST_HEAD_INIT(readers.tasks) };
 
 void tty_set_fg_pgrp(int pgid)
@@ -67,7 +77,8 @@ static void redraw_line(void)
 	early_console_write("\0338", 2);
 	echo_range(committed, tail);
 	early_console_write("\033[K", 3);
-	echo_to_cursor();
+	if (cursor != tail)
+		echo_to_cursor();
 }
 
 static bool is_continuation(size_t pos)
@@ -102,6 +113,59 @@ static size_t previous_char(void)
 	return next_char(pos) == cursor ? pos : cursor - 1;
 }
 
+static void reset_history_browse(void)
+{
+	history_pos = history_count;
+	history_draft_len = 0;
+}
+
+static bool replace_history_line(const u8 *text, size_t len)
+{
+	if (len > TTY_HISTORY_MAX - (committed - head))
+		return false;
+	if (tail == committed)
+		early_console_write("\0337", 2);
+	for (size_t i = 0; i < len; i++)
+		input[(committed + i) % TTY_BUF_SIZE] = text[i];
+	tail = committed + len;
+	cursor = tail;
+	redraw_line();
+	return true;
+}
+
+static void browse_history(bool older)
+{
+	size_t next_pos, len;
+	const u8 *text;
+
+	if (!history_owner_pid || tty_fg_pgrp != history_owner_pgrp)
+		return;
+	if (older) {
+		if (!history_count || !history_pos)
+			return;
+		if (history_pos == history_count) {
+			history_draft_len = tail - committed;
+			for (size_t i = 0; i < history_draft_len; i++)
+				history_draft[i] = input[(committed + i) % TTY_BUF_SIZE];
+		}
+		next_pos = history_pos - 1;
+	} else {
+		if (history_pos == history_count)
+			return;
+		next_pos = history_pos + 1;
+	}
+	if (next_pos == history_count) {
+		text = history_draft;
+		len = history_draft_len;
+	} else {
+		size_t slot = (history_head + next_pos) % TTY_HISTORY_SIZE;
+		text = history[slot].text;
+		len = history[slot].len;
+	}
+	if (replace_history_line(text, len))
+		history_pos = next_pos;
+}
+
 /* CSI 和 SS3 方向键可能分多次中断到达。其他 CSI 键也不能混入命令。 */
 static bool handle_cursor_key(u8 ch)
 {
@@ -126,6 +190,10 @@ static bool handle_cursor_key(u8 ch)
 				size_t next = next_char(cursor);
 				echo_range(cursor, next);
 				cursor = next;
+			} else if (key_state == KEY_ARROW && ch == 'A') {
+				browse_history(true);
+			} else if (key_state == KEY_ARROW && ch == 'B') {
+				browse_history(false);
 			}
 			key_state = KEY_PLAIN;
 			return true;
@@ -140,6 +208,7 @@ static void reset_input_locked(void)
 {
 	head = committed = cursor = tail = 0;
 	key_state = KEY_PLAIN;
+	reset_history_browse();
 }
 
 void tty_task_exit(struct task_struct *task)
@@ -152,6 +221,11 @@ void tty_task_exit(struct task_struct *task)
 		reset_input_locked();
 		early_console_write("\033[0m\033[?25h\033[?1049l", 18);
 		wake_up_all(&readers);
+	}
+	if (task->pid > 0 && history_owner_pid == task->pid) {
+		history_owner_pid = history_owner_pgrp = 0;
+		history_head = history_count = history_pos = 0;
+		history_draft_len = 0;
 	}
 	arch_local_irq_restore(irq);
 }
@@ -211,6 +285,7 @@ void tty_receive_char(u8 ch)
 		if (ch == '\n')
 			early_console_write("\n", 1);
 		committed = cursor = tail;
+		reset_history_browse();
 		wake_up_all(&readers);
 		return;
 	}
@@ -289,6 +364,54 @@ static ssize_t console_write(struct file *file, uintptr_t addr, size_t count)
 	return done ? (ssize_t)done : -EFAULT;
 }
 
+static long history_submit(uintptr_t arg)
+{
+	struct minux_history_entry entry;
+	u8 text[TTY_HISTORY_MAX];
+	struct task_struct *task = task_current();
+	int err = 0;
+
+	if (copy_from_user(&entry, arg, sizeof(entry)))
+		return -EFAULT;
+	if (entry.len > sizeof(text))
+		return -E2BIG;
+	if (!entry.len)
+		return 0;
+	if (copy_from_user(text, (uintptr_t)entry.data, entry.len))
+		return -EFAULT;
+	if (task->pid <= 0)
+		return -EPERM;
+
+	unsigned long irq = arch_local_irq_save();
+	if (tty_mode != MINUX_TTY_CANONICAL) {
+		err = -EBUSY;
+	} else if (history_owner_pid && history_owner_pid != task->pid) {
+		err = -EBUSY;
+	} else if (tty_fg_pgrp != task->pgid ||
+		   (history_owner_pid && history_owner_pgrp != task->pgid)) {
+		err = -EPERM;
+	} else {
+		size_t slot;
+		if (!history_owner_pid) {
+			history_owner_pid = task->pid;
+			history_owner_pgrp = task->pgid;
+		}
+		if (history_count == TTY_HISTORY_SIZE) {
+			slot = history_head;
+			history_head = (history_head + 1) % TTY_HISTORY_SIZE;
+		} else {
+			slot = (history_head + history_count) % TTY_HISTORY_SIZE;
+			history_count++;
+		}
+		history[slot].len = entry.len;
+		for (size_t i = 0; i < entry.len; i++)
+			history[slot].text[i] = text[i];
+		reset_history_browse();
+	}
+	arch_local_irq_restore(irq);
+	return err;
+}
+
 static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 {
 	int pgrp;
@@ -309,8 +432,11 @@ static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 			return -ESRCH;
 		}
 		tty_fg_pgrp = pgrp;
+		reset_history_browse();
 		arch_local_irq_restore(irq);
 		return 0;
+	case TIOCPHIST:
+		return history_submit(arg);
 	case TIOCGMODE: {
 		unsigned long irq = arch_local_irq_save();
 		unsigned int mode = tty_mode;
