@@ -164,8 +164,13 @@ static void test_read_only_disk(bool device_read_only)
 	check(vfs_open_flags(root_inode, pattern, O_WRONLY | O_TRUNC, &file) == -EROFS,
 	      "ext2: a read-only mount rejects truncation");
 	check(vfs_open_flags(root_inode, new_file, O_CREAT | O_WRONLY, &file) == -EROFS &&
-	      vfs_open(root_inode, new_file, &file) == -ENOENT,
-	      "ext2: a read-only mount rejects creation and leaves the name absent");
+	      vfs_open(root_inode, new_file, &file) == -ENOENT &&
+	      vfs_mkdir_path(&vfs_root, &vfs_root, "/disk/bin/ro-dir", 0755) == -EROFS &&
+	      vfs_unlink_path(&vfs_root, &vfs_root, pattern, 0) == -EROFS &&
+	      vfs_unlink_path(&vfs_root, &vfs_root, "/disk/bin", AT_REMOVEDIR) == -EROFS &&
+	      vfs_rename_path(&vfs_root, pattern, &vfs_root, "/disk/share/probe/ro-mv",
+			      &vfs_root, 0) == -EROFS,
+	      "ext2: a read-only mount rejects create, mkdir, unlink, rmdir and rename");
 	check(!err && reader.inode->size == 17 * 1024 + 37 &&
 	      check_pattern(&reader, 12 * 1024 - 19, 1059, 1059),
 	      "ext2: read the original file on the read-only mount");

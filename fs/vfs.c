@@ -74,18 +74,35 @@ static void dentry_put_locked(struct dentry *dentry)
 	}
 }
 
+static void inode_maybe_evict_locked(struct inode *node)
+{
+	if (node && !node->nlink && !node->open_refs && node->evict)
+		node->evict(node);
+}
+
 static void path_get_locked(const struct path *path)
 {
-	if (path && path->mnt && path->dentry)
+	if (path && path->mnt && path->dentry) {
 		dentry_get_locked(path->dentry);
+		if (path->dentry->inode)
+			path->dentry->inode->open_refs++;
+	}
 }
 
 static void path_put_locked(struct path *path)
 {
 	if (!path)
 		return;
-	if (path->dentry)
+	if (path->dentry) {
+		struct inode *node = path->dentry->inode;
+
 		dentry_put_locked(path->dentry);
+		if (node) {
+			BUG_ON(!node->open_refs);
+			node->open_refs--;
+			inode_maybe_evict_locked(node);
+		}
+	}
 	*path = (struct path){ 0 };
 }
 
@@ -161,12 +178,6 @@ static void dentry_unhash_tree_locked(struct dentry *root)
 	}
 	root->hashed = false;
 	dentry_put_locked(root);
-}
-
-static void inode_maybe_evict_locked(struct inode *node)
-{
-	if (node && !node->nlink && !node->open_refs && node->evict)
-		node->evict(node);
 }
 
 static struct vfsmount *alloc_vfsmount(struct inode *root, void (*release)(struct inode *))
@@ -670,12 +681,12 @@ void vfs_close(struct file *file)
 	irq = spin_lock_irqsave(&fs_lock);
 	node = file->inode;
 	file->inode = NULL;
+	path_put_locked(&file->path);
 	if (node) {
 		BUG_ON(!node->open_refs);
 		node->open_refs--;
 		inode_maybe_evict_locked(node);
 	}
-	path_put_locked(&file->path);
 	spin_unlock_irqrestore(&fs_lock, irq);
 }
 

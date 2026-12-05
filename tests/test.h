@@ -45,6 +45,7 @@ void test_ext2_write(void);
 void test_ext2_indirect_write(void);
 void test_ext2_create(void);
 void test_ext2_truncate(void);
+void test_ext2_dir_ops(void);
 void test_ext2_recovery(void);
 void test_ext2_persistence_write(void);
 void test_ext2_persistence_verify(void);
