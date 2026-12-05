@@ -236,6 +236,12 @@ wait_probe_signals:
 wait_probe_libc:
     addi    sp, sp, -16
     la      s0, .Llibc
+    j       .Lrun_test
+
+    .globl wait_probe_tools
+wait_probe_tools:
+    addi    sp, sp, -16
+    la      s0, .Ltools
 .Lrun_test:
     li      s1, 0
 .Lrun_test_argv:
@@ -1806,6 +1812,7 @@ wait_probe_fault:
 .Ldirs_writable: .asciz "--writable-disk"
 .Lsignals: .asciz "/test/signals"
 .Llibc: .asciz "/test/libc"
+.Ltools: .asciz "/test/tools"
 .Lconsole: .asciz "/dev/console"
 .Lempty_stdin: .asciz "/tmp/empty-stdin"
 .Linit_path: .asciz "/init"
