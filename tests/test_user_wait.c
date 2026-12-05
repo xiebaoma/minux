@@ -27,6 +27,7 @@ extern const char wait_probe_cwd[];
 extern const char wait_probe_getdents[];
 extern const char wait_probe_dirs[];
 extern const char wait_probe_signals[];
+extern const char wait_probe_libc[];
 extern const char wait_probe_pgrp[];
 extern const char wait_probe_signal[];
 
@@ -190,6 +191,8 @@ void test_user_wait(void)
 		  "dirs: libc paths, multi-block getdents64, ext2 create and truncate, and shell redirection" },
 		{ wait_probe_signals, 0, 0, 0,
 		  "signals: libc pgrp/exec inheritance, group SIGINT paths, tty handoff and script kill" },
+		{ wait_probe_libc, 0, 0, 0,
+		  "libc: buffered stdio, getline, exit auto-flush, formatting, strtol and POSIX regex" },
 		{ wait_probe_pgrp, 0, 0, 0,
 		  "pgrp: setpgid/getpgid errors, fork inheritance, execve EACCES and group wait4" },
 		{ wait_probe_signal, 0, 0, 0,
@@ -217,7 +220,8 @@ void test_user_wait(void)
 		if (cases[i].entry == wait_probe_exec || cases[i].entry == wait_probe_files ||
 		    cases[i].entry == wait_probe_commands || cases[i].entry == wait_probe_mmap ||
 		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents ||
-		    cases[i].entry == wait_probe_dirs || cases[i].entry == wait_probe_signals) {
+		    cases[i].entry == wait_probe_dirs || cases[i].entry == wait_probe_signals ||
+		    cases[i].entry == wait_probe_libc) {
 			int err = test_rootfs_disk_copy();
 			check(!err, "mount a private filesystem for the user file probe");
 			if (err)

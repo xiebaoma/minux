@@ -11,5 +11,5 @@ _start:
     la      t1, environ
     sd      a2, 0(t1)
     call    main
-    tail    _exit               /* a0 已是 main 的返回值。 */
+    tail    exit                /* a0 已是 main 的返回值，经 exit 刷新缓冲流。 */
     .size _start, . - _start
