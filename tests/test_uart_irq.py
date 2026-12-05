@@ -236,6 +236,61 @@ def main(args):
             prompt = wait_for(PROMPT, start)
             return bytes(output[start:prompt - len(PROMPT)])
 
+        def open_vim(path, marker):
+            send(b"/bin/vim " + path + b"\n")
+            start = wait_for(b": exec /bin/vim\r\n", prompt)
+            alternate = wait_for(b"\x1b[?1049h", start)
+            return wait_for(marker, alternate)
+
+        def wait_vim_exit(start):
+            nonlocal prompt
+            restored = wait_for(b"\x1b[?1049l", start)
+            exited = wait_for(b": exit 0\r\n", restored)
+            prompt = wait_for(PROMPT, exited)
+
+        # New file: arrows are parsed by vim, erase/Enter edit data, and :w writes exact bytes.
+        screen = open_vim(b"/tmp/vim-test", b"[New File]")
+        send(b"iabc\x1b[D\x7f\rB\x1b[A\x1b[B\x1b[C\x1b[D\x1b:w\r")
+        written = wait_for(b"4 bytes written", screen)
+        send(b":q\r")
+        wait_vim_exit(written)
+        vim_cksum = host_cksum(b"a\nBc") + b" /tmp/vim-test"
+        if vim_cksum not in command_output(b"cksum /tmp/vim-test"):
+            raise RuntimeError("vim did not save the exact edited bytes")
+
+        # Reopen and modify an existing file, reject :q while dirty, then discard with :q!.
+        screen = open_vim(b"/tmp/vim-test", b"\x1b[1;1H\x1b[2Ka")
+        send(b"iX\x1b:q\r")
+        refused = wait_for(b"unsaved changes", screen)
+        if b": exit 0\r\n" in output[screen:refused]:
+            raise RuntimeError("vim exited via :q with unsaved changes")
+        send(b":q!\r")
+        wait_vim_exit(refused)
+        if vim_cksum not in command_output(b"cksum /tmp/vim-test"):
+            raise RuntimeError("vim :q! changed the file on disk")
+
+        # A second reopen also exercises truncation when new contents are saved with :wq.
+        screen = open_vim(b"/tmp/vim-test", b"\x1b[1;1H\x1b[2Ka")
+        send(b"iZ\x1b:wq\r")
+        wait_vim_exit(screen)
+        vim_cksum = host_cksum(b"Za\nBc") + b" /tmp/vim-test"
+        if vim_cksum not in command_output(b"cksum /tmp/vim-test"):
+            raise RuntimeError("vim :wq did not update an existing file")
+
+        # Ctrl-C must restore canonical input even though vim cannot run user-mode cleanup.
+        screen = open_vim(b"/tmp/vim-signal", b"[New File]")
+        send(b"iabc")
+        dirty = wait_for(b"/tmp/vim-signal [+]  -- INSERT --", screen)
+        send(b"\x03")
+        killed = wait_for(b": signal 2\r\n", dirty)
+        restored = wait_for(b"\x1b[?1049l", killed)
+        prompt = wait_for(PROMPT, restored)
+        send(b"echo raw-ok\x1b[D\x1b[D\x7f\n")
+        echo_pid, echo_start = wait_for_child_exec(b"/bin/echo", prompt, init[1])
+        canonical = wait_for(b"rawok\r\n", echo_start)
+        prompt = wait_for(PROMPT, wait_for(b"user task " + echo_pid + b": exit 0\r\n", canonical))
+        command_output(b"rm -f /tmp/vim-test /tmp/vim-signal")
+
         command_output(b"/bin/echo longer contents >/tmp/out")
         pipeline = command_output(b"/bin/echo hello | /bin/cat > /tmp/out")
         pids = []

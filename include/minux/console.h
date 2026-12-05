@@ -14,6 +14,8 @@ extern const struct stream_operations console_operations;
 void tty_receive_char(u8 ch);
 void tty_set_fg_pgrp(int pgid);
 int tty_get_fg_pgrp(void);
+struct task_struct;
+void tty_task_exit(struct task_struct *task);
 void early_console_write(const char *s, size_t n);
 
 #endif /* _MINUX_CONSOLE_H */

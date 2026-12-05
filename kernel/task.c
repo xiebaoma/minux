@@ -1,5 +1,6 @@
 #include <minux/buddy.h>
 #include <minux/bug.h>
+#include <minux/console.h>
 #include <minux/errno.h>
 #include <minux/irq.h>
 #include <minux/limits.h>
@@ -38,6 +39,7 @@ static void *task_stack_top(const struct task_struct *task)
 
 static void task_release_resources(struct task_struct *task)
 {
+	tty_task_exit(task);
 	fdtable_release(&task->files);
 	vfs_fs_release(&task->fs);
 	mm_destroy(task->mm);
