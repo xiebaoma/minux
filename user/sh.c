@@ -3,6 +3,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "sh_parse.h"
@@ -13,6 +14,20 @@ static pid_t sh_pgid;
 static int say(const char *text)
 {
 	return write_all(STDERR_FILENO, text, strlen(text));
+}
+
+static void record_history(const char *line)
+{
+	const char *text = line;
+	struct minux_history_entry entry;
+
+	while (*text == ' ' || *text == '\t')
+		text++;
+	if (!*text)
+		return;
+	entry.len = strlen(line);
+	entry.data = line;
+	ioctl(STDIN_FILENO, TIOCPHIST, &entry);
 }
 
 /* 只读到本行结尾，下一行可能属于前台子进程。 */
@@ -365,6 +380,8 @@ int main(void)
 			return 1;
 		}
 		if (result == 1) {
+			if (has_tty)
+				record_history(line);
 			last_status = run_line(line, last_status);
 			free(line);
 		}
