@@ -15,6 +15,11 @@
 LIST_HEAD(user_tasks);
 static unsigned int next_user_pid = 1;
 
+bool task_has_user_tasks(void)
+{
+	return !list_empty(&user_tasks);
+}
+
 void init_task_lists(struct task_struct *task)
 {
 	INIT_LIST_HEAD(&task->run_list);

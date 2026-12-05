@@ -7,7 +7,7 @@
 | 路径 | 来源和用途 |
 |---|---|
 | `/init` | initramfs 中的 ELF，由内核启动 |
-| `/bin` | initramfs 中的命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`、`cksum`） |
+| `/bin` | initramfs 中的原生命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`、`cksum`、`mkdir`、`rm`、`cp`、`mv`、`head`、`tail`、`grep`、`tee`） |
 | `/tmp` | 可写 ramfs，保存本次启动创建的文件 |
 | `/dev/console` | 串口 TTY，连接初始进程的标准输入、输出和错误 |
 | `/disk/bin/child` | ext2 中的 ELF，可由 `/init` 或交互式 shell 执行 |
@@ -16,8 +16,8 @@
 
 与 Linux 的 VFS 分层一致，Minux 将名字层次、挂载关系、文件身份和打开状态拆开保存：[VFS 接口](../include/minux/fs.h) · [VFS 实现](../fs/vfs.c)
 
-- `struct inode` 只描述文件本身（`ino`、`mode`、大小及读写/查找/遍历回调），由所属文件系统实例持有。
-- `struct dentry` 将名字绑定到 `inode` 并维护父子关系。与 `inode` 生命周期一致，正向查找命中或新建文件时分配的 `dentry` 在挂载期间常驻缓存，随 `vfs_umount_tree()` 统一释放。
+- `struct inode` 描述文件本身（`ino`、`mode`、`nlink`、`open_refs`、大小及读写/查找/遍历/目录变更/延迟回收回调），由所属文件系统实例持有。当 `nlink == 0 && open_refs == 0` 时由 VFS 触发底层 `evict()` 释放数据页/磁盘块与节点内存。
+- `struct dentry` 将名字绑定到 `inode` 并维护父子关系、引用计数 `refs` 与 `hashed` 状态，支持内联/堆上变长重命名；删除时摘除 `hashed` 状态，待最后一个工作目录或打开句柄引用归零后释放，其余缓存项随 `vfs_umount_tree()` 统一释放。
 - `struct vfsmount` 表示一次挂载，记录该实例的根 `dentry`、父挂载、挂载点 `dentry` 及子挂载链表；`struct path { mnt, dentry }` 表示名字空间中的具体位置。
 - `task_struct` 持有 `struct fs_struct { root, pwd }`。初始用户任务将两者都设为 `vfs_root`（`/`），`fork` 按值复制给子进程，`execve` 保持不变。
 
@@ -26,9 +26,12 @@
 系统调用继续沿用 Linux RV64 编号与负错误码约定：[fd 表与目录系统调用](../fs/fdtable.c)
 
 - `chdir(pathname)`（49）/ `fchdir(fd)`（50）：将当前任务的 `pwd` 更新为目标目录；不存在返回 `-ENOENT`，非目录返回 `-ENOTDIR`，无效 `fd` 返回 `-EBADF`。
-- `getcwd(buf, size)`（17）：经 `vfs_path_name()` 从 `pwd` 沿 `dentry` 与挂载链反向拼出相对 `root` 的绝对路径；超出 `root` 范围返回 `-ENOENT`，缓冲区不足返回 `-ERANGE`，成功写回以 `NUL` 结尾的路径并返回包含 `NUL` 的字节长度。
-- `openat(dirfd, pathname, flags, mode)`（56）：每进程有 16 个 fd 槽，分配最低可用编号。支持普通文件的 `O_RDONLY`、`O_WRONLY`、`O_RDWR`、`O_CREAT`、`O_EXCL`、可写打开时的 `O_TRUNC`，以及只读打开目录和 `O_DIRECTORY`（`0200000`）。可写、截断或带 `O_CREAT` 打开目录返回 `-EISDIR`，对非目录指定 `O_DIRECTORY` 返回 `-ENOTDIR`，`O_DIRECTORY | O_CREAT` 返回 `-EINVAL`。创建时接受 `mode` 参数，权限检查留待后续版本。
-- `getdents64(fd, dirent, count)`（61）：要求 `fd` 为已打开目录（否则返回 `-EBADF` 或 `-ENOTDIR`）。`ramfs` 采用尾插子项并以序号为游标，先合成 `.` 与 `..` 再输出子项，枚举中途新建文件不会扰乱已遍历位置；`ext2` 复用 `next_dirent()` 以目录内字节偏移为游标，跳过空槽并将磁盘文件类型映射为 `DT_*`。`vfs_iterate()` 确保 `.`、`..` 和挂载点子项（如 `/` 下的 `disk`）均报告为 `DT_DIR`。内核按 8 字节对齐填充 `struct minux_dirent64`（与 Linux `linux_dirent64` 布局一致），清零对齐尾字节；连首条记录都放不下时返回 `-EINVAL` 且不推进游标，读至末尾返回 `0`。游标保存在 `file->pos`，`fork` 共享的目录 `fd` 共享游标。
+- `getcwd(buf, size)`（17）：经 `vfs_path_name()` 从 `pwd` 沿 `dentry` 与挂载链反向拼出相对 `root` 的绝对路径；当前工作目录已被删除（`!hashed`）或超出 `root` 范围返回 `-ENOENT`，缓冲区不足返回 `-ERANGE`，成功写回以 `NUL` 结尾的路径并返回包含 `NUL` 的字节长度。
+- `openat(dirfd, pathname, flags, mode)`（56）：每进程有 16 个 fd 槽，分配最低可用编号。支持普通文件的 `O_RDONLY`、`O_WRONLY`、`O_RDWR`、`O_CREAT`、`O_EXCL`、`O_APPEND`、可写打开时的 `O_TRUNC`，以及只读打开目录和 `O_DIRECTORY`（`0200000`）。可写、截断或带 `O_CREAT` 打开目录返回 `-EISDIR`，对非目录指定 `O_DIRECTORY` 返回 `-ENOTDIR`，`O_DIRECTORY | O_CREAT` 返回 `-EINVAL`。创建时接受 `mode` 参数，权限检查留待后续版本。
+- `getdents64(fd, dirent, count)`（61）：要求 `fd` 为已打开目录（否则返回 `-EBADF` 或 `-ENOTDIR`）。`ramfs` 采用尾插子项并以单调递增序号为游标，先合成 `.` 与 `..` 再输出子项，枚举中途增删文件不会扰乱已遍历位置；`ext2` 复用 `next_dirent()` 以目录内字节偏移为游标，跳过空槽并将磁盘文件类型映射为 `DT_*`。`vfs_iterate()` 确保 `.`、`..` 和挂载点子项（如 `/` 下的 `disk`）均报告为 `DT_DIR`。内核按 8 字节对齐填充 `struct minux_dirent64`（与 Linux `linux_dirent64` 布局一致），清零对齐尾字节；连首条记录都放不下时返回 `-EINVAL` 且不推进游标，读至末尾返回 `0`。游标保存在 `file->pos`，`fork` 共享的目录 `fd` 共享游标。
+- `lseek(fd, offset, whence)`（62）：支持 `SEEK_SET`、`SEEK_CUR`、`SEEK_END`，拒绝负偏移与 `off_t` 溢出；对匿名管道和 `/dev/console` 等流设备返回 `-ESPIPE`。带 `O_APPEND` 打开的普通文件每次写入在锁内原子定位到当前文件尾并推进偏移。
+- `newfstatat(dirfd, pathname, statbuf, flags)`（79）/ `fstat(fd, statbuf)`（80）：输出 128 字节 Linux RV64 布局的 `struct minux_stat`（含 `st_dev`、`st_ino`、`st_mode`、`st_nlink`、`st_size`、`st_blksize`、`st_blocks`），覆盖普通文件、目录、字符设备（`/dev/console`）与匿名管道（`S_IFIFO`），支持 `AT_SYMLINK_NOFOLLOW` 与 `AT_EMPTY_PATH`。
+- `mkdirat(dirfd, pathname, mode)`（34）、`unlinkat(dirfd, pathname, flags)`（35，含 `AT_REMOVEDIR`）与 `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`（276，含 `RENAME_NOREPLACE`）：统一在 VFS 层完成父目录解析、挂载点 `-EBUSY`、跨挂载 `-EXDEV`、`.`/`..` 拦截、目录移入自身子树 `-EINVAL`、目录/非目录覆盖规则与非空目录 `-ENOTEMPTY` 校验；删除仍有活跃打开句柄或工作目录引用的文件/目录时先摘除名字项，待最后一个引用关闭后经 `vfs_close()` / `path_put_locked()` 触发底层 `evict()` 回收。
 
 普通文件的 `read` 和 `write` 按实际传输量推进偏移；对已打开目录调用 `read` 返回 `-EISDIR`。独立打开各有自己的位置，`fork` 继承的 `fd` 共享位置，`execve` 保留 `fd`，`close` 和进程退出释放引用。归档文件首次写入时复制到可写内存，重启后恢复归档内容。当前 `VFS_PATH_MAX`（128 字节，含结尾 `NUL`）同时约束传入路径和 `getcwd` 输出长度；`fs_lock` 为关本地中断自旋锁，ext2 目录查找与遍历在持锁期间轮询扇区。
 
@@ -42,7 +45,7 @@
 
 ## Shell 管道与用户工具
 
-shell 在启动进程前解析整行。单引号和双引号都保留其中的空格和操作符，空引号可传递空参数，相邻的引号内外片段可合成同一个参数。引号外的 `|`、`<` 和 `>` 可以紧邻参数。当前语法范围为简单命令、前台管道和标准输入、输出重定向。变量展开、通配符、后台作业与追加重定向留待后续版本。
+shell 在启动进程前解析整行。单引号和双引号都保留其中的空格和操作符，空引号可传递空参数，相邻的引号内外片段可合成同一个参数。引号外的 `|`、`<`、`>` 和 `>>` 可以紧邻参数。当前语法范围为简单命令、前台管道以及标准输入、覆盖输出（`>`）和追加输出（`>>`）重定向。变量展开、通配符与后台作业留待后续版本。
 
 shell 逐段创建数据管道。父进程在两次 `fork` 之间只保留下一段需要的读端。子进程先连接管道，再按书写顺序打开本段的重定向文件，因此本段显式指定的标准流可以替换管道端点。单独执行 `cd [dir]` 会改变 shell 的工作目录，管道中的 `cd` 只改变所在子进程的工作目录。无参数的 `cd` 使用 `/`，外部命令经 `execvp` 查找。
 
@@ -52,9 +55,9 @@ shell 逐段创建数据管道。父进程在两次 `fork` 之间只保留下一
 
 libc 的 `write_all` 在短写后继续写出剩余字节，遇到 `EINTR` 时重试，完整写出时返回 0。`wc -l` 分块读取标准输入，统计换行符，并将十进制计数和换行写到标准输出。读写失败时返回 1。
 
-v2.4 将 suckless sbase 0.1 的 `cksum` 静态链接到正式和测试镜像。命令分块读取指定文件或标准输入，输出 CRC 和字节数。指定文件时，输出行还包含文件名。遇到打不开的文件会报错，继续处理其余文件并在结束时返回 1。[上游版本、校验值与许可证](../user/third_party/sbase/README.md)
+v3.1 移除外部第三方工具目录，在 `user/` 下以原生 C 代码统一实现 `cksum` 及 8 个常用文件/文本工具（`mkdir`、`rm`、`cp`、`mv`、`head`、`tail`、`grep`、`tee`），与既有内建命令一同静态链接进正式和测试镜像。其中 `mv` 在遇到跨挂载点 `EXDEV` 时自动回退为完整递归复制后再删除源路径；`rm`/`cp`/`mv` 递归前先收集子项并关闭目录句柄，避免深层目录耗尽每进程 fd 槽位；`grep` 复用自研 POSIX `<regex.h>` 引擎支持 BRE、`-E`、`-F`、`-i`、`-v`、`-n`、`-c`、`-l`、`-q` 与多 `-e` 模式。
 
-Minux libc 的 `stdout` 和 `stderr` 是无缓冲流，复用 `write_all` 完成输出。格式化支持 `%u`（含 `PRIu32`）、`%zu`、`%s` 和 `%%`。写失败后，流保留错误标记，供上游 `fshut` 在结束前检查并返回非零状态。[libc 标准流实现](../user/libc/stdio.c)
+Minux libc 提供带缓冲的 `FILE` 标准流（`stdin`/`stdout`/`stderr`、`fopen`/`fdopen`/`freopen`/`fclose`、`fread`/`fwrite`、`fgetc`/`ungetc`/`fgets`/`getdelim`/`getline`、`fseek`/`ftell`/`rewind`、`setvbuf`），`stdout` 按 `isatty()` 自动切换行缓冲或块缓冲，`stderr` 保持无缓冲，进程从 `main()` 返回或调用 `exit()` 时自动执行 LIFO `atexit()` 并 `fflush(NULL)`。格式化引擎支持完整宽度/精度/长度修饰与整数/字符/字符串/十六进制/八进制/指针转换；同时提供 `strtol`/`strtoll`/`strtoul`、`<ctype.h>`、`<libgen.h>`、`<sys/queue.h>` 及无递归、抗指数回溯的 Pike VM POSIX `<regex.h>`。[libc 标准流实现](../user/libc/stdio.c) · [POSIX 正则实现](../user/libc/regex.c)
 
 ## 串口按行输入与前台进程组
 
@@ -66,7 +69,7 @@ Ctrl-C（`0x03`）清空输入环、回显 `^C\n`，并向前台进程组 `tty_f
 
 ## 从 ext2 文件偏移到扇区
 
-路径查找和目录遍历从根 inode 2 开始。每一级目录通过 `next_dirent()` 校验并读取目录项，根据块组描述符找到对应的 inode 表。普通文件的前 12 个逻辑块直接从 inode 取块号，后续块号从一级间接块读取。驱动把一次跨块请求拆开，读满调用者请求的字节数或到达文件尾。普通文件中块号为零的区域读作零。默认 1 KiB 块的镜像可寻址 12 + 256 个数据块，单文件上限为 268 KiB。可写卷支持在已有目录中创建、写入和截短普通文件。[ext2 实现](../fs/ext2.c)
+路径查找和目录遍历从根 inode 2 开始。每一级目录通过 `next_dirent()` 校验并读取目录项，根据块组描述符找到对应的 inode 表。普通文件的前 12 个逻辑块直接从 inode 取块号，后续块号从一级间接块读取。驱动把一次跨块请求拆开，读满调用者请求的字节数或到达文件尾。普通文件中块号为零的区域读作零。默认 1 KiB 块的镜像可寻址 12 + 256 个数据块，单文件上限为 268 KiB。可写卷支持普通文件的创建、写入、追加、截短，以及 `mkdir`/`unlink`/`rmdir`/`rename` 目录变更（维护文件类型、`i_links_count`、块组 `bg_used_dirs_count` 与跨目录移动时的 `..` 指向）、打开中文件 `unlink` 延迟释放数据块/inode，并对任一扇区写失败执行元数据回滚（回滚再失败则锁定卷拒绝后续写入）。[ext2 实现](../fs/ext2.c)
 
 通用层提供直接读 `blk_read`、缓存读 `blk_read_cached` 和扇区写 `blk_write`，参数为起始扇区、扇区数和内核缓冲区。每台设备持有自旋锁与 8 个直接映射的扇区读缓存槽。整个范围在发出 I/O 前检查，对只读设备或未提供写回调的设备调用 `blk_write` 返回 `-EROFS`。零长度读写可从盘尾开始，后端在多扇区传输中途出错时，前面的扇区可能已完成。写入命中缓存槽时，先将槽位标为失效再调用后端写回调；成功则同步更新槽内数据并恢复有效，失败则保持失效以迫使后续缓存读重新向后端取数，未命中的同槽其他扇区不会被驱逐。[块设备实现](../block/block.c)
 
@@ -124,3 +127,16 @@ v2.2 的扇区回归逐字节比较工作盘与模板的整个 ext2 卷，并核
 两张盘都用 `cksum /disk/share/probe/pattern` 和 `cat /disk/share/probe/pattern | cksum` 校验同一份二进制样本，均得到与宿主机一致的 `225307667 17445`。空文件得到 `4294967295 0`。第一个文件不存在时，命令报告错误，仍输出第二个文件的校验结果，最后以状态 1 退出。故障注入还覆盖了短写、`EINTR` 和写错误后的退出状态。[串口回归脚本](../tests/test_uart_irq.py) · [写故障注入](../tests/user/cksum.c)
 
 ext2 持久化写入通过 5/5 项检查，重启读回通过 3/3 项检查，宿主机 `e2fsck -fn` 返回 0。[重启测试脚本](../tools/test_ext2_persistence.py)
+
+### v3.1 发布回归
+
+2026-12-05 从 `make clean` 执行全量 `make test` 与 `make all`，架构检查、双盘回归、用户态 libc/工具链回归、内核与 shell 持久化重启及宿主机 `e2fsck -fn` 验收全部通过，零编译告警。[测试入口](../Makefile#L105)
+
+| 测试盘模板 | 内核自测 | `/init` 回收的磁盘子程序退出码 | 串口与工具链回归 | 宿主机扇区回归 |
+|---|---:|---:|---|---|
+| `build/test/disk.ext2` | 29 组，1309/1309 通过 | 42 | 通过 | 通过 |
+| `build/test/disk-alt.ext2` | 29 组，1309/1309 通过 | 73 | 通过 | 通过 |
+
+- 内核新增 `ext2 dir ops`（17/17）覆盖多块目录删改、inode/块回收复用、打开中 12 KiB+ 文件 `unlink` 延迟释放与重命名覆盖；`ext2 recovery` 扩展至 498/498，逐扇区注入 `mkdir`/`unlink`/`rmdir`/`rename` 写故障并验证回滚与锁定语义。
+- `user wait`（78/78）新增 `/test/libc` 与 `/test/tools` 探针，在独立可写 ext2 + ramfs 挂载下验证缓冲 `FILE` 流、`getline` 跨缓冲长行、`exit()`/`atexit()` 自动刷新、`<regex.h>` 与 8 个原生工具及跨挂载 `mv`，并在卸载后逐项核对 `buddy` 页与 `slab` 对象零泄漏。
+- 持久化验收在同一临时 ext2 镜像上依次完成：内核写入（7/7）→ 只读重启读回（4/4）→ 交互式 shell 使用 `mkdir -p`、`cp -r`、`mv`、`rm -rf`、`grep -E | head -n`、`tee`、`>>` 与 `cksum` 写入 `/disk/work` 并正常关机 → 只读重启验证目录结构、`cat`/`tail` 内容、`cksum` 一致性与只读 `EROFS` 拦截 → 宿主机 `e2fsck -fn` 返回 0。[持久化自测](../tests/test_ext2_persistence.c) · [宿主机验收](../tools/test_ext2_persistence.py)

@@ -66,13 +66,20 @@ void start_kernel(void)
 		unsigned long current;
 
 		task_idle_once();
+		if (selftest_ext2_shell_mode() && !task_has_user_tasks()) {
+			struct vfsmount *mnt = vfs_root.mnt;
+
+			vfs_set_root(NULL);
+			vfs_umount_tree(mnt);
+			machine_power_off();
+		}
 		current = timer_ticks();
 		if (current < reported + TIMER_HZ)
 			continue;
 		reported = current;
 		pr_info("timer: %lu ticks\n", current);
-		/* 自测镜像观察两次周期报告后关机，便于 make test 完成。 */
-		if (current >= 2 * TIMER_HZ)
+		/* 自测镜像观察两次周期报告后关机，shell 持久化模式放宽上限。 */
+		if (current >= (selftest_ext2_shell_mode() ? 15 * TIMER_HZ : 2 * TIMER_HZ))
 			machine_power_off();
 	}
 #else
