@@ -274,6 +274,15 @@ static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 		tty_fg_pgrp = pgrp;
 		arch_local_irq_restore(irq);
 		return 0;
+	case TIOCGWINSZ: {
+		/* 串口没有真实的窗口尺寸，报告传统的 80×24 供工具排版。 */
+		struct winsize size = {
+			.ws_row = 24,
+			.ws_col = 80,
+		};
+
+		return copy_to_user_exact(arg, &size, sizeof(size));
+	}
 	default:
 		return -ENOTTY;
 	}

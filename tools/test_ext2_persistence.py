@@ -142,7 +142,8 @@ def verify_shell_persistence(qemu, image, verbose):
         b"mkdir /disk/work/ro-fail",
     ]
     verify_outs = run_shell_session(qemu, image, True, verify_cmds, verbose)
-    if b"\r\nsrc\r\n" not in verify_outs[0] or b"\r\ndst\r\n" not in verify_outs[0] or b"backup" in verify_outs[0]:
+    listing = verify_outs[0]
+    if b"src" not in listing or b"dst" not in listing or b"backup" in listing:
         raise RuntimeError(f"unexpected ls /disk/work after reboot:\n{verify_outs[0]!r}")
     if b"\r\nbeta-2\r\ngamma-3\r\ntail-end\r\n" not in verify_outs[1]:
         raise RuntimeError(f"unexpected filtered.txt contents after reboot:\n{verify_outs[1]!r}")

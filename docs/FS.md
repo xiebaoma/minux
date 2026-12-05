@@ -61,7 +61,7 @@ Minux libc 提供带缓冲的 `FILE` 标准流（`stdin`/`stdout`/`stderr`、`fo
 
 ## 串口按行输入与前台进程组
 
-内核在启动 `/init` 时将控制台前台进程组 `tty_fg_pgrp` 设为其 `pgid`。`ioctl`（29）通过 `stream_operations->ioctl` 在 `/dev/console` 上支持 `TIOCGPGRP`（`0x540f`）和 `TIOCSPGRP`（`0x5410`，要求 `pgrp > 0` 且对应进程组存在，否则分别返回 `-EINVAL` 或 `-ESRCH`）；对普通文件、目录、管道或未知命令调用 `ioctl` 返回 `-ENOTTY`。libc 据此提供 `tcgetpgrp`、`tcsetpgrp` 与 `isatty`。
+内核在启动 `/init` 时将控制台前台进程组 `tty_fg_pgrp` 设为其 `pgid`。`ioctl`（29）通过 `stream_operations->ioctl` 在 `/dev/console` 上支持 `TIOCGPGRP`（`0x540f`）、`TIOCSPGRP`（`0x5410`，要求 `pgrp > 0` 且对应进程组存在，否则分别返回 `-EINVAL` 或 `-ESRCH`）以及 `TIOCGWINSZ`（`0x5413`，串口没有真实窗口尺寸，返回 80×24 的默认值供工具排版）；对普通文件、目录、管道或未知命令调用 `ioctl` 返回 `-ENOTTY`。libc 据此提供 `tcgetpgrp`、`tcsetpgrp` 与 `isatty`。
 
 UART 接收中断把字节交给 TTY。左右方向键在当前未提交的行内移动光标。输入字符会插在光标处，退格（BS 或 DEL）删除光标左侧的字符。行内编辑时，TTY 重绘这一行并将光标放回编辑位置。回车或 LF 提交一行，唤醒等待输入的读者。`read(0, …)` 使用可中断等待，每次最多返回一行并保留换行符；被未忽略信号打断时返回 `-EINTR` 且不消费输入环中的字节。缓冲区较小时，剩余部分留给下一次读取。
 
