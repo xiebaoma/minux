@@ -488,6 +488,38 @@ static void test_ramfs_mutations_user(void)
 	REQUIRE(remove("/tmp/u-b") == 0 && errno == 777);
 }
 
+static void test_ext2_dir_ops_user(void)
+{
+	struct stat st;
+	char buf[16], cwd[64];
+
+	REQUIRE(mkdir("/disk/share/probe/ext2-dir", 0755) == 0);
+	REQUIRE(mkdir("/disk/share/probe/ext2-dir/sub", 0700) == 0);
+	REQUIRE(stat("/disk/share/probe/ext2-dir", &st) == 0 && S_ISDIR(st.st_mode) && st.st_nlink == 3);
+	REQUIRE(rmdir("/disk/share/probe/ext2-dir") == -1 && errno == ENOTEMPTY);
+
+	int fd = open("/disk/share/probe/ext2-dir/sub/temp", O_CREAT | O_EXCL | O_RDWR, 0644);
+	REQUIRE(fd >= 0 && write(fd, "hello", 5) == 5);
+	REQUIRE(unlink("/disk/share/probe/ext2-dir/sub/temp") == 0);
+	REQUIRE(fstat(fd, &st) == 0 && st.st_nlink == 0 && st.st_size == 5);
+	REQUIRE(write(fd, "-ext2", 5) == 5 && lseek(fd, 0, SEEK_SET) == 0);
+	REQUIRE(read(fd, buf, 10) == 10 && !memcmp(buf, "hello-ext2", 10));
+	REQUIRE(close(fd) == 0);
+
+	REQUIRE(chdir("/disk/share/probe/ext2-dir/sub") == 0);
+	REQUIRE(rename("/disk/share/probe/ext2-dir/sub", "/disk/share/probe/ext2-moved") == 0);
+	REQUIRE(getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, "/disk/share/probe/ext2-moved"));
+	REQUIRE(chdir("..") == 0 && getcwd(cwd, sizeof(cwd)) == cwd &&
+		!strcmp(cwd, "/disk/share/probe"));
+	REQUIRE(chdir("/disk/share/probe/ext2-moved") == 0);
+	REQUIRE(rmdir("/disk/share/probe/ext2-moved") == 0);
+	REQUIRE(getcwd(cwd, sizeof(cwd)) == NULL && errno == ENOENT);
+	REQUIRE(stat(".", &st) == 0 && S_ISDIR(st.st_mode) && st.st_nlink == 0);
+	REQUIRE(open("x", O_CREAT | O_RDWR, 0644) == -1 && errno == ENOENT);
+	REQUIRE(chdir("/") == 0);
+	REQUIRE(rmdir("/disk/share/probe/ext2-dir") == 0);
+}
+
 static void test_ext2_create(void)
 {
 	char buf[16];
@@ -656,6 +688,7 @@ int main(int argc, char **argv)
 	if (writable) {
 		test_ext2_create();
 		test_ext2_truncate();
+		test_ext2_dir_ops_user();
 	}
 	test_execvp_and_shell(writable);
 	return 0;

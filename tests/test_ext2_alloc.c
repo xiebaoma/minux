@@ -4,6 +4,7 @@
 #include <minux/ext2.h>
 #include <minux/fcntl.h>
 #include <minux/fs.h>
+#include <minux/slab.h>
 #include <minux/sprintf.h>
 #include <minux/string.h>
 #include "../fs/ext2_internal.h"
@@ -21,7 +22,7 @@ struct copied_sector {
 };
 
 struct disk_snapshot {
-	struct copied_sector sectors[40];
+	struct copied_sector sectors[128];
 	unsigned int used;
 };
 
@@ -828,6 +829,304 @@ void test_ext2_truncate(void)
 	test_truncate_file("/share/probe/pattern", true);
 }
 
+static bool read_group_stats(const struct ext2_fs *fs, u16 *free_blocks,
+			     u16 *free_inodes, u16 *used_dirs)
+{
+	u8 desc[BLK_SECTOR_SIZE];
+	u64 desc_sector = (u64)(fs->first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+
+	if (blk_read(&disk.dev, desc_sector, 1, desc))
+		return false;
+	*free_blocks = disk_u16(desc + 12);
+	*free_inodes = disk_u16(desc + 14);
+	*used_dirs = disk_u16(desc + 16);
+	return counts_match(desc_sector, false, *free_blocks) &&
+	       counts_match(desc_sector, true, *free_inodes);
+}
+
+static bool inode_is_zeroed(struct ext2_fs *fs, u32 ino)
+{
+	u8 raw[256];
+	u64 desc_sector = (u64)(fs->first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
+	u8 desc[BLK_SECTOR_SIZE];
+
+	if (blk_read(&disk.dev, desc_sector, 1, desc))
+		return false;
+	u64 pos = (u64)disk_u32(desc + 8) * fs->block_size + (u64)(ino - 1) * fs->inode_size;
+	if (blk_read(&disk.dev, pos / BLK_SECTOR_SIZE, 1, raw))
+		return false;
+	const u8 *rec = raw + pos % BLK_SECTOR_SIZE;
+	for (size_t i = 0; i < fs->inode_size; i++)
+		if (rec[i])
+			return false;
+	return true;
+}
+
+static void test_ext2_mkdir_rmdir_and_reuse(void)
+{
+	static u8 big_buf[DIRECT_LIMIT + 37];
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path root, d1, d2, probe;
+	struct file f = { 0 };
+	u16 fb0, fi0, ud0, fb1, fi1, ud1;
+	u8 raw[128];
+	u64 sector;
+
+	reset_disk();
+	if (mount_disk_copy(true, &root)) {
+		check(false, "ext2 dir: mount a private copy for mkdir/rmdir");
+		return;
+	}
+	bool ready = !ext2_read_super(&fs) && read_group_stats(&fs, &fb0, &fi0, &ud0) &&
+		     !path_walk(&root, &root, "/share/probe", 0, &probe);
+	check(ready, "ext2 dir: read baseline group free counts and used_dirs");
+	if (!ready)
+		goto out;
+	unsigned int probe_links = probe.dentry->inode->nlink;
+
+	check(!vfs_mkdir_path(&root, &root, "/share/probe/d1", 0755) &&
+	      !vfs_mkdir_path(&root, &root, "/share/probe/d1/d2", 0700) &&
+	      !path_walk(&root, &root, "/share/probe/d1", 0, &d1) &&
+	      !path_walk(&root, &root, "/share/probe/d1/d2", 0, &d2) &&
+	      probe.dentry->inode->nlink == probe_links + 1 &&
+	      d1.dentry->inode->nlink == 3 && d2.dentry->inode->nlink == 2 &&
+	      (d2.dentry->inode->mode & 07777U) == 0700 &&
+	      read_group_stats(&fs, &fb1, &fi1, &ud1) &&
+	      fb1 == fb0 - 2 && fi1 == fi0 - 2 && ud1 == ud0 + 2 &&
+	      vfs_unlink_path(&root, &root, "/share/probe/d1", AT_REMOVEDIR) == -ENOTEMPTY,
+	      "ext2 dir: mkdir updates nlink, bg_used_dirs_count and rejects non-empty rmdir");
+
+	u32 d1_ino = d1.dentry->inode->ino;
+	u32 d2_ino = d2.dentry->inode->ino;
+	memset(big_buf, 0x5a, sizeof(big_buf));
+	bool file_ok = !vfs_open_path(&root, &root, "/share/probe/d1/d2/big",
+				      O_CREAT | O_EXCL | O_RDWR, &f) &&
+		       vfs_write_at(&f, 0, big_buf, sizeof(big_buf)) == sizeof(big_buf);
+	u32 big_ino = file_ok ? f.inode->ino : 0;
+	vfs_close(&f);
+	check(file_ok && read_group_stats(&fs, &fb1, &fi1, &ud1) &&
+	      fb1 == fb0 - 16 && fi1 == fi0 - 3 && ud1 == ud0 + 2,
+	      "ext2 dir: create 12 KiB+ file inside nested directory");
+
+	check(!vfs_unlink_path(&root, &root, "/share/probe/d1/d2/big", 0) &&
+	      !vfs_unlink_path(&root, &root, "/share/probe/d1/d2", AT_REMOVEDIR) &&
+	      !vfs_unlink_path(&root, &root, "/share/probe/d1", AT_REMOVEDIR) &&
+	      probe.dentry->inode->nlink == probe_links &&
+	      read_group_stats(&fs, &fb1, &fi1, &ud1) &&
+	      fb1 == fb0 && fi1 == fi0 && ud1 == ud0 &&
+	      inode_is_zeroed(&fs, big_ino) && inode_is_zeroed(&fs, d2_ino) &&
+	      inode_is_zeroed(&fs, d1_ino),
+	      "ext2 dir: unlink and rmdir reclaim every direct/indirect block, inode and used_dirs");
+
+	/* 复用刚回收的最低 inode 号，验证 fs->nodes 缓存无陈旧命中。 */
+	check(!vfs_open_path(&root, &root, "/share/probe/reused-ino",
+			     O_CREAT | O_EXCL | O_RDWR, &f) &&
+	      f.inode->ino == d1_ino && vfs_write_at(&f, 0, "ok", 2) == 2 &&
+	      !read_disk_inode(&fs, d1_ino, raw, &sector) &&
+	      (disk_u16(raw) & 0170000) == 0100000 && disk_u32(raw + 4) == 2,
+	      "ext2 dir: reuse reclaimed directory inode as a fresh regular file");
+	vfs_close(&f);
+
+	vfs_umount_tree(root.mnt);
+	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
+	if (mount_disk_copy(false, &root)) {
+		check(false, "ext2 dir: remount after mkdir/rmdir/reuse");
+		return;
+	}
+	check(!vfs_open_path(&root, &root, "/share/probe/reused-ino", O_RDONLY, &f) &&
+	      f.inode->ino == d1_ino && test_ext2_file_matches(&f, (const u8 *)"ok", 2) &&
+	      path_walk(&root, &root, "/share/probe/d1", 0, &d1) == -ENOENT,
+	      "ext2 dir: reused inode and removed dirs survive cold remount");
+	vfs_close(&f);
+out:
+	vfs_close(&f);
+	vfs_umount_tree(root.mnt);
+}
+
+static void test_ext2_multiblock_dir_unlink(void)
+{
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path root, share, many;
+	struct file f = { 0 };
+	u16 fb0, fi0, ud0, fb1, fi1, ud1;
+	char name[64];
+
+	reset_disk();
+	if (mount_disk_copy(true, &root)) {
+		check(false, "ext2 multiblock: mount copy");
+		return;
+	}
+	bool ready = !ext2_read_super(&fs) && read_group_stats(&fs, &fb0, &fi0, &ud0) &&
+		     !path_walk(&root, &root, "/share", 0, &share) &&
+		     !path_walk(&root, &root, "/share/many", 0, &many) &&
+		     many.dentry->inode->size == 2 * TEST_BLOCK_SIZE;
+	check(ready, "ext2 multiblock: locate two-block /share/many directory");
+	if (!ready)
+		goto out;
+	unsigned int share_links = share.dentry->inode->nlink;
+
+	/* 逐个删除跨两个目录块的全部 36 个文件（含第二块块首 offset=0 条目），再删空目录。 */
+	bool all_unlinked = true;
+	for (int i = 0; i < 36; i++) {
+		snprintf(name, sizeof(name), "/share/many/entry-%02d-multi-block-dir", i);
+		if (vfs_unlink_path(&root, &root, name, 0)) {
+			all_unlinked = false;
+			break;
+		}
+	}
+	check(all_unlinked &&
+	      !vfs_open_path(&root, &root, "/share/many/reused-slot",
+			     O_CREAT | O_EXCL | O_RDWR, &f) &&
+	      many.dentry->inode->size == 2 * TEST_BLOCK_SIZE,
+	      "ext2 multiblock: unlink all 36 entries across both blocks and reuse empty slot");
+	vfs_close(&f);
+	check(!vfs_unlink_path(&root, &root, "/share/many/reused-slot", 0) &&
+	      !vfs_unlink_path(&root, &root, "/share/many", AT_REMOVEDIR) &&
+	      share.dentry->inode->nlink == share_links - 1 &&
+	      read_group_stats(&fs, &fb1, &fi1, &ud1) &&
+	      fb1 == fb0 + 2 && fi1 == fi0 + 37 && ud1 == ud0 - 1,
+	      "ext2 multiblock: rmdir reclaims both directory blocks, all 37 inodes and used_dirs");
+out:
+	vfs_close(&f);
+	vfs_umount_tree(root.mnt);
+}
+
+static void test_ext2_open_unlink_deferred(void)
+{
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path root, tmp;
+	struct file reader = { 0 }, f = { 0 };
+	struct minux_stat st;
+	u16 fb0, fi0, ud0, fb1, fi1, ud1;
+	u8 raw[128], tail[8];
+	u64 sector;
+
+	reset_disk();
+	if (mount_disk_copy(true, &root)) {
+		check(false, "ext2 deferred: mount copy");
+		return;
+	}
+	bool ready = !ext2_read_super(&fs) && read_group_stats(&fs, &fb0, &fi0, &ud0) &&
+		     !vfs_open_path(&root, &root, "/share/probe/pattern", O_RDWR, &reader);
+	check(ready, "ext2 deferred: open 17 KiB+ pattern file before unlink");
+	if (!ready)
+		goto out;
+	u32 pat_ino = reader.inode->ino;
+	size_t orig_size = reader.inode->size;
+
+	/* 打开期间 unlink：名字消失且盘上 i_links=0，但块与 inode 暂不释放，仍可续写与读回。 */
+	check(!vfs_unlink_path(&root, &root, "/share/probe/pattern", 0) &&
+	      path_walk(&root, &root, "/share/probe/pattern", 0, &tmp) == -ENOENT &&
+	      !read_disk_inode(&fs, pat_ino, raw, &sector) && disk_u16(raw + 26) == 0 &&
+	      read_group_stats(&fs, &fb1, &fi1, &ud1) && fb1 == fb0 && fi1 == fi0 &&
+	      !vfs_stat_file(&reader, &st) && st.st_nlink == 0 && st.st_blocks == 38 &&
+	      vfs_write_at(&reader, orig_size + TEST_BLOCK_SIZE, "tail", 4) == 4 &&
+	      vfs_read_at(&reader, orig_size + TEST_BLOCK_SIZE, tail, 4) == 4 &&
+	      !memcmp(tail, "tail", 4) &&
+	      read_group_stats(&fs, &fb1, &fi1, &ud1) && fb1 == fb0 - 1 && fi1 == fi0,
+	      "ext2 deferred: unlinked open file stays writable and holds blocks until close");
+
+	/* 关闭最后句柄：连同 unlink 后新分配的块一并回收，inode 清零并可复用。 */
+	vfs_close(&reader);
+	check(read_group_stats(&fs, &fb1, &fi1, &ud1) &&
+	      fb1 == fb0 + 19 && fi1 == fi0 + 1 && ud1 == ud0 &&
+	      inode_is_zeroed(&fs, pat_ino) &&
+	      !vfs_open_path(&root, &root, "/share/probe/pattern", O_CREAT | O_EXCL | O_RDWR, &f) &&
+	      f.inode->ino == pat_ino && !f.inode->size,
+	      "ext2 deferred: closing last handle reclaims all 20 blocks and frees inode for reuse");
+	vfs_close(&f);
+out:
+	vfs_close(&reader);
+	vfs_close(&f);
+	vfs_umount_tree(root.mnt);
+}
+
+static void test_ext2_rename_and_overwrite(void)
+{
+	struct ext2_fs fs = { .dev = &disk.dev };
+	struct path root, probe, bin, moved;
+	struct file victim = { 0 }, f = { 0 };
+	u16 fb0, fi0, ud0, fb1, fi1, ud1;
+	u8 buf[16];
+
+	reset_disk();
+	if (mount_disk_copy(true, &root)) {
+		check(false, "ext2 rename: mount copy");
+		return;
+	}
+	bool ready = !ext2_read_super(&fs) && read_group_stats(&fs, &fb0, &fi0, &ud0) &&
+		     !path_walk(&root, &root, "/share/probe", 0, &probe) &&
+		     !path_walk(&root, &root, "/bin", 0, &bin);
+	check(ready, "ext2 rename: read initial counts");
+	if (!ready)
+		goto out;
+
+	/* 同块重命名覆盖正在打开的文件，并验证 RENAME_NOREPLACE 与延迟回收。 */
+	bool open_ov = !vfs_open_path(&root, &root, "/share/probe/src",
+				      O_CREAT | O_EXCL | O_RDWR, &f) &&
+		       vfs_write_at(&f, 0, "fresh", 5) == 5;
+	vfs_close(&f);
+	open_ov &= !vfs_open_path(&root, &root, "/share/probe/pattern", O_RDONLY, &victim);
+	u32 pat_ino = open_ov ? victim.inode->ino : 0;
+	open_ov &= vfs_rename_path(&root, "/share/probe/src", &root, "/share/probe/pattern",
+				   &root, RENAME_NOREPLACE) == -EEXIST &&
+		   !vfs_rename_path(&root, "/share/probe/src", &root, "/share/probe/pattern",
+				    &root, 0) &&
+		   vfs_read_at(&victim, 0, buf, 4) == 4 && buf[1] == 17 &&
+		   !vfs_open_path(&root, &root, "/share/probe/pattern", O_RDONLY, &f) &&
+		   test_ext2_file_matches(&f, (const u8 *)"fresh", 5);
+	vfs_close(&f);
+	vfs_close(&victim);
+	check(open_ov && inode_is_zeroed(&fs, pat_ino) &&
+	      read_group_stats(&fs, &fb1, &fi1, &ud1) &&
+	      fb1 == fb0 + 18 && fi1 == fi0 && ud1 == ud0,
+	      "ext2 rename: same-block overwrite defers reclaim of open victim and updates entry");
+
+	/* 跨目录移动目录并覆盖空目录：校验 .. 指向新父目录、nlink、used_dirs 与冷重挂。 */
+	unsigned int probe_links = probe.dentry->inode->nlink;
+	unsigned int bin_links = bin.dentry->inode->nlink;
+	check(!vfs_mkdir_path(&root, &root, "/share/probe/sub", 0755) &&
+	      !vfs_open_path(&root, &root, "/share/probe/sub/item", O_CREAT | O_EXCL | O_RDWR, &f) &&
+	      vfs_write_at(&f, 0, "moved", 5) == 5,
+	      "ext2 rename: populate source directory");
+	vfs_close(&f);
+	check(!vfs_mkdir_path(&root, &root, "/bin/dst-dir", 0755) &&
+	      vfs_rename_path(&root, "/share/probe/sub", &root, "/share/many",
+			      &root, 0) == -ENOTEMPTY &&
+	      !vfs_rename_path(&root, "/share/probe/sub", &root, "/bin/dst-dir", &root, 0) &&
+	      probe.dentry->inode->nlink == probe_links &&
+	      bin.dentry->inode->nlink == bin_links + 1 &&
+	      read_group_stats(&fs, &fb1, &fi1, &ud1) && ud1 == ud0 + 1,
+	      "ext2 rename: cross-dir directory overwrite updates parent links and used_dirs");
+
+	vfs_umount_tree(root.mnt);
+	memset(disk.dev.cache, 0, sizeof(disk.dev.cache));
+	if (mount_disk_copy(false, &root)) {
+		check(false, "ext2 rename: cold remount");
+		return;
+	}
+	check(!path_walk(&root, &root, "/bin/dst-dir/..", 0, &moved) &&
+	      !path_walk(&root, &root, "/bin", 0, &bin) &&
+	      moved.dentry->inode->ino == bin.dentry->inode->ino &&
+	      !vfs_open_path(&root, &root, "/bin/dst-dir/item", O_RDONLY, &f) &&
+	      test_ext2_file_matches(&f, (const u8 *)"moved", 5) &&
+	      path_walk(&root, &root, "/share/probe/sub", 0, &moved) == -ENOENT,
+	      "ext2 rename: updated .. pointer and moved child survive cold remount");
+	vfs_close(&f);
+out:
+	vfs_close(&victim);
+	vfs_close(&f);
+	vfs_umount_tree(root.mnt);
+}
+
+void test_ext2_dir_ops(void)
+{
+	test_ext2_mkdir_rmdir_and_reuse();
+	test_ext2_multiblock_dir_unlink();
+	test_ext2_open_unlink_deferred();
+	test_ext2_rename_and_overwrite();
+}
+
 /* 任一侧没有复制的扇区仍等于启动盘。空闲块里的残留数据可以不同。 */
 static bool match_allocated_sectors(const struct ext2_fs *fs, const u8 *bitmap,
 				    const struct disk_snapshot *touched,
@@ -904,17 +1203,40 @@ static bool prepare_full_directory(struct disk_snapshot *before, char *name)
 	return ready;
 }
 
-enum recovery_operation { RECOVERY_CREATE, RECOVERY_EXTEND, RECOVERY_TRUNCATE };
+enum recovery_operation {
+	RECOVERY_CREATE,
+	RECOVERY_EXTEND,
+	RECOVERY_TRUNCATE,
+	RECOVERY_MKDIR,
+	RECOVERY_UNLINK,
+	RECOVERY_RMDIR,
+	RECOVERY_RENAME_FILE,
+	RECOVERY_RENAME_DIR,
+};
 
 struct recovery_case {
 	enum recovery_operation operation;
-	const char *label, *name, *observe;
+	const char *label, *name, *target, *observe;
 	const struct disk_snapshot *before;
 };
 
 #define EXTEND_PREFIX 7U
 #define EXTEND_OFFSET (DIRECT_LIMIT - EXTEND_PREFIX)
 static const char extend_data[] = "direct+indirect\n";
+
+static bool prepare_empty_dir_snapshot(struct disk_snapshot *before, const char *dir_path)
+{
+	struct path root;
+
+	reset_disk();
+	if (mount_disk_copy(true, &root))
+		return false;
+	bool ok = !vfs_mkdir_path(&root, &root, dir_path, 0755);
+	if (ok)
+		*before = disk.image;
+	vfs_umount_tree(root.mnt);
+	return ok;
+}
 
 static int start_recovery_case(const struct recovery_case *test, struct path *root, struct file *file)
 {
@@ -949,6 +1271,15 @@ static ssize_t run_recovery_case(const struct recovery_case *test, struct path *
 		err = vfs_open_path(root, root, test->name, O_WRONLY | O_TRUNC, &opened);
 		vfs_close(&opened);
 		return err;
+	case RECOVERY_MKDIR:
+		return vfs_mkdir_path(root, root, test->name, 0755);
+	case RECOVERY_UNLINK:
+		return vfs_unlink_path(root, root, test->name, 0);
+	case RECOVERY_RMDIR:
+		return vfs_unlink_path(root, root, test->name, AT_REMOVEDIR);
+	case RECOVERY_RENAME_FILE:
+	case RECOVERY_RENAME_DIR:
+		return vfs_rename_path(root, test->name, root, test->target, root, 0);
 	}
 	return -EINVAL;
 }
@@ -966,12 +1297,26 @@ static bool recovery_visible(const struct recovery_case *test, struct path *root
 			     struct file *file, size_t old_size, size_t committed)
 {
 	char buf[EXTEND_PREFIX];
-	struct file created;
+	struct file created = { 0 };
+	struct path p;
 
 	switch (test->operation) {
 	case RECOVERY_CREATE:
+	case RECOVERY_MKDIR:
 		return file->inode->size == old_size &&
-		       vfs_open_path(root, root, test->name, O_RDONLY, &created) == -ENOENT;
+		       path_walk(root, root, test->name, 0, &p) == -ENOENT;
+	case RECOVERY_UNLINK:
+	case RECOVERY_RMDIR:
+		return file->inode->size == old_size &&
+		       !path_walk(root, root, test->name, 0, &p);
+	case RECOVERY_RENAME_FILE:
+		return !path_walk(root, root, test->name, 0, &p) &&
+		       !path_walk(root, root, test->target, 0, &p) &&
+		       !vfs_open_path(root, root, test->target, O_RDONLY, &created) &&
+		       (old_size = created.inode->size, vfs_close(&created), old_size == 0);
+	case RECOVERY_RENAME_DIR:
+		return !path_walk(root, root, test->name, 0, &p) &&
+		       path_walk(root, root, test->target, 0, &p) == -ENOENT;
 	case RECOVERY_EXTEND:
 		if (committed &&
 		    (vfs_read_at(file, EXTEND_OFFSET, buf, committed) != (ssize_t)committed ||
@@ -1018,8 +1363,11 @@ static void test_failed_rollback(const struct recovery_case *test, unsigned int 
 				      O_CREAT | O_EXCL | O_WRONLY, &opened) == -EIO;
 	rejected &= vfs_write_at(&unrelated, 0, &head, 1) == -EIO;
 	rejected &= vfs_open_path(&root, &root, child_path, O_WRONLY | O_TRUNC, &opened) == -EIO;
+	rejected &= vfs_mkdir_path(&root, &root, "/share/probe/blocked-dir", 0755) == -EIO;
+	rejected &= vfs_unlink_path(&root, &root, child_path, 0) == -EIO;
+	rejected &= vfs_rename_path(&root, child_path, &root, "/bin/blocked-mv", &root, 0) == -EIO;
 	check_recovery(rejected && disk.writes == writes, test, fault,
-		       "reject create, write and truncate without issuing any more writes");
+		       "reject all further writes and dir ops without issuing any more writes");
 	check_recovery(vfs_read_at(&unrelated, 0, &byte, 1) == 1 && byte == head, test, fault,
 		       "keep unrelated data readable");
 out:
@@ -1098,12 +1446,16 @@ static void test_recovery_case(const struct recovery_case *test)
 
 void test_ext2_recovery(void)
 {
-	static struct disk_snapshot full_dir;
+	static struct disk_snapshot full_dir, empty_dir;
 	char long_name[VFS_PATH_MAX];
 	const struct recovery_case cases[] = {
-		{ RECOVERY_CREATE, "create in existing block", "/share/probe/recover", probe_dir, NULL },
-		{ RECOVERY_EXTEND, "extend across direct blocks", NULL, "/share/many/entry-00-multi-block-dir", NULL },
-		{ RECOVERY_TRUNCATE, "truncate", "/share/probe/pattern", "/share/probe/pattern", NULL },
+		{ RECOVERY_CREATE, "create in existing block", "/share/probe/recover", NULL, probe_dir, NULL },
+		{ RECOVERY_EXTEND, "extend across direct blocks", NULL, NULL, "/share/many/entry-00-multi-block-dir", NULL },
+		{ RECOVERY_TRUNCATE, "truncate", "/share/probe/pattern", NULL, "/share/probe/pattern", NULL },
+		{ RECOVERY_MKDIR, "mkdir", "/share/probe/rec-dir", NULL, probe_dir, NULL },
+		{ RECOVERY_UNLINK, "unlink indirect file", "/share/probe/pattern", NULL, probe_dir, NULL },
+		{ RECOVERY_RENAME_FILE, "rename overwrite", "/share/probe/pattern",
+		  "/share/many/entry-00-multi-block-dir", probe_dir, NULL },
 	};
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
@@ -1111,8 +1463,20 @@ void test_ext2_recovery(void)
 	bool ready = prepare_full_directory(&full_dir, long_name);
 	check(ready, "ext2 recovery: prepare a full directory");
 	if (ready) {
-		const struct recovery_case grow = { RECOVERY_CREATE, "grow directory", long_name, probe_dir, &full_dir };
+		const struct recovery_case grow = { RECOVERY_CREATE, "grow directory", long_name, NULL, probe_dir, &full_dir };
 
 		test_recovery_case(&grow);
+	}
+	ready = prepare_empty_dir_snapshot(&empty_dir, "/share/probe/rec-empty");
+	check(ready, "ext2 recovery: prepare an empty directory for rmdir and rename");
+	if (ready) {
+		const struct recovery_case dir_cases[] = {
+			{ RECOVERY_RMDIR, "rmdir", "/share/probe/rec-empty", NULL, probe_dir, &empty_dir },
+			{ RECOVERY_RENAME_DIR, "rename dir cross-parent", "/share/probe/rec-empty",
+			  "/bin/rec-moved", probe_dir, &empty_dir },
+		};
+
+		for (size_t i = 0; i < sizeof(dir_cases) / sizeof(dir_cases[0]); i++)
+			test_recovery_case(&dir_cases[i]);
 	}
 }
