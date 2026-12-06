@@ -296,10 +296,67 @@ static void test_ls_lah(void)
 	(void)unlink("/tmp/tools-err");
 }
 
+static void test_clear(void)
+{
+	char out[64];
+	char err[128];
+
+	/* 默认输出归位、清屏并清回滚缓冲；-x 保留回滚缓冲。 */
+	char *cl_default[] = { "/bin/clear", NULL };
+	REQUIRE(run_cmd(cl_default, NULL, out, sizeof(out)) == 0);
+	REQUIRE(!strcmp(out, "\033[H\033[2J\033[3J"));
+
+	char *cl_x[] = { "/bin/clear", "-x", NULL };
+	REQUIRE(run_cmd(cl_x, NULL, out, sizeof(out)) == 0);
+	REQUIRE(!strcmp(out, "\033[H\033[2J"));
+
+	char *cl_end[] = { "/bin/clear", "--", NULL };
+	REQUIRE(run_cmd(cl_end, NULL, out, sizeof(out)) == 0);
+	REQUIRE(!strcmp(out, "\033[H\033[2J\033[3J"));
+
+	char *cl_x_end[] = { "/bin/clear", "-x", "--", NULL };
+	REQUIRE(run_cmd(cl_x_end, NULL, out, sizeof(out)) == 0);
+	REQUIRE(!strcmp(out, "\033[H\033[2J"));
+
+	/* 未知选项、孤立 '-' 与多余位置参数均应失败且不污染标准输出。 */
+	char *cl_bad_opt[] = { "/bin/clear", "-z", NULL };
+	REQUIRE(run_cmd(cl_bad_opt, NULL, out, sizeof(out)) == 1 && out[0] == '\0');
+	REQUIRE(read_file_str("/tmp/tools-err", err, sizeof(err)) > 0);
+	REQUIRE(!strcmp(err, "usage: /bin/clear [-x]\n"));
+
+	char *cl_extra[] = { "/bin/clear", "extra", NULL };
+	REQUIRE(run_cmd(cl_extra, NULL, out, sizeof(out)) == 1 && out[0] == '\0');
+
+	char *cl_dash[] = { "/bin/clear", "-", NULL };
+	REQUIRE(run_cmd(cl_dash, NULL, out, sizeof(out)) == 1 && out[0] == '\0');
+
+	/* 标准输出关闭时应报错并返回非零。 */
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (pid == 0) {
+		int efd = open("/tmp/tools-err", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		REQUIRE(efd >= 0);
+		if (efd != STDERR_FILENO) {
+			dup3(efd, STDERR_FILENO, 0);
+			close(efd);
+		}
+		close(STDOUT_FILENO);
+		char *argv[] = { "/bin/clear", NULL };
+		execve(argv[0], argv, NULL);
+		_exit(127);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+	REQUIRE(read_file_str("/tmp/tools-err", err, sizeof(err)) > 0);
+	REQUIRE(strstr(err, "/bin/clear: write <stdout>: ") != NULL);
+	(void)unlink("/tmp/tools-err");
+}
+
 int main(void)
 {
 	test_mkdir_cp_mv_rm();
 	test_head_tail_grep_tee();
 	test_ls_lah();
+	test_clear();
 	return 0;
 }
