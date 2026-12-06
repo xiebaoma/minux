@@ -2,6 +2,7 @@
 #include <minux/errno.h>
 #include <minux/fcntl.h>
 #include <minux/fs.h>
+#include <minux/irq.h>
 #include <minux/limits.h>
 #include <minux/slab.h>
 #include <minux/stddef.h>
@@ -126,6 +127,26 @@ long sys_dup3(int oldfd, int newfd, int flags)
 	if (previous)
 		file_put(previous);
 	return newfd;
+}
+
+long sys_fcntl(int fd, unsigned int cmd, unsigned int arg)
+{
+	struct file *file = fd_get_file(fd);
+	unsigned long irq;
+
+	if (!file)
+		return -EBADF;
+	switch (cmd) {
+	case F_GETFL:
+		return file->access | file->flags;
+	case F_SETFL:
+		irq = arch_local_irq_save();
+		file->flags = (file->flags & ~FILE_STATUS_FLAGS) | (arg & FILE_STATUS_FLAGS);
+		arch_local_irq_restore(irq);
+		return 0;
+	default:
+		return -EINVAL;
+	}
 }
 
 long sys_ioctl(int fd, unsigned int cmd, uintptr_t arg)

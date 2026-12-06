@@ -107,7 +107,7 @@ struct file {
 	size_t pos;
 	unsigned int refs;
 	int access;
-	int flags;
+	int flags; /* 共享的文件状态标志，访问模式单独保存在 access。 */
 	struct spinlock pos_lock;
 };
 

@@ -61,6 +61,20 @@ int open(const char *path, int flags, ...)
 	return openat(AT_FDCWD, path, flags, mode);
 }
 
+int fcntl(int fd, int cmd, ...)
+{
+	int arg = 0;
+
+	if (cmd == F_SETFL) {
+		__builtin_va_list ap;
+
+		__builtin_va_start(ap, cmd);
+		arg = __builtin_va_arg(ap, int);
+		__builtin_va_end(ap);
+	}
+	return __syscall_ret(__syscall3(__NR_fcntl, fd, cmd, arg));
+}
+
 off_t lseek(int fd, off_t offset, int whence)
 {
 	return __syscall_ret(__syscall3(__NR_lseek, fd, offset, (unsigned int)whence));
@@ -120,7 +134,12 @@ int ioctl(int fd, unsigned long request, ...)
 
 int pipe(int fds[2])
 {
-	return __syscall_ret(__syscall2(__NR_pipe2, (long)fds, 0));
+	return pipe2(fds, 0);
+}
+
+int pipe2(int fds[2], int flags)
+{
+	return __syscall_ret(__syscall2(__NR_pipe2, (long)fds, flags));
 }
 
 int chdir(const char *path)

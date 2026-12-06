@@ -11,6 +11,7 @@ struct pt_regs;
 
 long sys_getcwd(uintptr_t buf, size_t size);
 long sys_dup3(int oldfd, int newfd, int flags);
+long sys_fcntl(int fd, unsigned int cmd, unsigned int arg);
 long sys_ioctl(int fd, unsigned int cmd, uintptr_t arg);
 long sys_mkdirat(int dirfd, uintptr_t pathname, unsigned int mode);
 long sys_unlinkat(int dirfd, uintptr_t pathname, int flags);

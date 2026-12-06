@@ -368,6 +368,21 @@ wait_probe_tty:
     lhu     t1, 0(sp)
     li      t0, 0x0a5a
     bne     t0, t1, .Lfail
+
+    /* 'u' 仍在编辑缓冲区，只有换行提交后才能读到。 */
+    li      a0, 0
+    li      a1, F_SETFL
+    li      a2, O_NONBLOCK
+    li      a7, __NR_fcntl
+    ecall
+    expect_result 0
+    tty_read sp, 8, -EAGAIN
+    probe_action WAIT_PROBE_TTY_NEWLINE
+    tty_read sp, 8, 2
+    lhu     t1, 0(sp)
+    li      t0, 0x0a75
+    bne     t0, t1, .Lfail
+    tty_read sp, 8, -EAGAIN
     j       .Ldone
 
     .globl wait_probe_files
