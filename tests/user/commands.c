@@ -5,8 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../../user/sh_complete.h"
 #include "../../user/sh_parse.h"
 
 #define REQUIRE(expr) do { if (!(expr)) _exit(__LINE__); } while (0)
@@ -361,6 +363,112 @@ static void test_shell_parser(void)
 	}
 }
 
+static void create_empty_file(const char *path)
+{
+	int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+	REQUIRE(fd >= 0 && close(fd) == 0);
+}
+
+static void test_shell_completion(void)
+{
+	struct sh_completion comp = { 0 };
+
+	REQUIRE(mkdir("/tmp/tab-unit", 0755) == 0);
+	REQUIRE(mkdir("/tmp/tab-unit/subdir", 0755) == 0);
+	create_empty_file("/tmp/tab-unit/hello.c");
+	create_empty_file("/tmp/tab-unit/prefix-alpha");
+	create_empty_file("/tmp/tab-unit/prefix-beta");
+	create_empty_file("/tmp/tab-unit/subdir/inside");
+	create_empty_file("/tmp/tab-unit/with space.txt");
+	create_empty_file("/tmp/tab-unit/.hidden");
+	REQUIRE(chdir("/tmp/tab-unit") == 0);
+
+	/* 唯一文件补全并追加空格。 */
+	REQUIRE(complete_line("cat he", 6, 6, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat hello.c ") && comp.cursor == 12);
+	free_completion(&comp);
+
+	/* 唯一目录补全追加斜杠，便于继续补全子路径。 */
+	REQUIRE(complete_line("cd su", 5, 5, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && comp.matches[0].is_dir && !strcmp(comp.line, "cd subdir/") &&
+		comp.cursor == 10);
+	free_completion(&comp);
+
+	/* 子目录内相对路径补全。 */
+	REQUIRE(complete_line("cat subdir/in", 13, 13, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat subdir/inside ") && comp.cursor == 18);
+	free_completion(&comp);
+
+	/* 多个相同前缀项：补齐最长公共前缀并返回全部候选。 */
+	REQUIRE(complete_line("cat pr", 6, 6, 511, &comp) == 0);
+	REQUIRE(comp.count == 2 && !strcmp(comp.line, "cat prefix-") && comp.cursor == 11);
+	REQUIRE(!strcmp(comp.matches[0].name, "prefix-alpha") &&
+		!strcmp(comp.matches[1].name, "prefix-beta"));
+	free_completion(&comp);
+
+	/* 已经是公共前缀时保持文本不变，仍返回候选列表。 */
+	REQUIRE(complete_line("cat prefix-", 11, 11, 511, &comp) == 0);
+	REQUIRE(comp.count == 2 && !strcmp(comp.line, "cat prefix-") && comp.cursor == 11);
+	free_completion(&comp);
+
+	/* 参数位空前缀列出非隐藏项；显式点前缀才匹配隐藏文件。 */
+	REQUIRE(complete_line("cat ", 4, 4, 511, &comp) == 0);
+	REQUIRE(comp.count == 5 && !strcmp(comp.line, "cat "));
+	free_completion(&comp);
+	REQUIRE(complete_line("cat .h", 6, 6, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat .hidden ") && comp.cursor == 12);
+	free_completion(&comp);
+
+	/* 含空格的文件名自动加引号，已打开引号则正常闭合。 */
+	REQUIRE(complete_line("cat wi", 6, 6, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat \"with space.txt\" ") &&
+		comp.cursor == 21);
+	free_completion(&comp);
+	REQUIRE(complete_line("cat \"with s", 11, 11, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat \"with space.txt\" ") &&
+		comp.cursor == 21);
+	free_completion(&comp);
+
+	/* 行中补全且后方已有空格时不重复追加空格；支持重定向与管道。 */
+	REQUIRE(complete_line("cat he foo", 10, 6, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat hello.c foo") && comp.cursor == 11);
+	free_completion(&comp);
+	REQUIRE(complete_line("cat<he", 6, 6, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat<hello.c ") && comp.cursor == 12);
+	free_completion(&comp);
+	REQUIRE(complete_line("echo hi | cat he", 16, 16, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "echo hi | cat hello.c ") &&
+		comp.cursor == 22);
+	free_completion(&comp);
+
+	/* 命令位通过 PATH 与内置 cd 补全；空白命令行不做展开。 */
+	REQUIRE(complete_line("ec", 2, 2, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "echo ") && comp.cursor == 5);
+	free_completion(&comp);
+	REQUIRE(complete_line("  ", 2, 2, 511, &comp) == 0);
+	REQUIRE(comp.count == 0 && !strcmp(comp.line, "  ") && comp.cursor == 2);
+	free_completion(&comp);
+
+	/* 绝对路径与无匹配情况。 */
+	REQUIRE(complete_line("cat /tmp/tab-unit/he", 20, 20, 511, &comp) == 0);
+	REQUIRE(comp.count == 1 && !strcmp(comp.line, "cat /tmp/tab-unit/hello.c ") &&
+		comp.cursor == 26);
+	free_completion(&comp);
+	REQUIRE(complete_line("cat zzz", 7, 7, 511, &comp) == 0);
+	REQUIRE(comp.count == 0 && !strcmp(comp.line, "cat zzz") && comp.cursor == 7);
+	free_completion(&comp);
+
+	REQUIRE(chdir("/") == 0);
+	REQUIRE(unlink("/tmp/tab-unit/.hidden") == 0);
+	REQUIRE(unlink("/tmp/tab-unit/with space.txt") == 0);
+	REQUIRE(unlink("/tmp/tab-unit/subdir/inside") == 0);
+	REQUIRE(rmdir("/tmp/tab-unit/subdir") == 0);
+	REQUIRE(unlink("/tmp/tab-unit/prefix-beta") == 0);
+	REQUIRE(unlink("/tmp/tab-unit/prefix-alpha") == 0);
+	REQUIRE(unlink("/tmp/tab-unit/hello.c") == 0);
+	REQUIRE(rmdir("/tmp/tab-unit") == 0);
+}
+
 static void check_script(const char *shell, const char *script, int expected, int limit_fds)
 {
 	int fd = open("/tmp/script", O_WRONLY | O_TRUNC);
@@ -566,6 +674,7 @@ int main(int argc, char **argv, char **envp)
 	test_libc_v13();
 	test_libc_v14();
 	test_shell_parser();
+	test_shell_completion();
 	test_shell_status();
 	test_write_all();
 	test_wc_write_failure();

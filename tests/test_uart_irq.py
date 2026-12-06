@@ -455,6 +455,49 @@ def main(args):
             raise RuntimeError(f"unexpected tail output: {tail_out!r}")
         command_output(b"rm -rf /tmp/tooltest")
 
+        # Tab completion: unique file, shared prefix listing, directory chaining and command completion.
+        command_output(b"mkdir -p /tmp/tabtest/sub")
+        command_output(b"echo hello-tab > /tmp/tabtest/hello.c")
+        command_output(b"echo one-tab > /tmp/tabtest/shared-one")
+        command_output(b"echo two-tab > /tmp/tabtest/shared-two")
+        command_output(b"echo sub-tab > /tmp/tabtest/sub/nested")
+        command_output(b"cd /tmp/tabtest")
+
+        send(b"cat he\t")
+        completed = wait_for(b"cat hello.c ", prompt)
+        send(b"\n")
+        tab_out = wait_for(b"hello-tab\r\n", completed)
+        prompt = wait_for(PROMPT, wait_for(b": exit 0\r\n", tab_out))
+
+        send(b"cat sh\t")
+        listed = wait_for(b"shared-one  shared-two\r\n", prompt)
+        redrawn = wait_for(PROMPT + b"\x1b7cat shared-", listed)
+        send(b"o\t\n")
+        tab_one = wait_for(b"one-tab\r\n", redrawn)
+        prompt = wait_for(PROMPT, wait_for(b": exit 0\r\n", tab_one))
+
+        # Directory completion appends '/' and allows chained completion in one burst.
+        send(b"cat su\tn\t\n")
+        tab_sub = wait_for(b"sub-tab\r\n", prompt)
+        prompt = wait_for(PROMPT, wait_for(b": exit 0\r\n", tab_sub))
+
+        # Re-anchored prompt after listing keeps cursor editing and history working.
+        send(b"cat s\t")
+        listed = wait_for(b"shared-one  shared-two  sub/\r\n", prompt)
+        redrawn = wait_for(PROMPT + b"\x1b7cat s", listed)
+        send(b"\x1b[A")
+        recalled = wait_for(b"cat sub/nested \x1b[K", redrawn)
+        send(b"\x03")
+        prompt = wait_for(b"^C\r\n", recalled)
+
+        # Command completion via PATH.
+        send(b"ec\ttab-cmd\n")
+        tab_cmd = wait_for(b"tab-cmd\r\n", prompt)
+        prompt = wait_for(PROMPT, wait_for(b": exit 0\r\n", tab_cmd))
+
+        command_output(b"cd /")
+        command_output(b"rm -rf /tmp/tabtest")
+
         recovery = command_output(b"/test/commands pipeline-recovery")
         probe = re.search(rb"user task (\d+): exec /test/commands\r\n", recovery)
         if not probe or b"user task " + probe[1] + b": exit 0\r\n" not in recovery:
