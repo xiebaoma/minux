@@ -31,6 +31,7 @@ extern const char wait_probe_libc[];
 extern const char wait_probe_tools[];
 extern const char wait_probe_time[];
 extern const char wait_probe_poll[];
+extern const char wait_probe_proc[];
 extern const char wait_probe_pgrp[];
 extern const char wait_probe_signal[];
 
@@ -198,6 +199,18 @@ void test_user_poll(void)
 {
 	test_runtime_user_probe(wait_probe_poll, "/test/poll",
 				"ppoll: multiple fds, pipe events, timeout, faults and temporary signal mask");
+}
+
+void test_user_proc(void)
+{
+	struct inode *inode;
+	bool ready = !vfs_lookup(root_inode, "/proc/meminfo", &inode) &&
+		     !vfs_lookup(root_inode, "/proc/uptime", &inode);
+
+	check(ready, "procfs: locate permanent memory and uptime files");
+	if (ready)
+		test_runtime_user_probe(wait_probe_proc, "/test/proc",
+					"procfs: directory, read-only snapshots, memory, uptime and PID lifecycle");
 }
 
 void test_user_wait(void)

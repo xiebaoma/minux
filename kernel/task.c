@@ -6,8 +6,10 @@
 #include <minux/limits.h>
 #include <minux/mm.h>
 #include <minux/page.h>
+#include <minux/procfs.h>
 #include <minux/signal.h>
 #include <minux/slab.h>
+#include <minux/string.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
 #include <minux/wait.h>
@@ -55,6 +57,13 @@ static void detach_child(struct task_struct *child)
 	child->parent = NULL;
 }
 
+static void task_unpublish(struct task_struct *task)
+{
+	list_del_init(&task->task_node);
+	if (task->pid > 0)
+		procfs_forget_pid(task->pid);
+}
+
 static void detach_children(struct task_struct *parent)
 {
 	struct task_struct *child, *next;
@@ -62,7 +71,7 @@ static void detach_children(struct task_struct *parent)
 	list_for_each_entry_safe(child, next, &parent->children, sibling) {
 		detach_child(child);
 		if (child->state == TASK_ZOMBIE) {
-			list_del_init(&child->task_node);
+			task_unpublish(child);
 			kfree(child);
 		}
 	}
@@ -76,7 +85,7 @@ void task_reap_dead(struct task_struct *task)
 		task->state = TASK_ZOMBIE;
 		wake_up_all(&task->parent->child_wait);
 	} else {
-		list_del_init(&task->task_node);
+		task_unpublish(task);
 		kfree(task);
 	}
 }
@@ -169,17 +178,19 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 	if (!task)
 		return NULL;
 
+	/* 从分配 PID 到发布保持关中断，使任务表按 PID 递增。 */
 	flags = arch_local_irq_save();
 	if (next_user_pid <= INT_MAX)
 		task->pid = next_user_pid++;
-	arch_local_irq_restore(flags);
 	if (!task->pid) {
+		arch_local_irq_restore(flags);
 		task_release_resources(task);
 		kfree(task);
 		return NULL;
 	}
 
 	task->mm = mm;
+	memcpy(task->comm, "task", sizeof("task"));
 	if (current->mm) {
 		task->parent = current;
 		task->pgid = current->pgid;
@@ -191,6 +202,7 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 	task->context = arch_init_user_thread(task_stack_top(task), task_start,
 					     user_pc, user_sp);
 	task_publish(task);
+	arch_local_irq_restore(flags);
 	return task;
 }
 
@@ -218,6 +230,7 @@ int task_fork(const struct pt_regs *regs)
 	fdtable_inherit(&child->files, &current->files);
 	child->parent = current;
 	child->pgid = current->pgid;
+	memcpy(child->comm, current->comm, sizeof(child->comm));
 	child->sig_ignore = current->sig_ignore;
 	child->sig_blocked = current->sig_blocked;
 	pid = next_user_pid++;
@@ -240,7 +253,7 @@ bool task_destroy(struct task_struct *task)
 		return false;
 	}
 	list_del_init(&task->run_list);
-	list_del_init(&task->task_node);
+	task_unpublish(task);
 	task->state = TASK_DEAD;
 	detach_children(task);
 	if (task->parent) {
@@ -266,6 +279,34 @@ struct task_struct *task_find_by_pid_locked(int pid)
 			return task;
 	}
 	return NULL;
+}
+
+bool task_get_info(int pid, struct task_info *out)
+{
+	unsigned long flags = arch_local_irq_save();
+	const struct task_struct *task = task_find_by_pid_locked(pid);
+	bool present = task && task->state != TASK_DEAD;
+
+	if (present && out) {
+		out->ppid = task->parent ? task->parent->pid : 0;
+		out->pgid = task->pgid;
+		out->state = task->state;
+		memcpy(out->comm, task->comm, sizeof(out->comm));
+	}
+	arch_local_irq_restore(flags);
+	return present;
+}
+
+void task_for_each_pid(int first, bool (*visit)(int pid, void *arg), void *arg)
+{
+	unsigned long flags = arch_local_irq_save();
+	const struct task_struct *task;
+
+	list_for_each_entry(task, &user_tasks, task_node) {
+		if (task->pid >= first && task->state != TASK_DEAD && !visit(task->pid, arg))
+			break;
+	}
+	arch_local_irq_restore(flags);
 }
 
 bool task_pgid_exists_locked(int pgid)
@@ -407,7 +448,7 @@ int task_wait_child(int pid, bool nohang, int *status)
 	} else if (wait.zombie) {
 		result = wait.zombie->pid;
 		*status = wait.zombie->exit_status;
-		list_del_init(&wait.zombie->task_node);
+		task_unpublish(wait.zombie);
 		detach_child(wait.zombie);
 		kfree(wait.zombie);
 	} else {

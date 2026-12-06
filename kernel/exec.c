@@ -118,6 +118,17 @@ static int prepare_image(const char *path, const char *const argv[], const char 
 	return err;
 }
 
+static void set_task_comm(struct task_struct *task, const char *path)
+{
+	const char *name = path;
+
+	for (const char *p = path; *p; p++)
+		if (*p == '/')
+			name = p + 1;
+	strncpy(task->comm, name, sizeof(task->comm) - 1);
+	task->comm[sizeof(task->comm) - 1] = '\0';
+}
+
 int start_init_process(void)
 {
 	const char *const argv[] = { "/init", NULL }, *const envp[] = { NULL };
@@ -142,6 +153,7 @@ int start_init_process(void)
 		goto fail;
 	}
 	task->files = files;
+	set_task_comm(task, argv[0]);
 	tty_set_fg_pgrp(task->pgid);
 	pr_info("user task %d: start /init\n", task->pid);
 	arch_local_irq_restore(irq);
@@ -191,6 +203,7 @@ long sys_execve(uintptr_t filename, uintptr_t argv, uintptr_t envp, struct pt_re
 	old = task->mm;
 	task->mm = img.mm;
 	task->did_exec = true;
+	set_task_comm(task, path);
 	arch_pgd_activate(img.mm->pgd);
 	arch_setup_user_regs(regs, img.pc, img.sp);
 	mm_destroy(old);

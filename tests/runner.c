@@ -164,6 +164,7 @@ void run_runtime_selftests(void)
 	run_suite("user time", test_user_time);
 	run_suite("poll", test_poll);
 	run_suite("user poll", test_user_poll);
+	run_suite("procfs", test_user_proc);
 	test_puts("==== ");
 	test_putu(all_total - all_failures);
 	test_puts("/");

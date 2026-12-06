@@ -27,6 +27,7 @@ void *page_address(const struct page *page);
 /* 查找地址所在的单页。线性映射或 RAM 范围之外返回 NULL。 */
 struct page *virt_to_page(const void *addr);
 
+u64 buddy_managed_pages(void);
 u64 buddy_free_pages(void);
 u64 buddy_free_blocks(unsigned int order);
 
