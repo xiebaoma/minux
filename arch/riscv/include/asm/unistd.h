@@ -19,6 +19,8 @@
 #define __NR_newfstatat     79
 #define __NR_fstat          80
 #define __NR_exit           93
+#define __NR_nanosleep      101
+#define __NR_clock_gettime  113
 #define __NR_kill           129
 #define __NR_rt_sigaction   134
 #define __NR_rt_sigprocmask 135

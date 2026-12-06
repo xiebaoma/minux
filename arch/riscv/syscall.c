@@ -44,6 +44,10 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_close(regs->x[10]);
 	case __NR_exit:
 		sys_exit((int)regs->x[10]);
+	case __NR_nanosleep:
+		return sys_nanosleep(regs->x[10], regs->x[11]);
+	case __NR_clock_gettime:
+		return sys_clock_gettime((int)regs->x[10], regs->x[11]);
 	case __NR_kill:
 		return sys_kill((int)regs->x[10], (int)regs->x[11]);
 	case __NR_rt_sigaction:

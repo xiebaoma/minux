@@ -160,6 +160,8 @@ void run_runtime_selftests(void)
 	run_suite("preempt", test_preempt);
 	run_suite("user preempt", test_user_preempt);
 	run_suite("user fault", test_user_fault);
+	run_suite("time", test_time);
+	run_suite("user time", test_user_time);
 	test_puts("==== ");
 	test_putu(all_total - all_failures);
 	test_puts("/");
