@@ -504,6 +504,15 @@ def main(args):
                          clear_x_out):
             raise RuntimeError(f"unexpected clear -x output: {clear_x_out!r}")
 
+        send(b"/test/poll tty\n")
+        poll_pid, poll_start = wait_for_child_exec(b"/test/poll", prompt, init[1])
+        waiting = wait_for(b"ppoll tty waiting\r\n", poll_start)
+        send(b"tty-ready")
+        partial_input = wait_for(b"tty-ready", waiting)
+        send(b"\n")
+        woke = wait_for(b"ppoll tty woke\r\n", partial_input)
+        prompt = wait_for(PROMPT, wait_for(b"user task " + poll_pid + b": exit 0\r\n", woke))
+
         command_output(b"cd /")
         command_output(b"rm -rf /tmp/tabtest")
 
@@ -655,7 +664,7 @@ def main(args):
 
         if output.count(TYPED) != 1 or output.count(EDITED_LINE) != 1:
             raise RuntimeError("unexpected TTY echo or edited line")
-        if b"timer: 20 ticks" not in output:
+        if not any(int(ticks) >= 20 for ticks in re.findall(rb"timer: (\d+) ticks", output)):
             raise RuntimeError("timer did not continue after UART interrupts")
         if proc.returncode != 0:
             raise RuntimeError(f"QEMU exited with status {proc.returncode}")

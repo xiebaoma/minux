@@ -131,7 +131,7 @@ ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) disk/bin/child
 ROOT_DIRS := bin tmp dev disk disk/bin
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
-ROOT_FILES += test/cksum test/libc test/tools test/time
+ROOT_FILES += test/cksum test/libc test/tools test/time test/poll
 ROOT_DIRS += test
 endif
 
@@ -152,7 +152,8 @@ USER_OBJS += $(BUILD)/user/sh_parse.o $(BUILD)/user/sh_complete.o
 USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o \
                        $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o \
                        $(BUILD)/tests/user/cksum.o $(BUILD)/tests/user/libc.o \
-                       $(BUILD)/tests/user/tools.o $(BUILD)/tests/user/time.o
+                       $(BUILD)/tests/user/tools.o $(BUILD)/tests/user/time.o \
+                       $(BUILD)/tests/user/poll.o
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
              $(USER_LIBDIR)/ctype.o $(USER_LIBDIR)/string.o $(USER_LIBDIR)/stdlib.o \
              $(USER_LIBDIR)/libgen.o $(USER_LIBDIR)/regex.o $(USER_LIBDIR)/malloc.o \
@@ -181,7 +182,7 @@ $(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDS
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
 $(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals \
-$(ROOTDIR)/test/libc $(ROOTDIR)/test/tools $(ROOTDIR)/test/time: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+$(ROOTDIR)/test/libc $(ROOTDIR)/test/tools $(ROOTDIR)/test/time $(ROOTDIR)/test/poll: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 

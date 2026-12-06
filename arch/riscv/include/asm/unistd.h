@@ -17,6 +17,7 @@
 #define __NR_lseek          62
 #define __NR_read           63
 #define __NR_write          64
+#define __NR_ppoll          73
 #define __NR_newfstatat     79
 #define __NR_fstat          80
 #define __NR_exit           93

@@ -4,6 +4,7 @@
 #include <minux/fs.h>
 #include <minux/ioctl.h>
 #include <minux/irq.h>
+#include <minux/poll.h>
 #include <minux/signal.h>
 #include <minux/task.h>
 #include <minux/uaccess.h>
@@ -41,7 +42,7 @@ static bool comp_pending;
 static bool comp_in_progress;
 static u8 deferred[TTY_BUF_SIZE];
 static size_t def_head, def_tail;
-static struct wait_queue readers = { .tasks = LIST_HEAD_INIT(readers.tasks) };
+static struct wait_queue readers = WAIT_QUEUE_INIT(readers);
 
 static void tty_receive_char_locked(u8 ch);
 
@@ -365,6 +366,20 @@ static bool completion_ready(void *arg)
 {
 	(void)arg;
 	return head != committed || comp_pending || tty_mode != MINUX_TTY_CANONICAL;
+}
+
+static unsigned int console_poll(struct file *file, struct poll_table *table)
+{
+	unsigned int events = 0;
+
+	if (file->access != O_WRONLY) {
+		poll_wait(table, &readers);
+		if (line_ready(NULL))
+			events |= POLLIN | POLLRDNORM;
+	}
+	if (file->access != O_RDONLY)
+		events |= POLLOUT | POLLWRNORM;
+	return events;
 }
 
 static ssize_t console_read(struct file *file, uintptr_t addr, size_t count)
@@ -704,5 +719,6 @@ static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 const struct stream_operations console_operations = {
 	.read = console_read,
 	.write = console_write,
+	.poll = console_poll,
 	.ioctl = console_ioctl,
 };

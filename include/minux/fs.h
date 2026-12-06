@@ -13,6 +13,7 @@
 #define DNAME_INLINE_LEN 32
 
 struct file;
+struct poll_table;
 struct dir_context {
 	size_t pos;
 	bool (*actor)(struct dir_context *ctx, const char *name, size_t len,
@@ -23,6 +24,7 @@ struct dir_context {
 struct stream_operations {
 	ssize_t (*read)(struct file *file, uintptr_t buf, size_t count);
 	ssize_t (*write)(struct file *file, uintptr_t buf, size_t count);
+	unsigned int (*poll)(struct file *file, struct poll_table *table);
 	long (*ioctl)(struct file *file, unsigned int cmd, uintptr_t arg);
 	void (*stat)(struct file *file, struct minux_stat *out);
 	void (*release)(struct file *file);

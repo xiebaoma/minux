@@ -38,6 +38,9 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_read(regs->x[10], regs->x[11], regs->x[12]);
 	case __NR_write:
 		return sys_write(regs->x[10], regs->x[11], regs->x[12]);
+	case __NR_ppoll:
+		return sys_ppoll(regs->x[10], regs->x[11], regs->x[12],
+				 regs->x[13], regs->x[14]);
 	case __NR_newfstatat:
 		return sys_newfstatat((int)regs->x[10], regs->x[11],
 				      regs->x[12], (int)regs->x[13]);

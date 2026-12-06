@@ -3,6 +3,7 @@
 #include <minux/fs.h>
 #include <minux/irq.h>
 #include <minux/limits.h>
+#include <minux/poll.h>
 #include <minux/slab.h>
 #include <minux/syscall.h>
 #include <minux/task.h>
@@ -146,8 +147,30 @@ static void pipe_stat(struct file *file, struct minux_stat *out)
 	};
 }
 
+static unsigned int pipe_poll(struct file *file, struct poll_table *table)
+{
+	struct pipe *p = file->private_data;
+	unsigned int events = 0;
+
+	if (file->access == O_RDONLY) {
+		poll_wait(table, &p->readers);
+		if (p->used)
+			events |= POLLIN | POLLRDNORM;
+		if (!p->write_open)
+			events |= POLLHUP;
+	} else {
+		poll_wait(table, &p->writers);
+		if (p->used < PIPE_BUF)
+			events |= POLLOUT | POLLWRNORM;
+		if (!p->read_open)
+			events |= POLLERR;
+	}
+	return events;
+}
+
 static const struct stream_operations pipe_ops = {
-	.read = pipe_read, .write = pipe_write, .stat = pipe_stat, .release = pipe_release,
+	.read = pipe_read, .write = pipe_write, .poll = pipe_poll,
+	.stat = pipe_stat, .release = pipe_release,
 };
 
 long sys_pipe2(uintptr_t pipefd, int flags)

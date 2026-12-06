@@ -227,10 +227,13 @@ void wake_up_all(struct wait_queue *queue)
 {
 	unsigned long flags = arch_local_irq_save();
 	struct task_struct *task, *next;
+	struct wait_queue_entry *entry;
 
 	list_for_each_entry_safe(task, next, &queue->tasks, run_list) {
 		list_del_init(&task->run_list);
 		task_enqueue_runnable_locked(task);
 	}
+	list_for_each_entry(entry, &queue->entries, node)
+		task_wake_interruptible_locked(entry->task);
 	arch_local_irq_restore(flags);
 }

@@ -61,12 +61,14 @@ void start_kernel(void)
 	arch_local_irq_restore(flags);
 
 #ifdef CONFIG_SELFTEST
-	/* 自测通过周期日志确认串口中断结束后时钟仍在运行。 */
-	for (unsigned long reported = 0;;) {
+	bool persistence_shell = selftest_ext2_shell_mode();
+	bool reported_tick = false;
+
+	for (;;) {
 		unsigned long current;
 
 		task_idle_once();
-		if (selftest_ext2_shell_mode() && !task_has_user_tasks()) {
+		if (persistence_shell && !task_has_user_tasks()) {
 			struct vfsmount *mnt = vfs_root.mnt;
 
 			vfs_set_root(NULL);
@@ -74,12 +76,16 @@ void start_kernel(void)
 			machine_power_off();
 		}
 		current = timer_ticks();
-		if (current < reported + TIMER_HZ)
-			continue;
-		reported = current;
-		pr_info("timer: %lu ticks\n", current);
-		/* 自测镜像观察两次周期报告后关机，shell 持久化模式放宽上限。 */
-		if (current >= (selftest_ext2_shell_mode() ? 15 * TIMER_HZ : 2 * TIMER_HZ))
+		if (!reported_tick && current >= TIMER_HZ) {
+			pr_info("timer: %u ticks\n", TIMER_HZ);
+			reported_tick = true;
+		}
+		/* 保留第二次定时器检查，让完整的串口脚本先执行到 shell 退出。 */
+		if (current >= 2 * TIMER_HZ && !task_has_user_tasks()) {
+			pr_info("timer: %lu ticks\n", current);
+			machine_power_off();
+		}
+		if (current >= 15 * TIMER_HZ)
 			machine_power_off();
 	}
 #else

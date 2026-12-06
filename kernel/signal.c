@@ -227,6 +227,25 @@ long sys_rt_sigpending(uintptr_t set, size_t sigsetsize)
 	return copy_to_user_exact(set, &pending, sigsetsize) ? -EFAULT : 0;
 }
 
+void signal_set_wait_mask(minux_sigset_t mask)
+{
+	struct task_struct *task = task_current();
+
+	task->sig_saved_mask = task->sig_blocked;
+	task->sig_blocked = mask & ~SIG_KERNEL_ONLY_MASK;
+	task->sig_restore_mask = true;
+}
+
+void signal_restore_wait_mask(void)
+{
+	struct task_struct *task = task_current();
+
+	if (task->sig_restore_mask) {
+		task->sig_blocked = task->sig_saved_mask;
+		task->sig_restore_mask = false;
+	}
+}
+
 void signal_deliver_pending(void)
 {
 	struct task_struct *task = task_current();
@@ -240,6 +259,8 @@ void signal_deliver_pending(void)
 	flags = arch_local_irq_save();
 	task->sig_pending &= ~((task->sig_ignore | sig_bit(SIGCHLD)) & ~task->sig_blocked);
 	actionable = actionable_signals(task);
+	/* 被 ppoll 临时放行的信号必须按临时掩码选择，再恢复原掩码。 */
+	signal_restore_wait_mask();
 	if (!actionable) {
 		arch_local_irq_restore(flags);
 		return;

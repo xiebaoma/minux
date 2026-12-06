@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <minux/signal.h>
+#include <poll.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -31,6 +32,20 @@ int clock_gettime(clockid_t clockid, struct timespec *time)
 int nanosleep(const struct timespec *req, struct timespec *rem)
 {
 	return __syscall_ret(__syscall2(__NR_nanosleep, (long)req, (long)rem));
+}
+
+int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *timeout,
+	  const sigset_t *sigmask)
+{
+	struct timespec copy;
+	struct timespec *arg = NULL;
+
+	if (timeout) {
+		copy = *timeout;
+		arg = &copy;
+	}
+	return __syscall_ret(__syscall5(__NR_ppoll, (long)fds, nfds, (long)arg,
+					(long)sigmask, sizeof(sigset_t)));
 }
 
 int openat(int dirfd, const char *path, int flags, ...)

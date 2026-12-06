@@ -30,6 +30,7 @@ extern const char wait_probe_signals[];
 extern const char wait_probe_libc[];
 extern const char wait_probe_tools[];
 extern const char wait_probe_time[];
+extern const char wait_probe_poll[];
 extern const char wait_probe_pgrp[];
 extern const char wait_probe_signal[];
 
@@ -163,29 +164,40 @@ static int fail_truncate(struct inode *inode)
 	return -EIO;
 }
 
-void test_user_time(void)
+static void test_runtime_user_probe(const char *entry, const char *path, const char *description)
 {
 	struct inode *inode;
-	int err = vfs_lookup(root_inode, "/test/time", &inode);
+	int err = vfs_lookup(root_inode, path, &inode);
 
 	/* 将正常保留的 VFS 目录项纳入资源基线。 */
-	check(!err, "time: locate the user ABI program");
+	check(!err, "runtime probe: locate the user ABI program");
 	if (err)
 		return;
 	u64 free_before = buddy_free_pages();
 	size_t slab_before = slab_allocated_objects();
 	observed.parent_done = false;
-	struct task_struct *probe = create_wait_probe(wait_probe_time);
+	struct task_struct *probe = create_wait_probe(entry);
 
-	check(probe != NULL, "time: create the user ABI probe");
+	check(probe != NULL, "runtime probe: create the user ABI probe");
 	if (probe) {
 		while (task_has_user_tasks())
 			task_idle_once();
-		check(observed.parent_done,
-		      "time: libc clock, sleep, errno, signal exit and parent reaping");
+		check(observed.parent_done, description);
 		check(buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
-		      "time: reap the user ABI probe and its children");
+		      "runtime probe: reclaim tasks, files, and allocations after exit");
 	}
+}
+
+void test_user_time(void)
+{
+	test_runtime_user_probe(wait_probe_time, "/test/time",
+				"time: libc clock, sleep, errno, signal exit and parent reaping");
+}
+
+void test_user_poll(void)
+{
+	test_runtime_user_probe(wait_probe_poll, "/test/poll",
+				"ppoll: multiple fds, pipe events, timeout, faults and temporary signal mask");
 }
 
 void test_user_wait(void)
