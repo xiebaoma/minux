@@ -4,6 +4,7 @@
 /* Minux RV64 系统调用编号。和 Linux 保持一致 */
 #define __NR_getcwd         17
 #define __NR_dup3           24
+#define __NR_fcntl          25
 #define __NR_ioctl          29
 #define __NR_mkdirat        34
 #define __NR_unlinkat       35

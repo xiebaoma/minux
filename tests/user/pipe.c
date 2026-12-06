@@ -78,6 +78,33 @@ static void test_errors(void)
 
 static unsigned char payload[2 * PIPE_BUF + 173];
 
+static void test_nonblocking(void)
+{
+	int fds[2];
+	char c;
+
+	REQUIRE(pipe2(fds, O_NONBLOCK) == 0);
+	REQUIRE(rd(fds[0], &c, 1) == -EAGAIN);
+	payload[0] = 'Q';
+	REQUIRE(wr(fds[1], payload, PIPE_BUF) == PIPE_BUF);
+	REQUIRE(wr(fds[1], "X", 1) == -EAGAIN);
+	REQUIRE(rd(fds[0], &c, 1) == 1 && c == 'Q');
+	/* 只有一字节空闲，小写入必须整体失败，大写入可以写入这一字节。 */
+	REQUIRE(wr(fds[1], "XY", 2) == -EAGAIN);
+	REQUIRE(wr(fds[1], payload, PIPE_BUF + 1) == 1);
+	close_fd(fds[1]);
+	REQUIRE(rd(fds[0], payload, PIPE_BUF - 1) == PIPE_BUF - 1);
+	REQUIRE(rd(fds[0], &c, 1) == 1 && c == 'Q');
+	REQUIRE(rd(fds[0], &c, 1) == 0);
+	close_fd(fds[0]);
+
+	REQUIRE(pipe2(fds, O_NONBLOCK) == 0);
+	REQUIRE(wr(fds[1], payload, PIPE_BUF + 1) == PIPE_BUF);
+	close_fd(fds[0]);
+	REQUIRE(wr(fds[1], "X", 1) == -EPIPE);
+	close_fd(fds[1]);
+}
+
 static void test_dup3(void)
 {
 	int ends[2];
@@ -351,6 +378,7 @@ static void test_tty_ioctl_and_ctrl_c(void)
 void _start(void)
 {
 	test_errors();
+	test_nonblocking();
 	test_dup3();
 	test_stream();
 	test_small_write();

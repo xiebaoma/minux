@@ -32,6 +32,7 @@ int dup2(int oldfd, int newfd);
 int dup3(int oldfd, int newfd, int flags);
 int access(const char *path, int mode);
 int pipe(int fds[2]);
+int pipe2(int fds[2], int flags);
 int chdir(const char *path);
 int fchdir(int fd);
 int unlink(const char *path);

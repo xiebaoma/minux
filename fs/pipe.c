@@ -44,8 +44,11 @@ static ssize_t pipe_read(struct file *file, uintptr_t addr, size_t count)
 	size_t done = 0;
 	int err;
 
-	//等待“管道里有数据，或者写端已经关闭”
-	err = wait_event_interruptible(&p->readers, readable, p);
+	/* 管道有数据或写端已关闭时，read 可立即返回。 */
+	if (file->flags & O_NONBLOCK)
+		err = readable(p) ? 0 : -EAGAIN;
+	else
+		err = wait_event_interruptible(&p->readers, readable, p);
 	if (err) {
 		arch_local_irq_restore(irq);
 		return err;
@@ -75,11 +78,15 @@ static ssize_t pipe_write(struct file *file, uintptr_t addr, size_t count)
 	/* 小写入等到整段都能容纳；大写入可分次发布，让读者腾出空间。 */
 	struct pipe_write_wait w = { p, count <= PIPE_BUF ? count : 1 };
 	unsigned long irq = arch_local_irq_save();
+	bool nonblocking = file->flags & O_NONBLOCK;
 	size_t done = 0;
 	int err = 0;
 
 	while (done < count) {
-		err = wait_event_interruptible(&p->writers, writable, &w);
+		if (nonblocking)
+			err = writable(&w) ? 0 : -EAGAIN;
+		else
+			err = wait_event_interruptible(&p->writers, writable, &w);
 		if (err)
 			break;
 		if (!p->read_open) {
@@ -151,7 +158,7 @@ long sys_pipe2(uintptr_t pipefd, int flags)
 	struct pipe *p;
 	int err;
 
-	if (flags)
+	if (flags & ~O_NONBLOCK)
 		return -EINVAL;
 	for (int fd = 0; fd < FD_MAX && found < 2; fd++)
 		if (!table->slots[fd])
@@ -169,8 +176,10 @@ long sys_pipe2(uintptr_t pipefd, int flags)
 	init_wait_queue(&p->writers);
 	p->ino = __atomic_add_fetch(&next_pipe_ino, 1, __ATOMIC_RELAXED);
 	p->read_open = p->write_open = true;
-	*reader = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1, .access = O_RDONLY };
-	*writer = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1, .access = O_WRONLY };
+	*reader = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1,
+				.access = O_RDONLY, .flags = flags };
+	*writer = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1,
+				.access = O_WRONLY, .flags = flags };
 	err = copy_to_user_exact(pipefd, fds, sizeof(fds));
 	if (err)
 		goto fail;

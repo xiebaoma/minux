@@ -27,7 +27,7 @@
 
 - `chdir(pathname)`（49）/ `fchdir(fd)`（50）：将当前任务的 `pwd` 更新为目标目录；不存在返回 `-ENOENT`，非目录返回 `-ENOTDIR`，无效 `fd` 返回 `-EBADF`。
 - `getcwd(buf, size)`（17）：经 `vfs_path_name()` 从 `pwd` 沿 `dentry` 与挂载链反向拼出相对 `root` 的绝对路径；当前工作目录已被删除（`!hashed`）或超出 `root` 范围返回 `-ENOENT`，缓冲区不足返回 `-ERANGE`，成功写回以 `NUL` 结尾的路径并返回包含 `NUL` 的字节长度。
-- `openat(dirfd, pathname, flags, mode)`（56）：每进程有 16 个 fd 槽，分配最低可用编号。支持普通文件的 `O_RDONLY`、`O_WRONLY`、`O_RDWR`、`O_CREAT`、`O_EXCL`、`O_APPEND`、可写打开时的 `O_TRUNC`，以及只读打开目录和 `O_DIRECTORY`（`0200000`）。可写、截断或带 `O_CREAT` 打开目录返回 `-EISDIR`，对非目录指定 `O_DIRECTORY` 返回 `-ENOTDIR`，`O_DIRECTORY | O_CREAT` 返回 `-EINVAL`。创建时接受 `mode` 参数，权限检查留待后续版本。
+- `openat(dirfd, pathname, flags, mode)`（56）为每进程提供 64 个 fd 槽，分配最低可用编号，表满时返回 `-EMFILE`。支持 `O_RDONLY`、`O_WRONLY`、`O_RDWR`、`O_CREAT`、`O_EXCL`、`O_APPEND`、`O_NONBLOCK`、可写打开时的 `O_TRUNC`，以及只读打开目录和 `O_DIRECTORY`（`0200000`）。可写、截断或带 `O_CREAT` 打开目录返回 `-EISDIR`，对非目录指定 `O_DIRECTORY` 返回 `-ENOTDIR`，`O_DIRECTORY | O_CREAT` 返回 `-EINVAL`。创建时接受 `mode` 参数，权限检查留待后续版本。
 - `getdents64(fd, dirent, count)`（61）：要求 `fd` 为已打开目录（否则返回 `-EBADF` 或 `-ENOTDIR`）。`ramfs` 采用尾插子项并以单调递增序号为游标，先合成 `.` 与 `..` 再输出子项，枚举中途增删文件不会扰乱已遍历位置；`ext2` 复用 `next_dirent()` 以目录内字节偏移为游标，跳过空槽并将磁盘文件类型映射为 `DT_*`。`vfs_iterate()` 确保 `.`、`..` 和挂载点子项（如 `/` 下的 `disk`）均报告为 `DT_DIR`。内核按 8 字节对齐填充 `struct minux_dirent64`（与 Linux `linux_dirent64` 布局一致），清零对齐尾字节；连首条记录都放不下时返回 `-EINVAL` 且不推进游标，读至末尾返回 `0`。游标保存在 `file->pos`，`fork` 共享的目录 `fd` 共享游标。
 - `lseek(fd, offset, whence)`（62）：支持 `SEEK_SET`、`SEEK_CUR`、`SEEK_END`，拒绝负偏移与 `off_t` 溢出；对匿名管道和 `/dev/console` 等流设备返回 `-ESPIPE`。带 `O_APPEND` 打开的普通文件每次写入在锁内原子定位到当前文件尾并推进偏移。
 - `newfstatat(dirfd, pathname, statbuf, flags)`（79）/ `fstat(fd, statbuf)`（80）：输出 128 字节 Linux RV64 布局的 `struct minux_stat`（含 `st_dev`、`st_ino`、`st_mode`、`st_nlink`、`st_size`、`st_blksize`、`st_blocks`），覆盖普通文件、目录、字符设备（`/dev/console`）与匿名管道（`S_IFIFO`），支持 `AT_SYMLINK_NOFOLLOW` 与 `AT_EMPTY_PATH`。
@@ -39,9 +39,17 @@
 
 内核在首次调度 `/init` 之前打开 `/dev/console`，将 fd 0 设为只读，将 fd 1 和 fd 2 设为只写。启动日志中的 `minux: hello through pipe` 是子进程写入匿名管道、父进程从管道读回后通过 `write(1, …)` 输出的内容。
 
-`dup3(oldfd, newfd, 0)` 将目标槽替换为源打开文件的引用，两个 fd 共享访问模式和偏移。替换时释放目标槽的旧引用，因此覆盖管道的最后一个写端也会触发 EOF。Minux 当前支持 flags 为 0，源和目标必须不同。
+`dup3(oldfd, newfd, 0)` 将目标槽替换为源打开文件的引用，两个 fd 共享访问模式、状态标志和偏移。替换时释放目标槽的旧引用，因此覆盖管道的最后一个写端也会触发 EOF。Minux 当前支持 flags 为 0，源和目标必须不同。
 
 `pipe2(fds, 0)` 返回读端和写端。每条管道有 4096 字节的环形缓冲区，读空、写满时通过可中断等待队列睡眠。最多 4096 字节的单次写入会等待足够空间；阻塞期间若收到未忽略信号，零进度读写返回 `-EINTR`，已写入部分字节的 `write` 先返回已写字节数，再在返回用户态前投递信号。最后一个写端关闭后，读端先读完剩余数据，再返回 0。最后一个读端关闭后，写入返回 `-EPIPE`。
+
+### v3.2 文件状态标志与非阻塞 I/O
+
+`fcntl(fd, F_GETFL)` 返回访问模式和文件状态标志。`F_SETFL` 可设置或清除 `O_APPEND` 与 `O_NONBLOCK`，访问模式保持打开时的值。经 `dup3` 和 `fork` 共享同一个打开文件的 fd 也共享这些标志。各次独立打开各有一份状态。
+
+`pipe2(fds, O_NONBLOCK)` 同时为两端开启非阻塞模式。空管道有存活写端时读立即返回 `-EAGAIN`。不超过 4096 字节的写入需要一次容纳全部字节，空间不足时返回 `-EAGAIN`。更大的写入可以按剩余空间短写，空间为零时返回 `-EAGAIN`。EOF 与 `-EPIPE` 仍由对端关闭触发。
+
+非阻塞 TTY 读在无可读取输入时返回 `-EAGAIN`。规范模式等换行或 Ctrl-D 提交输入，原始模式收到字节即可读取。提示符下的 Tab 补齐仍通过 TTY ioctl 处理。
 
 ## Shell 管道与用户工具
 

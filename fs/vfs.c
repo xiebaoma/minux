@@ -595,7 +595,7 @@ int vfs_lookup(struct inode *root, const char *path, struct inode **out)
 
 static int check_open_flags(int flags, bool allow_dir)
 {
-	int allowed = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND |
+	int allowed = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | FILE_STATUS_FLAGS |
 		      (allow_dir ? O_DIRECTORY : 0);
 	int access = flags & O_ACCMODE;
 
@@ -628,7 +628,7 @@ static int open_locked(const struct path *start, const struct path *root,
 		node->open_refs++;
 		*out = (struct file){
 			.path = resolved, .inode = node, .access = O_RDONLY,
-			.flags = flags & (O_ACCMODE | O_APPEND), .refs = 1,
+			.flags = flags & (FILE_STATUS_FLAGS | O_DIRECTORY), .refs = 1,
 		};
 		return 0;
 	}
@@ -652,7 +652,7 @@ static int open_locked(const struct path *start, const struct path *root,
 	node->open_refs++;
 	*out = (struct file){
 		.path = resolved, .inode = node, .stream = node->stream,
-		.access = access, .flags = flags & (O_ACCMODE | O_APPEND), .refs = 1,
+		.access = access, .flags = flags & FILE_STATUS_FLAGS, .refs = 1,
 	};
 	return 0;
 }

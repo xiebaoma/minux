@@ -1,7 +1,7 @@
 #ifndef _MINUX_FDTABLE_H
 #define _MINUX_FDTABLE_H
 
-#define FD_MAX 16
+#define FD_MAX 64
 
 #ifndef __ASSEMBLER__
 struct file;

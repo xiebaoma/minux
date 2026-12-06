@@ -1,5 +1,6 @@
 #include <minux/console.h>
 #include <minux/errno.h>
+#include <minux/fcntl.h>
 #include <minux/fs.h>
 #include <minux/ioctl.h>
 #include <minux/irq.h>
@@ -373,11 +374,13 @@ static ssize_t console_read(struct file *file, uintptr_t addr, size_t count)
 	bool eof = false;
 	int err;
 
-	(void)file;
 	if (!count)
 		return 0;
 	unsigned long irq = arch_local_irq_save();
-	err = wait_event_interruptible(&readers, line_ready, NULL);
+	if (file->flags & O_NONBLOCK)
+		err = line_ready(NULL) ? 0 : -EAGAIN;
+	else
+		err = wait_event_interruptible(&readers, line_ready, NULL);
 	if (err) {
 		arch_local_irq_restore(irq);
 		return err;

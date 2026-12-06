@@ -125,6 +125,9 @@ long selftest_user_wait(unsigned long action)
 			tty_receive_char((u8)seq[i]);
 		return 0;
 	}
+	case WAIT_PROBE_TTY_NEWLINE:
+		tty_receive_char('\n');
+		return 0;
 	default:
 		return -1;
 	}
@@ -197,11 +200,11 @@ void test_user_wait(void)
 		{ wait_probe_exec, 0, 0, 0,
 		  "execve: replace a forked process, preserve its PID and reap the whole family" },
 		{ wait_probe_pipes, 0, 0, 0,
-		  "pipe: dup3 replacement, rollback, blocking I/O, wrap-around, peer close and EOF" },
+		  "pipe: blocking and nonblocking I/O, atomic small writes, short writes, peer close and EOF" },
 		{ wait_probe_commands, 0, 0, 0,
 		  "commands: echo arguments, cat binary data, exit status and a shell pipeline larger than PIPE_BUF" },
 		{ wait_probe_tty, 0, 0, 0,
-		  "tty: retain data on EFAULT, split reads and consume EOF once" },
+		  "tty: retain data on EFAULT, consume EOF and report EAGAIN before a line is committed" },
 		{ wait_probe_files, 0, 0, 0,
 		  "fd: access modes, short I/O, EFAULT, truncate errors, EMFILE, slot reuse and exit cleanup" },
 		{ wait_probe_exec_errors, 0, 0, 0,
@@ -219,7 +222,7 @@ void test_user_wait(void)
 		{ wait_probe_signals, 0, 0, 0,
 		  "signals: libc pgrp/exec inheritance, group SIGINT paths, tty handoff and script kill" },
 		{ wait_probe_libc, 0, 0, 0,
-		  "libc: buffered stdio, getline, exit auto-flush, formatting, strtol and POSIX regex" },
+		  "libc: buffered stdio, shared file status flags, formatting and POSIX regex" },
 		{ wait_probe_tools, 0, 0, 0,
 		  "tools: native mkdir, cp, mv, rm, head, tail, grep, tee and shell pipelines" },
 		{ wait_probe_pgrp, 0, 0, 0,
@@ -270,7 +273,7 @@ void test_user_wait(void)
 		check(parent != NULL, "wait4: create the user parent probe");
 		if (parent) {
 			if (cases[i].entry == wait_probe_tty) {
-				const char input[] = "abc\004\b\n\004Z\n";
+				const char input[] = "abc\004\b\n\004Z\nu";
 				for (size_t j = 0; j < sizeof(input) - 1; j++)
 					tty_receive_char(input[j]);
 			}

@@ -207,6 +207,56 @@ static void test_stdio_streams(void)
 	REQUIRE(unlink("/tmp/libc-atexit") == 0);
 }
 
+static void test_file_status_flags(void)
+{
+	const char *path = "/tmp/libc-fcntl";
+	char buf[2];
+	int fds[2], status;
+	int fd = open(path, O_CREAT | O_TRUNC | O_RDWR | O_APPEND, 0644);
+
+	REQUIRE(fd >= 0 && fcntl(fd, F_GETFL) == (O_RDWR | O_APPEND));
+	REQUIRE(fcntl(-1, F_GETFL) == -1 && errno == EBADF);
+	REQUIRE(fcntl(fd, -1) == -1 && errno == EINVAL);
+	REQUIRE(dup3(fd, 63, 0) == 63);
+	int alias = 63;
+	int independent = open(path, O_RDONLY);
+	REQUIRE(independent >= 0);
+
+	REQUIRE(fcntl(alias, F_SETFL, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK) == 0);
+	REQUIRE(fcntl(fd, F_GETFL) == (O_RDWR | O_APPEND | O_NONBLOCK));
+	REQUIRE(fcntl(independent, F_GETFL) == O_RDONLY);
+	REQUIRE(write(fd, "A", 1) == 1 && lseek(alias, 0, SEEK_SET) == 0);
+	REQUIRE(write(alias, "B", 1) == 1 && lseek(fd, 0, SEEK_CUR) == 2);
+
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		REQUIRE(fcntl(alias, F_GETFL) == (O_RDWR | O_APPEND | O_NONBLOCK));
+		REQUIRE(fcntl(alias, F_SETFL, 0) == 0);
+		_exit(0);
+	}
+	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	REQUIRE(fcntl(fd, F_GETFL) == O_RDWR);
+	REQUIRE(lseek(fd, 0, SEEK_SET) == 0 && write(fd, "C", 1) == 1);
+	REQUIRE(read(independent, buf, sizeof(buf)) == sizeof(buf) && !memcmp(buf, "CB", 2));
+	REQUIRE(read(independent, buf, 1) == 0);
+	REQUIRE(close(independent) == 0 && close(alias) == 0 && close(fd) == 0);
+	REQUIRE(unlink(path) == 0);
+
+	REQUIRE(pipe2(fds, O_NONBLOCK) == 0);
+	REQUIRE(fcntl(fds[0], F_GETFL) == (O_RDONLY | O_NONBLOCK));
+	REQUIRE(fcntl(fds[1], F_GETFL) == (O_WRONLY | O_NONBLOCK));
+	REQUIRE(fcntl(fds[1], F_SETFL, 0) == 0);
+	REQUIRE(fcntl(fds[1], F_GETFL) == O_WRONLY);
+	REQUIRE(read(fds[0], buf, 1) == -1 && errno == EAGAIN);
+	REQUIRE(close(fds[0]) == 0 && close(fds[1]) == 0);
+
+	int tty = open("/dev/console", O_RDONLY | O_NONBLOCK);
+	REQUIRE(tty >= 0 && fcntl(tty, F_GETFL) == (O_RDONLY | O_NONBLOCK));
+	REQUIRE(read(tty, buf, 1) == -1 && errno == EAGAIN);
+	REQUIRE(close(tty) == 0);
+}
+
 static void test_formatting(void)
 {
 	char buf[128];
@@ -474,6 +524,7 @@ static void test_regex(void)
 int main(void)
 {
 	test_stdio_streams();
+	test_file_status_flags();
 	test_formatting();
 	test_helpers();
 	test_regex();
