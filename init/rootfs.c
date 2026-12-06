@@ -2,6 +2,7 @@
 #include <minux/console.h>
 #include <minux/ext2.h>
 #include <minux/fs.h>
+#include <minux/procfs.h>
 #include <minux/ramfs.h>
 
 extern const u8 initramfs_start[], initramfs_end[];
@@ -40,6 +41,8 @@ int rootfs_init(struct block_device *disk)
 	err = path_walk(&root, &root, "/dev", 0, &dev);
 	if (!err)
 		err = ramfs_add_device(dev.dentry->inode, "console", &console_operations);
+	if (!err)
+		err = procfs_mount(&root);
 	if (!err && disk)
 		err = mount_disk(&root, disk);
 	if (err)

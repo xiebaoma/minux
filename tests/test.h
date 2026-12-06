@@ -61,5 +61,6 @@ void test_time(void);
 void test_user_time(void);
 void test_poll(void);
 void test_user_poll(void);
+void test_user_proc(void);
 
 #endif /* _TESTS_TEST_H */

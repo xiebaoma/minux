@@ -32,6 +32,8 @@ static u64 cycles_to_ns(u64 cycles)
 
 u64 monotonic_time_ns(void)
 {
+	if (!timebase_hz)
+		return 0;
 	return cycles_to_ns(read_time() - clock_start);
 }
 

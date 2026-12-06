@@ -14,6 +14,11 @@
 
 struct file;
 struct poll_table;
+struct file_snapshot {
+	size_t size;
+	char data[];
+};
+
 struct dir_context {
 	size_t pos;
 	bool (*actor)(struct dir_context *ctx, const char *name, size_t len,
@@ -42,6 +47,10 @@ struct inode {
 	int (*lookup)(const struct inode *dir, const char *name, size_t len,
 		      struct inode **out);
 	int (*iterate)(const struct inode *dir, struct dir_context *ctx);
+	/* 动态查找返回由单个目录项持有的 inode，失效后由 evict 回收。 */
+	bool (*revalidate)(const struct inode *node);
+	/* 生成打开文件拥有的数据，关闭文件时由 VFS 释放。 */
+	int (*snapshot)(const struct inode *node, struct file_snapshot **out);
 	/* 创建空的普通文件或子目录。 */
 	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out);
 	int (*mkdir)(struct inode *dir, const char *name, size_t len,
@@ -107,6 +116,7 @@ struct file {
 	struct path path;
 	struct inode *inode;
 	size_t pos;
+	struct file_snapshot *snapshot;
 	unsigned int refs;
 	int access;
 	int flags; /* 共享的文件状态标志，访问模式单独保存在 access。 */
@@ -127,6 +137,8 @@ int rootfs_init(struct block_device *disk);
 int vfs_mount_root(struct inode *root, void (*release)(struct inode *), struct path *out);
 /* 把 root 挂到 mountpoint 上，所有权约定同 vfs_mount_root。 */
 int vfs_mount(const struct path *mountpoint, struct inode *root, void (*release)(struct inode *));
+/* 从挂载根或普通目录中摘除已缓存的动态子树。 */
+void vfs_invalidate_child(const struct path *dir, const char *name, size_t len);
 /* 卸载 mnt 及其下所有挂载，释放目录项并调用各自的 release。 */
 void vfs_umount_tree(struct vfsmount *mnt);
 void vfs_set_root(const struct path *root);
@@ -137,7 +149,7 @@ void vfs_fs_release(struct fs_struct *fs);
 
 /*
  * 绝对路径从 root 开始，相对路径从 start 开始；".." 不越过 root。
- * flags 只识别 O_CREAT 和 O_EXCL。成功时 out 指向常驻的目录项。
+ * flags 只识别 O_CREAT 和 O_EXCL。成功时 out 借用目录项，动态项在失效时可被摘除。
  */
 int path_walk(const struct path *start, const struct path *root, const char *path, int flags,
 	      struct path *out);

@@ -494,7 +494,7 @@ long sys_lseek(int fd, ssize_t offset, unsigned int whence)
 		base = (ssize_t)file->pos;
 		break;
 	case SEEK_END:
-		base = (ssize_t)vfs_inode_size(file->inode);
+		base = file->snapshot ? (ssize_t)file->snapshot->size : (ssize_t)vfs_inode_size(file->inode);
 		break;
 	default:
 		res = -EINVAL;

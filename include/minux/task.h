@@ -9,6 +9,7 @@
 #include <minux/wait.h>
 
 #define TASK_STACK_ORDER 2
+#define TASK_COMM_LEN 16
 
 struct arch_thread_context;
 struct mm_struct;
@@ -24,7 +25,14 @@ enum task_state {
 	TASK_ZOMBIE, /* 执行资源已释放，等待父进程回收。 */
 };
 
+struct task_info {
+	int ppid, pgid;
+	enum task_state state;
+	char comm[TASK_COMM_LEN];
+};
+
 struct task_struct {
+	char comm[TASK_COMM_LEN];
 	enum task_state state;
 	int pid; 								/* 用户任务的进程号，内核线程使用 0。 */
 	int pgid;								/* 用户任务的进程组号，内核线程使用 0。 */
@@ -54,6 +62,10 @@ struct task_struct {
 void task_init(void);
 struct task_struct *task_current(void);
 bool task_has_user_tasks(void);
+/* out 为 NULL 时只检查 PID 是否仍在任务表中。 */
+bool task_get_info(int pid, struct task_info *out);
+/* 在关本地中断区间中按 PID 递增访问；回调返回 false 停止遍历。 */
+void task_for_each_pid(int first, bool (*visit)(int pid, void *arg), void *arg);
 
 /*
  * 创建和销毁都保留调用者的本地中断状态。

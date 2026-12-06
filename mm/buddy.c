@@ -20,6 +20,7 @@ struct free_area {
 
 static struct page *page_map;
 static u64 page_map_bytes;
+static u64 managed_pages;
 static struct page_bank banks[MEMBLOCK_MAX_REGIONS];
 static unsigned int nr_banks;
 /* 初始化完成后，锁保护空闲链表、块计数和页块状态。 */
@@ -59,6 +60,7 @@ static bool seed_range(u64 start, u64 end, void *data)
 	struct page *pages = bank->pages;
 
 	(void)data;
+	managed_pages += end - start;
 	for (u64 pfn = start; pfn < end; pfn++)
 		pages[pfn - bank->start_pfn].state = PAGE_BLOCK_TAIL;
 
@@ -241,6 +243,11 @@ struct page *virt_to_page(const void *addr)
 	pfn = phys / PAGE_SIZE;
 	bank = find_bank(pfn);
 	return bank ? &bank->pages[pfn - bank->start_pfn] : NULL;
+}
+
+u64 buddy_managed_pages(void)
+{
+	return managed_pages;
 }
 
 u64 buddy_free_pages(void)
