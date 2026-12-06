@@ -34,7 +34,24 @@ static size_t history_head, history_count, history_pos;
 static u8 history_draft[TTY_HISTORY_MAX];
 static size_t history_draft_len;
 static int history_owner_pid, history_owner_pgrp;
+static int comp_owner_pid, comp_owner_pgrp;
+static bool comp_armed;
+static bool comp_pending;
+static bool comp_in_progress;
+static u8 deferred[TTY_BUF_SIZE];
+static size_t def_head, def_tail;
 static struct wait_queue readers = { .tasks = LIST_HEAD_INIT(readers.tasks) };
+
+static void tty_receive_char_locked(u8 ch);
+
+static void replay_deferred_locked(void)
+{
+	while (def_head != def_tail && !comp_pending && !comp_in_progress &&
+	       tty_mode == MINUX_TTY_CANONICAL) {
+		u8 next = deferred[def_head++ % TTY_BUF_SIZE];
+		tty_receive_char_locked(next);
+	}
+}
 
 void tty_set_fg_pgrp(int pgid)
 {
@@ -208,6 +225,9 @@ static void reset_input_locked(void)
 {
 	head = committed = cursor = tail = 0;
 	key_state = KEY_PLAIN;
+	comp_pending = false;
+	comp_in_progress = false;
+	def_head = def_tail = 0;
 	reset_history_browse();
 }
 
@@ -227,10 +247,17 @@ void tty_task_exit(struct task_struct *task)
 		history_head = history_count = history_pos = 0;
 		history_draft_len = 0;
 	}
+	if (task->pid > 0 && comp_owner_pid == task->pid) {
+		comp_owner_pid = comp_owner_pgrp = 0;
+		comp_armed = false;
+		comp_pending = false;
+		comp_in_progress = false;
+		def_head = def_tail = 0;
+	}
 	arch_local_irq_restore(irq);
 }
 
-void tty_receive_char(u8 ch)
+static void tty_receive_char_locked(u8 ch)
 {
 	if (tty_mode == MINUX_TTY_RAW) {
 		if (ch == TTY_INTR) {
@@ -246,8 +273,29 @@ void tty_receive_char(u8 ch)
 		wake_up_all(&readers);
 		return;
 	}
+	if (comp_pending || comp_in_progress) {
+		if (ch == TTY_INTR) {
+			if (!comp_in_progress)
+				echo_range(cursor, tail);
+			reset_input_locked();
+			early_console_write("^C\n", 3);
+			if (tty_fg_pgrp > 0)
+				signal_send_pgid(tty_fg_pgrp, SIGINT);
+			wake_up_all(&readers);
+			return;
+		}
+		if (def_tail - def_head < TTY_BUF_SIZE)
+			deferred[def_tail++ % TTY_BUF_SIZE] = ch;
+		return;
+	}
 	if (handle_cursor_key(ch))
 		return;
+	if (ch == '\t' && comp_armed && head == committed &&
+	    comp_owner_pid && tty_fg_pgrp == comp_owner_pgrp) {
+		comp_pending = true;
+		wake_up_all(&readers);
+		return;
+	}
 	if (ch == TTY_INTR) {
 		echo_range(cursor, tail);
 		reset_input_locked();
@@ -301,10 +349,21 @@ void tty_receive_char(u8 ch)
 		redraw_line();
 }
 
+void tty_receive_char(u8 ch)
+{
+	tty_receive_char_locked(ch);
+}
+
 static bool line_ready(void *arg)
 {
 	(void)arg;
 	return head != committed;
+}
+
+static bool completion_ready(void *arg)
+{
+	(void)arg;
+	return head != committed || comp_pending || tty_mode != MINUX_TTY_CANONICAL;
 }
 
 static ssize_t console_read(struct file *file, uintptr_t addr, size_t count)
@@ -412,6 +471,150 @@ static long history_submit(uintptr_t arg)
 	return err;
 }
 
+static long completion_wait(uintptr_t arg)
+{
+	struct minux_tty_completion req;
+	u8 text[TTY_BUF_SIZE];
+	struct task_struct *task = task_current();
+	int err;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.flags & ~MINUX_TTY_WAIT_REGISTER)
+		return -EINVAL;
+	if (task->pid <= 0)
+		return -EPERM;
+
+	unsigned long irq = arch_local_irq_save();
+	if (tty_mode != MINUX_TTY_CANONICAL) {
+		arch_local_irq_restore(irq);
+		return -EBUSY;
+	}
+	if (tty_fg_pgrp != task->pgid) {
+		arch_local_irq_restore(irq);
+		return -EPERM;
+	}
+	comp_owner_pid = task->pid;
+	comp_owner_pgrp = task->pgid;
+	comp_armed = true;
+	if (req.flags & MINUX_TTY_WAIT_REGISTER) {
+		arch_local_irq_restore(irq);
+		return 0;
+	}
+	err = wait_event_interruptible(&readers, completion_ready, NULL);
+	if (err) {
+		arch_local_irq_restore(irq);
+		return err;
+	}
+	if (tty_mode != MINUX_TTY_CANONICAL) {
+		arch_local_irq_restore(irq);
+		return -EBUSY;
+	}
+	if (head != committed) {
+		comp_armed = false;
+		req.event = MINUX_TTY_EVENT_LINE;
+		req.len = 0;
+		req.cursor = 0;
+		arch_local_irq_restore(irq);
+		return copy_to_user_exact(arg, &req, sizeof(req));
+	}
+	size_t len = tail - committed;
+	size_t cur = cursor - committed;
+	if (len > req.cap) {
+		comp_pending = false;
+		replay_deferred_locked();
+		arch_local_irq_restore(irq);
+		return -ERANGE;
+	}
+	for (size_t i = 0; i < len; i++)
+		text[i] = input[(committed + i) % TTY_BUF_SIZE];
+	comp_pending = false;
+	comp_in_progress = true;
+	arch_local_irq_restore(irq);
+
+	req.event = MINUX_TTY_EVENT_TAB;
+	req.len = (unsigned int)len;
+	req.cursor = (unsigned int)cur;
+	if ((len && copy_to_user((uintptr_t)req.data, text, len)) ||
+	    copy_to_user_exact(arg, &req, sizeof(req))) {
+		irq = arch_local_irq_save();
+		if (comp_owner_pid == task->pid && comp_in_progress) {
+			comp_in_progress = false;
+			replay_deferred_locked();
+		}
+		arch_local_irq_restore(irq);
+		return -EFAULT;
+	}
+	return 0;
+}
+
+static long completion_apply(uintptr_t arg)
+{
+	struct minux_tty_edit edit;
+	u8 text[TTY_BUF_SIZE];
+	struct task_struct *task = task_current();
+	int err = 0;
+
+	if (copy_from_user(&edit, arg, sizeof(edit)))
+		return -EFAULT;
+	if (edit.flags != MINUX_TTY_REDRAW_INPLACE &&
+	    edit.flags != MINUX_TTY_REDRAW_REANCHOR)
+		return -EINVAL;
+	if (edit.len >= TTY_BUF_SIZE || edit.cursor > edit.len)
+		return -EINVAL;
+	if (edit.len && copy_from_user(text, (uintptr_t)edit.data, edit.len))
+		return -EFAULT;
+
+	unsigned long irq = arch_local_irq_save();
+	if (tty_mode != MINUX_TTY_CANONICAL || !comp_in_progress ||
+	    comp_owner_pid != task->pid) {
+		arch_local_irq_restore(irq);
+		return -EAGAIN;
+	}
+	if (edit.len > (TTY_BUF_SIZE - 1) - (committed - head)) {
+		err = -E2BIG;
+	} else if (edit.flags == MINUX_TTY_REDRAW_REANCHOR) {
+		early_console_write("\0337", 2);
+		for (size_t i = 0; i < edit.len; i++)
+			input[(committed + i) % TTY_BUF_SIZE] = text[i];
+		tail = committed + edit.len;
+		cursor = committed + edit.cursor;
+		echo_range(committed, tail);
+		if (cursor != tail)
+			echo_to_cursor();
+	} else {
+		size_t old_len = tail - committed;
+		size_t old_cur = cursor - committed;
+		bool same_prefix = edit.len >= old_len;
+		for (size_t i = 0; same_prefix && i < old_len; i++) {
+			if (input[(committed + i) % TTY_BUF_SIZE] != text[i])
+				same_prefix = false;
+		}
+		if (same_prefix && edit.len == old_len && edit.cursor == old_cur) {
+			/* 未发生修改，不重绘终端。 */
+		} else if (same_prefix && old_len > 0 && old_cur == old_len &&
+			   edit.len > old_len && edit.cursor == edit.len) {
+			for (size_t i = old_len; i < edit.len; i++)
+				input[(committed + i) % TTY_BUF_SIZE] = text[i];
+			tail = committed + edit.len;
+			cursor = tail;
+			early_console_write((const char *)&text[old_len], edit.len - old_len);
+		} else {
+			if (old_len == 0 && edit.len > 0)
+				early_console_write("\0337", 2);
+			for (size_t i = 0; i < edit.len; i++)
+				input[(committed + i) % TTY_BUF_SIZE] = text[i];
+			tail = committed + edit.len;
+			cursor = committed + edit.cursor;
+			redraw_line();
+		}
+	}
+	comp_in_progress = false;
+	replay_deferred_locked();
+	arch_local_irq_restore(irq);
+	return err;
+}
+
 static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 {
 	int pgrp;
@@ -433,10 +636,24 @@ static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 		}
 		tty_fg_pgrp = pgrp;
 		reset_history_browse();
+		if (pgrp != comp_owner_pgrp &&
+		    (comp_pending || comp_in_progress || def_head != def_tail)) {
+			bool had_tab = comp_pending;
+			comp_armed = false;
+			comp_pending = false;
+			comp_in_progress = false;
+			if (had_tab)
+				tty_receive_char_locked('\t');
+			replay_deferred_locked();
+		}
 		arch_local_irq_restore(irq);
 		return 0;
 	case TIOCPHIST:
 		return history_submit(arg);
+	case TIOCCWAIT:
+		return completion_wait(arg);
+	case TIOCCAPPLY:
+		return completion_apply(arg);
 	case TIOCGMODE: {
 		unsigned long irq = arch_local_irq_save();
 		unsigned int mode = tty_mode;
