@@ -31,13 +31,13 @@ U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7
 
 取指、读和写缺页分别转成对应的内存访问权限。若内存管理成功补页或完成写时复制，保留 `sepc` 并重试原指令。其余同步用户异常会记录 PID、异常号和地址，将异常映射成退出状态中的信号编号，然后通过 `task_exit_current()` 切走。此外，每次从系统调用、定时器抢占或已完成认领的外部中断返回 U 模式前，`riscv_trap_handler()` 都会调用 `signal_deliver_pending()` 投递未屏蔽的待处理信号。父进程可用 `wait4` 读取该状态。[内存管理](MM.md) · [退出与等待](SCHED.md)
 
-## 周期性定时器
+## 调度 tick 与睡眠截止时间
 
-启动代码从 DTB 的 `/cpus/timebase-frequency` 取得 `time` 计数器频率。rootfs 就绪后，`platform_init_irqs()` 先配置 PLIC 和 UART，再调用 `timer_init()` 按该频率设置每秒 10 次的周期。定时器通过 SBI TIME 设置首次绝对截止时间并打开 `sie.STIE`。平台初始化返回后，通用启动入口才打开总中断 `sstatus.SIE`。每次定时器中断都重新设置下次截止时间并增加 tick 计数。自测镜像在 idle 循环中每秒输出一次计数，两次输出后关机。普通镜像的周期性计数输出已关闭，方便串口交互。
+启动代码从 DTB 的 `/cpus/timebase-frequency` 取得 `time` 计数器频率。rootfs 就绪后，`platform_init_irqs()` 配置 PLIC 和 UART，随后 `timer_init()` 记录单调时钟起点，并通过 SBI TIME 设置首次 10 Hz 调度 tick。定时器初始化打开 `sie.STIE`，通用启动入口随后打开总中断 `sstatus.SIE`。
 
-从 v0.5 开始，定时器中断更新计数后还会派发就绪线程。被切出的线程重新运行时，从自己内核栈上的 trap 现场恢复。见 [内核线程与调度](SCHED.md)。
+SBI TIME 接收绝对计数值。内核在下一个周期 tick 和最早的睡眠截止时间中取较早者，把纳秒截止时间向上取整为硬件计数单位。中断处理唤醒到期任务，再重新设置定时器并派发就绪线程。周期计数只在周期 tick 到期时增加。若中断处理延后，下一周期仍沿原来的时间基准计算，错过的周期合并为一次调度 tick。
 
-SBI TIME 的参数是绝对时间，且设置未来的截止时间会清除待处理的定时器中断，见 [SBI TIME 规范](https://docs.riscv.org/reference/sbi/v3.0/ext-time.html)。当前采用“处理时刻 + 间隔”，因此处理耗时会带来少量周期漂移；此阶段先验证稳定触发，后续可改为基于上一次截止时间累计。
+自测镜像在 idle 循环中按周期 tick 输出计数，两次输出后关机。被切出的线程重新运行时，从自己内核栈上的 trap 现场恢复。 [SBI TIME 规范](https://docs.riscv.org/reference/sbi/v3.0/ext-time.html) · [内核线程与调度](SCHED.md)
 
 ## PLIC 与 UART 接收
 

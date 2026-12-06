@@ -238,6 +238,12 @@ wait_probe_libc:
     la      s0, .Llibc
     j       .Lrun_test
 
+    .globl wait_probe_time
+wait_probe_time:
+    addi    sp, sp, -16
+    la      s0, .Ltime
+    j       .Lrun_test
+
     .globl wait_probe_tools
 wait_probe_tools:
     addi    sp, sp, -16
@@ -1806,6 +1812,7 @@ wait_probe_fault:
 .Ltruncated: .asciz "/test/truncated"
 .Lmissing: .asciz "/no-such-file"
 .Lpipes: .asciz "/test/pipes"
+.Ltime: .asciz "/test/time"
 .Lcommands: .asciz "/test/commands"
 .Lmmap: .asciz "/test/mmap"
 .Ldirs: .asciz "/test/dirs"

@@ -31,6 +31,8 @@ long sys_clone(unsigned long flags, uintptr_t stack, const struct pt_regs *regs)
 long sys_execve(uintptr_t filename, uintptr_t argv, uintptr_t envp, struct pt_regs *regs);
 long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, long offset);
 long sys_munmap(uintptr_t addr, size_t len);
+long sys_nanosleep(uintptr_t request, uintptr_t remaining);
+long sys_clock_gettime(int clockid, uintptr_t result);
 long sys_kill(int pid, int sig);
 long sys_rt_sigaction(int sig, uintptr_t act, uintptr_t oldact, size_t sigsetsize);
 long sys_rt_sigprocmask(int how, uintptr_t set, uintptr_t oldset, size_t sigsetsize);

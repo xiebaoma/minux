@@ -3,14 +3,7 @@
 
 #include <minux/stat.h>
 #include <sys/types.h>
-
-#ifndef _MINUX_STRUCT_TIMESPEC
-#define _MINUX_STRUCT_TIMESPEC
-struct timespec {
-	time_t tv_sec;
-	long tv_nsec;
-};
-#endif
+#include <time.h>
 
 struct stat {
 	dev_t st_dev;

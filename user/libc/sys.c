@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <stddef.h>
+#include <time.h>
 #include <unistd.h>
 #include "syscall_internal.h"
 
@@ -18,6 +19,19 @@ _Static_assert(offsetof(struct stat, st_size) == offsetof(struct minux_stat, st_
 _Static_assert(offsetof(struct stat, st_blocks) == offsetof(struct minux_stat, st_blocks),
 	       "stat st_blocks offset");
 _Static_assert(offsetof(struct stat, st_atim) == 72, "stat st_atim offset");
+_Static_assert(sizeof(struct timespec) == sizeof(struct minux_timespec), "timespec size");
+_Static_assert(offsetof(struct timespec, tv_nsec) == offsetof(struct minux_timespec, tv_nsec),
+	       "timespec tv_nsec offset");
+
+int clock_gettime(clockid_t clockid, struct timespec *time)
+{
+	return __syscall_ret(__syscall2(__NR_clock_gettime, clockid, (long)time));
+}
+
+int nanosleep(const struct timespec *req, struct timespec *rem)
+{
+	return __syscall_ret(__syscall2(__NR_nanosleep, (long)req, (long)rem));
+}
 
 int openat(int dirfd, const char *path, int flags, ...)
 {

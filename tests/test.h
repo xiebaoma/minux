@@ -57,5 +57,7 @@ void test_preempt(void);
 void test_user_preempt(void);
 void test_user_fault(void);
 void test_user_wait(void);
+void test_time(void);
+void test_user_time(void);
 
 #endif /* _TESTS_TEST_H */

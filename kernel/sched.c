@@ -6,6 +6,7 @@
 #include <minux/signal.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
+#include <minux/timer.h>
 #include <minux/wait.h>
 #include "task_internal.h"
 
@@ -15,6 +16,14 @@ static struct task_struct *current_task;
 static struct task_struct *idle_task;
 /* 本地中断关闭时访问，按 FIFO 排列等待运行的普通任务。 */
 static LIST_HEAD(run_queue);
+/* 独立于 run_list，任务可以同时等待 I/O 和定时器。 */
+static LIST_HEAD(timed_waits);
+struct timed_wait {
+	struct list_head node;
+	struct task_struct *task;
+	u64 deadline;
+};
+
 /* 单 hart 上，接手的任务会在再次调度前回收这个已退出的任务。 */
 static struct task_struct *dead_task;
 
@@ -136,26 +145,82 @@ void wait_event(struct wait_queue *queue, bool (*ready)(void *), void *arg)
 	arch_local_irq_restore(flags);
 }
 
-int wait_event_interruptible(struct wait_queue *queue, bool (*ready)(void *), void *arg)
+static u64 next_wait_deadline(void)
+{
+	if (list_empty(&timed_waits))
+		return TIMER_NO_DEADLINE;
+	return list_first_entry(&timed_waits, struct timed_wait, node)->deadline;
+}
+
+static void add_timed_wait(struct timed_wait *wait)
+{
+	struct list_head *pos;
+
+	list_for_each(pos, &timed_waits) {
+		if (wait->deadline < list_entry(pos, struct timed_wait, node)->deadline)
+			break;
+	}
+	list_add_tail(&wait->node, pos);
+	if (timed_waits.next == &wait->node)
+		timer_set_wakeup(wait->deadline);
+}
+
+u64 expire_timed_waits(u64 now)
+{
+	while (!list_empty(&timed_waits)) {
+		struct timed_wait *wait = list_first_entry(&timed_waits, struct timed_wait, node);
+
+		if (wait->deadline > now)
+			return wait->deadline;
+		list_del_init(&wait->node);
+		task_wake_interruptible_locked(wait->task);
+	}
+	return TIMER_NO_DEADLINE;
+}
+
+int wait_event_interruptible_until(struct wait_queue *queue, bool (*ready)(void *),
+				   void *arg, u64 deadline)
 {
 	unsigned long flags = arch_local_irq_save();
 	struct task_struct *task = current_task;
+	struct timed_wait wait = { .task = task, .deadline = deadline };
+	bool timed = deadline != TIMER_NO_DEADLINE;
 	int err = 0;
 
+	INIT_LIST_HEAD(&wait.node);
 	for (;;) {
 		if (signal_has_pending(task)) {
 			err = -EINTR;
 			break;
 		}
-		if (ready(arg))
+		if (ready && ready(arg))
 			break;
+		if (timed && monotonic_time_ns() >= deadline) {
+			err = -ETIMEDOUT;
+			break;
+		}
 		BUG_ON(!idle_task || task == idle_task);
 		task->state = TASK_INTERRUPTIBLE;
-		list_add_tail(&task->run_list, &queue->tasks);
+		if (queue)
+			list_add_tail(&task->run_list, &queue->tasks);
+		if (timed && list_empty(&wait.node))
+			add_timed_wait(&wait);
 		schedule_irq_disabled();
+	}
+	if (!list_empty(&wait.node)) {
+		bool first = timed_waits.next == &wait.node;
+
+		list_del_init(&wait.node);
+		if (first)
+			timer_set_wakeup(next_wait_deadline());
 	}
 	arch_local_irq_restore(flags);
 	return err;
+}
+
+int wait_event_interruptible(struct wait_queue *queue, bool (*ready)(void *), void *arg)
+{
+	return wait_event_interruptible_until(queue, ready, arg, TIMER_NO_DEADLINE);
 }
 
 void wake_up_all(struct wait_queue *queue)
