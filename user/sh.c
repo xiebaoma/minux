@@ -6,7 +6,10 @@
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "sh_complete.h"
 #include "sh_parse.h"
+
+#define TTY_EDIT_MAX 511
 
 static int has_tty;
 static pid_t sh_pgid;
@@ -30,6 +33,63 @@ static void record_history(const char *line)
 	ioctl(STDIN_FILENO, TIOCPHIST, &entry);
 }
 
+static void register_completion(void)
+{
+	struct minux_tty_completion req = {
+		.flags = MINUX_TTY_WAIT_REGISTER,
+	};
+
+	ioctl(STDIN_FILENO, TIOCCWAIT, &req);
+}
+
+static void handle_tab_completion(const char *line, size_t len, size_t cursor)
+{
+	struct sh_completion comp = { 0 };
+	struct minux_tty_edit edit;
+
+	if (complete_line(line, len, cursor, TTY_EDIT_MAX, &comp) < 0) {
+		edit.len = (unsigned int)len;
+		edit.cursor = (unsigned int)cursor;
+		edit.flags = MINUX_TTY_REDRAW_INPLACE;
+		edit.data = line;
+		ioctl(STDIN_FILENO, TIOCCAPPLY, &edit);
+		return;
+	}
+	edit.len = (unsigned int)comp.len;
+	edit.cursor = (unsigned int)comp.cursor;
+	edit.data = comp.line;
+	if (comp.count > 1) {
+		print_completion_matches(STDERR_FILENO, &comp);
+		say("minux$ ");
+		edit.flags = MINUX_TTY_REDRAW_REANCHOR;
+	} else {
+		edit.flags = MINUX_TTY_REDRAW_INPLACE;
+	}
+	ioctl(STDIN_FILENO, TIOCCAPPLY, &edit);
+	free_completion(&comp);
+}
+
+static void wait_tty_line(void)
+{
+	char edit_buf[TTY_EDIT_MAX + 1];
+
+	for (;;) {
+		struct minux_tty_completion req = {
+			.cap = TTY_EDIT_MAX,
+			.data = edit_buf,
+		};
+		if (ioctl(STDIN_FILENO, TIOCCWAIT, &req) < 0) {
+			if (errno == EINTR)
+				continue;
+			return;
+		}
+		if (req.event == MINUX_TTY_EVENT_LINE)
+			return;
+		edit_buf[req.len] = '\0';
+		handle_tab_completion(edit_buf, req.len, req.cursor);
+	}
+}
+
 /* 只读到本行结尾，下一行可能属于前台子进程。 */
 static int read_command(char **out)
 {
@@ -40,6 +100,8 @@ static int read_command(char **out)
 	*out = NULL;
 	if (!line)
 		error = "sh: out of memory\n";
+	if (has_tty)
+		wait_tty_line();
 	for (;;) {
 		char buf[128];
 		ssize_t n = read(STDIN_FILENO, buf, has_tty ? sizeof(buf) : 1);
@@ -370,6 +432,8 @@ int main(void)
 	for (;;) {
 		char *line = NULL;
 
+		if (has_tty)
+			register_completion();
 		if (say("minux$ ") < 0)
 			return 1;
 		int result = read_command(&line);
