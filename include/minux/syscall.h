@@ -23,6 +23,8 @@ long sys_getdents64(int fd, uintptr_t dirent, size_t count);
 long sys_lseek(int fd, ssize_t offset, unsigned int whence);
 long sys_read(int fd, uintptr_t buf, size_t count);
 long sys_write(int fd, uintptr_t buf, size_t count);
+long sys_ppoll(uintptr_t fds, size_t nfds, uintptr_t timeout,
+	       uintptr_t sigmask, size_t sigsetsize);
 long sys_newfstatat(int dirfd, uintptr_t pathname, uintptr_t statbuf, int flags);
 long sys_fstat(int fd, uintptr_t statbuf);
 long sys_close(int fd);

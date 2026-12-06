@@ -6,11 +6,24 @@
 
 struct wait_queue {
 	struct list_head tasks;
+	struct list_head entries;
 };
+
+struct task_struct;
+struct wait_queue_entry {
+	struct list_head node;
+	struct task_struct *task;
+};
+
+#define WAIT_QUEUE_INIT(queue) { \
+	.tasks = LIST_HEAD_INIT((queue).tasks), \
+	.entries = LIST_HEAD_INIT((queue).entries), \
+}
 
 static inline void init_wait_queue(struct wait_queue *queue)
 {
 	INIT_LIST_HEAD(&queue->tasks);
+	INIT_LIST_HEAD(&queue->entries);
 }
 
 /*

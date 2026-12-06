@@ -45,6 +45,8 @@ struct task_struct {
 	u64 sig_pending;						/* 待处理信号位图。 */
 	u64 sig_ignore;							/* 显式设为 SIG_IGN 的信号位图。 */
 	u64 sig_blocked;						/* 当前屏蔽的信号位图。 */
+	u64 sig_saved_mask;						/* 临时等待掩码生效前的屏蔽位图。 */
+	bool sig_restore_mask;
 	int exit_status;						//保存子任务的退出状态，供父任务通过 wait4 读取。
 };
 

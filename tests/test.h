@@ -59,5 +59,7 @@ void test_user_fault(void);
 void test_user_wait(void);
 void test_time(void);
 void test_user_time(void);
+void test_poll(void);
+void test_user_poll(void);
 
 #endif /* _TESTS_TEST_H */
