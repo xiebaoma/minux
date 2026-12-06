@@ -495,6 +495,15 @@ def main(args):
         tab_cmd = wait_for(b"tab-cmd\r\n", prompt)
         prompt = wait_for(PROMPT, wait_for(b": exit 0\r\n", tab_cmd))
 
+        # Terminal clear command via tab completion and -x option.
+        send(b"cl\t\n")
+        clear_tab = wait_for(b": exec /bin/clear\r\n\x1b[H\x1b[2J\x1b[3J", prompt)
+        prompt = wait_for(PROMPT, wait_for(b": exit 0\r\n", clear_tab))
+        clear_x_out = command_output(b"clear -x")
+        if not re.search(rb"user task (\d+): exec /bin/clear\r\n\x1b\[H\x1b\[2Juser task \1: exit 0\r\n",
+                         clear_x_out):
+            raise RuntimeError(f"unexpected clear -x output: {clear_x_out!r}")
+
         command_output(b"cd /")
         command_output(b"rm -rf /tmp/tabtest")
 
