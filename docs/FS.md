@@ -168,3 +168,17 @@ ext2 持久化写入通过 5/5 项检查，重启读回通过 3/3 项检查，�
 - 内核新增 `ext2 dir ops`（17/17）覆盖多块目录删改、inode/块回收复用、打开中 12 KiB+ 文件 `unlink` 延迟释放与重命名覆盖；`ext2 recovery` 扩展至 498/498，逐扇区注入 `mkdir`/`unlink`/`rmdir`/`rename` 写故障并验证回滚与锁定语义。
 - `user wait`（78/78）新增 `/test/libc` 与 `/test/tools` 探针，在独立可写 ext2 + ramfs 挂载下验证缓冲 `FILE` 流、`getline` 跨缓冲长行、`exit()`/`atexit()` 自动刷新、`<regex.h>` 与 8 个原生工具及跨挂载 `mv`，并在卸载后逐项核对 `buddy` 页与 `slab` 对象零泄漏。
 - 持久化验收在同一临时 ext2 镜像上依次完成：内核写入（7/7）→ 只读重启读回（4/4）→ 交互式 shell 使用 `mkdir -p`、`cp -r`、`mv`、`rm -rf`、`grep -E | head -n`、`tee`、`>>` 与 `cksum` 写入 `/disk/work` 并正常关机 → 只读重启验证目录结构、`cat`/`tail` 内容、`cksum` 一致性与只读 `EROFS` 拦截 → 宿主机 `e2fsck -fn` 返回 0。[持久化自测](../tests/test_ext2_persistence.c) · [宿主机验收](../tools/test_ext2_persistence.py)
+
+### v3.2 发布回归
+
+2026-12-07 在 macOS 15.7.4 arm64 上使用空的构建目录执行 `make test V=1` 与 `make all`。GCC 16.2.0、binutils 2.47.20260726、QEMU 11.1.3 和 e2fsprogs 1.47.4 完成构建与验收，编译和链接均无告警。构建通过 `ARCH_BUILD_DIR` 隔离，正式镜像的写入和重启使用该目录生成的数据盘。 [测试入口](../Makefile#L105)
+
+| 测试盘模板 | 内核自测 | `/init` 回收的磁盘子程序退出码 | 串口与工具链回归 | 宿主机扇区回归 |
+|---|---:|---:|---|---|
+| `build/test/disk.ext2` | 34 组，1332/1332 通过 | 42 | 通过 | 通过 |
+| `build/test/disk-alt.ext2` | 34 组，1332/1332 通过 | 73 | 通过 | 通过 |
+
+- v3.1 的记录为双盘各 29 组、1309 项。v3.2 每张盘新增 5 组、23 项，分别为 `time`（7）、`user time`（4）、`poll`（3）、`user poll`（4）和 `procfs`（5）。既有用户态套件也覆盖 64 个 fd 的上限、共享状态标志和非阻塞 I/O。 [调度与定时验收](SCHED.md#验证) · [fd 与管道探针](../tests/user/pipe.c)
+- 双盘串口回归通过 `PATH` 运行 `free`、`uptime` 和 `ps` 并与 `/proc` 对照。竞态探针在 `ps` 枚举到一个 PID 后回收它，验证 `ps` 跳过该 PID 并继续输出。 [串口回归](../tests/test_uart_irq.py) · [PID 回收探针](../tests/user/ps_race.c)
+- 同一 ext2 临时镜像依次通过内核写入（7/7）、只读重启读回（4/4）、shell 写入及第二次只读重启，内容与 `cksum` 匹配，宿主机 `e2fsck -fn` 返回 0。 [宿主机验收](../tools/test_ext2_persistence.py)
+- 正式镜像通过 `make run` 启动，验证了 `free`、`uptime`、`ps`、`/proc`、`cd/pwd/ls`、Tab 补齐、`clear`、管道、追加重定向和 Ctrl-C 后恢复提示符。写入 `/disk/v32-release-note` 后复用同一数据盘重启，读回 `minux` 和 `v3.2` 两行，`cksum` 均为 `1067429870 11 /disk/v32-release-note`。退出 QEMU 后宿主机 `e2fsck -fn` 返回 0。
