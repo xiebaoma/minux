@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
 import subprocess
 import sys
 import time
@@ -22,6 +23,8 @@ EXT2_BYTES = 2 * 1024 * 1024
 FIXTURE_SECTORS = 32
 WRITE_SECTOR = 29
 WRITE_COUNT = 2
+NET_MAC = bytes.fromhex("52 54 00 12 34 56")
+NET_PEER_MAC = bytes.fromhex("02 00 00 00 00 01")
 
 
 def fixture_sector(sector):
@@ -80,7 +83,26 @@ def check_boot_reservations(output):
             raise RuntimeError(f"boot range [{start:#x}, {end:#x}) missing before buddy")
 
 
-def main(args):
+def exchange_net_frames(net, deadline):
+    with net.makefile("rb") as reply:
+        for start in range(0, 64, 8):
+            frames = []
+            for seq in range(start, start + 8):
+                length = 1514 if seq % 2 else 60
+                payload = bytes((seq + i * 17) & 255 for i in range(length - 14))
+                frames.append(NET_MAC + NET_PEER_MAC + b"\x88\xb5" + payload)
+            net.settimeout(max(0.01, min(3, deadline - time.monotonic())))
+            # QEMU 的 stream socket 网络后端在每帧前加四字节大端长度。
+            net.sendall(b"".join(len(frame).to_bytes(4, "big") + frame for frame in frames))
+            for seq, frame in enumerate(frames, start):
+                length = reply.read(4)
+                if len(length) != 4 or int.from_bytes(length, "big") != len(frame):
+                    raise RuntimeError(f"unexpected frame length in response {seq}: {length!r}")
+                if reply.read(len(frame)) != frame[6:12] + frame[:6] + frame[12:]:
+                    raise RuntimeError(f"frame {seq} differs from the sent Ethernet frame")
+
+
+def run(args, net=None, peer=None):
     expected = str(args.expected_status).encode()
     pattern_cksum = host_cksum(probe_pattern())
     empty_cksum = host_cksum(b"")
@@ -90,10 +112,17 @@ def main(args):
     stage = "boot and kernel selftests"
     print(f"[ {args.disk} ]", flush=True)
     deadline = time.monotonic() + TIMEOUT
-    proc = subprocess.Popen(
-        args.qemu, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    command = args.qemu
+    pass_fds = ()
+    if peer is not None:
+        pass_fds = (peer.fileno(),)
+        command = command + ["-append", "minux.test=virtio-net",
+                             "-netdev", f"socket,id=test-net,fd={peer.fileno()}",
+                             "-device", f"virtio-net-device,netdev=test-net,mac={NET_MAC.hex(':')}"]
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, pass_fds=pass_fds)
+    if peer is not None:
+        peer.close()
 
     def report_suites():
         nonlocal line_start, suite_start
@@ -151,6 +180,12 @@ def main(args):
         irq = wait_for(b"PLIC: base=", rootfs)
         timer = wait_for(b"timer: 10 Hz, timebase: ", irq)
         runtime = wait_for(b"\n[ RUN      ] preempt\r\n", timer)
+        if net is not None:
+            runtime = wait_for(b"virtio-net test: ready\r\n", runtime)
+            stage = "virtio-net frame exchange"
+            exchange_net_frames(net, deadline)
+            print("[       OK ] virtio-net host frame round trips (64)", flush=True)
+            stage = "boot and kernel selftests"
         ready = wait_for(b": start /init\r\n", runtime)
         check_boot_reservations(output)
         summary = re.search(rb"==== (\d+)/(\d+) passed, (all OK|FAILED) ====", output[:ready])
@@ -770,12 +805,22 @@ def main(args):
         print("Host readback of written fixture sectors and ext2 volume integrity passed")
 
 
+def main(args):
+    if args.virtio_net:
+        net, peer = socket.socketpair()
+        with net, peer:
+            run(args, net, peer)
+    else:
+        run(args)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disk", default="QEMU")
     parser.add_argument("--origin", type=Path, help="unmodified source disk image")
     parser.add_argument("--image", type=Path, help="writable disk image passed to QEMU")
     parser.add_argument("--quiet", action="store_true", help="show one result per suite")
+    parser.add_argument("--virtio-net", action="store_true", help="test Ethernet frames over a QEMU socket")
     parser.add_argument("expected_status", type=int)
     parser.add_argument("qemu", nargs=argparse.REMAINDER, help="QEMU command and arguments")
     args = parser.parse_args()

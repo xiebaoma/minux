@@ -39,6 +39,7 @@ static int failures;
 static int total;
 static int all_failures;
 static int all_total;
+static bool test_net_irq;
 static enum {
 	EXT2_PERSIST_NONE,
 	EXT2_PERSIST_WRITE,
@@ -56,6 +57,7 @@ void selftest_set_bootargs(const void *value, size_t len)
 	static const char write[] = "minux.test=ext2-write";
 	static const char verify[] = "minux.test=ext2-verify";
 	static const char shell[] = "minux.test=ext2-shell";
+	static const char net[] = "minux.test=virtio-net";
 
 	if (len == sizeof(write) && !memcmp(value, write, len))
 		ext2_persistence = EXT2_PERSIST_WRITE;
@@ -63,6 +65,8 @@ void selftest_set_bootargs(const void *value, size_t len)
 		ext2_persistence = EXT2_PERSIST_VERIFY;
 	else if (len == sizeof(shell) && !memcmp(value, shell, len))
 		ext2_persistence = EXT2_PERSIST_SHELL;
+	else if (len == sizeof(net) && !memcmp(value, net, len))
+		test_net_irq = true;
 }
 
 void test_puts(const char *s)
@@ -167,6 +171,8 @@ void run_runtime_selftests(void)
 	run_suite("poll", test_poll);
 	run_suite("user poll", test_user_poll);
 	run_suite("procfs", test_user_proc);
+	if (test_net_irq)
+		run_suite("virtio-net", test_virtio_net);
 	test_puts("==== ");
 	test_putu(all_total - all_failures);
 	test_puts("/");

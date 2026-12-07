@@ -53,8 +53,9 @@ $(BUILD)/$(ARCH_DIR)/tests/%.o: CPPFLAGS += -Itests
 BLOCK_FIXTURE := $(BUILD)/block-test.img
 EXT2_DISK := $(BUILD)/disk.ext2
 DISK ?= $(EXT2_DISK)
+NET ?= 0
 BOOT_DISK_PREREQ ?= $(DISK)
-QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK))
+QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) $(if $(filter 1,$(NET)),$(QEMU_NET_FLAGS))
 USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
 DISK_CHILD := $(BUILD)/$(ARCH_CHILD_SRC:.S=.elf)
 PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
@@ -98,7 +99,7 @@ $(BUILD)/blkdebug.conf: Makefile
 # 构建带自测的内核，在 QEMU 中验证内核自测和 UART/PLIC 中断
 TEST_STAGE = sh tests/run_stage.sh
 QUIET_TEST = $(if $(filter 1,$(V)),,@)
-SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) $(if $(filter 1,$(V)),,--quiet)
+SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net $(if $(filter 1,$(V)),,--quiet)
 EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
 	$(if $(filter 1,$(V)),--verbose) "$(TEST_BUILD)/disk.ext2" \
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) -monitor none -serial stdio

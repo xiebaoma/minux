@@ -9,6 +9,7 @@ struct sk_buff;
 
 struct net_device {
 	const char *name;
+	u8 mac[6];
 	/* 回调在所有返回路径上消费 skb，可以释放它或转交给队列。 */
 	int (*xmit)(struct net_device *dev, struct sk_buff *skb);
 	struct list_head node;
@@ -21,7 +22,7 @@ int loopback_init(void);
 
 /* 普通内核上下文调用。dev 为已注册设备，调用者无条件交出独占的 skb。 */
 int netdev_xmit(struct net_device *dev, struct sk_buff *skb);
-/* 同样接管 skb，成功时由队列持有。队列满或 dev 为 NULL 时直接释放。 */
+/* 可在中断中调用。同样接管 skb，成功时由队列持有，否则直接释放。 */
 int netif_rx(struct net_device *dev, struct sk_buff *skb);
 /* 出队时将 skb 所有权交给调用者。队列为空时返回 NULL。 */
 struct sk_buff *net_rx_dequeue(void);
