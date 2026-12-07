@@ -43,7 +43,7 @@ static bool set_queue_address(uintptr_t reg, const void *ptr)
 	return true;
 }
 
-int virtio_mmio_start(struct virtio_mmio *v, u32 features_low)
+int virtio_mmio_negotiate(struct virtio_mmio *v, u32 features_low)
 {
 	uintptr_t r = v->regs;
 	u64 start = io_clock_ticks();
@@ -66,19 +66,35 @@ int virtio_mmio_start(struct virtio_mmio *v, u32 features_low)
 	mmio_write32(r + STATUS, ACK | DRIVER | FEATURES_OK);
 	if (!(mmio_read32(r + STATUS) & FEATURES_OK))
 		return virtio_mmio_fail(v, -ENOTSUP);
+	return 0;
+}
 
-	mmio_write32(r + QUEUE_SEL, 0);
-	if (mmio_read32(r + QUEUE_READY) || mmio_read32(r + QUEUE_NUM_MAX) < VQ_SIZE)
+int virtio_mmio_init_queue(struct virtio_mmio *v, struct virtqueue *q,
+			   u16 index, u16 size, bool interrupts)
+{
+	uintptr_t r = v->regs;
+
+	if (!size || size > VIRTQ_MAX_SIZE || (size & (size - 1)))
+		return virtio_mmio_fail(v, -EINVAL);
+	mmio_write32(r + QUEUE_SEL, index);
+	if (mmio_read32(r + QUEUE_READY) || mmio_read32(r + QUEUE_NUM_MAX) < size)
 		return virtio_mmio_fail(v, -ENOTSUP);
-	v->avail.flags = cpu_to_le16(1); /* NO_INTERRUPT，完成由 used.idx 轮询。 */
-	mmio_write32(r + QUEUE_NUM, VQ_SIZE);
-	if (!set_queue_address(r + QUEUE_DESC, v->desc) ||
-	    !set_queue_address(r + QUEUE_AVAIL, &v->avail) ||
-	    !set_queue_address(r + QUEUE_USED, &v->used))
+	q->index = index;
+	q->size = size;
+	q->avail.flags = cpu_to_le16(interrupts ? 0 : 1); /* NO_INTERRUPT */
+	mmio_write32(r + QUEUE_NUM, size);
+	if (!set_queue_address(r + QUEUE_DESC, q->desc) ||
+	    !set_queue_address(r + QUEUE_AVAIL, &q->avail) ||
+	    !set_queue_address(r + QUEUE_USED, &q->used))
 		return virtio_mmio_fail(v, -EIO);
 	mmio_write32(r + QUEUE_READY, 1);
-	mmio_write32(r + STATUS, ACK | DRIVER | FEATURES_OK | DRIVER_OK);
 	return 0;
+}
+
+//写的是 virtio-mmio 的 STATUS 寄存器（偏移 0x70） ，作用是给设备发“初始化完成、可以开跑”的信号
+void virtio_mmio_ready(struct virtio_mmio *v)
+{
+	mmio_write32(v->regs + STATUS, ACK | DRIVER | FEATURES_OK | DRIVER_OK);
 }
 
 int virtio_mmio_config64(struct virtio_mmio *v, unsigned int offset, u64 *result)
@@ -98,32 +114,83 @@ int virtio_mmio_config64(struct virtio_mmio *v, unsigned int offset, u64 *result
 	return virtio_mmio_fail(v, -ETIMEDOUT);
 }
 
-int virtio_mmio_submit(struct virtio_mmio *v, u32 *written)
+int virtio_mmio_config_bytes(struct virtio_mmio *v, unsigned int offset, u8 *buf, size_t size)
 {
-	u16 current = v->last_used, next = current + 1;
-	unsigned int slot = current % VQ_SIZE;
+	uintptr_t r = v->regs;
 	u64 start = io_clock_ticks();
+	const volatile u8 *config = (const volatile u8 *)(r + CONFIG + offset);
 
-	if (v->failed)
-		return -EIO;
-	/* 一个在途请求，描述符链总从 0 开始。先发布链，再发布索引和通知。 */
-	v->avail.ring[slot] = cpu_to_le16(0);
-	io_barrier();
-	v->avail.idx = cpu_to_le16(next);
-	mmio_write32(v->regs + QUEUE_NOTIFY, 0);
-	u16 used;
-	while ((used = le16_to_cpu(v->used.idx)) == current) {
-		if (io_clock_ticks() - start >= v->timeout_ticks)
-			return virtio_mmio_fail(v, -ETIMEDOUT);
-	}
-	io_barrier();
-	if (used != next || le32_to_cpu(v->used.ring[slot].id) != 0 ||
-	    (mmio_read32(v->regs + STATUS) & NEEDS_RESET))
-		return virtio_mmio_fail(v, -EIO);
-	*written = le32_to_cpu(v->used.ring[slot].len);
-	v->last_used = next;
+	do {
+		u32 gen = mmio_read32(r + CONFIG_GENERATION);
+
+		for (size_t i = 0; i < size; i++)
+			buf[i] = config[i];
+		io_barrier();
+		if (gen == mmio_read32(r + CONFIG_GENERATION))
+			return 0;
+	} while (io_clock_ticks() - start < v->timeout_ticks);
+	return virtio_mmio_fail(v, -ETIMEDOUT);
+}
+
+u32 virtio_mmio_ack_irq(struct virtio_mmio *v)
+{
 	u32 pending = mmio_read32(v->regs + INTERRUPT_STATUS);
+
 	if (pending)
 		mmio_write32(v->regs + INTERRUPT_ACK, pending);
-	return 0;
+	return pending;
+}
+
+bool virtio_mmio_needs_reset(struct virtio_mmio *v)
+{
+	return mmio_read32(v->regs + STATUS) & NEEDS_RESET;
+}
+
+bool virtq_set_desc(struct virtqueue *q, u16 id, const void *buf, u32 len, u16 flags, u16 next)
+{
+	u64 address;
+
+	if (!dma_address(buf, &address))
+		return false;
+	q->desc[id] = (struct virtq_desc){
+		.address = cpu_to_le64(address), .length = cpu_to_le32(len),
+		.flags = cpu_to_le16(flags), .next = cpu_to_le16(next),
+	};
+	return true;
+}
+
+void virtq_add(struct virtqueue *q, u16 id)
+{
+	u16 idx = le16_to_cpu(q->avail.idx);
+
+	q->avail.ring[idx % q->size] = cpu_to_le16(id);
+	io_barrier();
+	q->avail.idx = cpu_to_le16(idx + 1);
+}
+
+void virtio_mmio_notify(struct virtio_mmio *v, const struct virtqueue *q)
+{
+	mmio_write32(v->regs + QUEUE_NOTIFY, q->index);
+}
+
+int virtq_pop(struct virtqueue *q, struct virtq_used *used)
+{
+	u16 pending = le16_to_cpu(q->used.idx) - q->last_used;
+	u16 inflight;
+	unsigned int slot;
+
+	if (!pending)
+		return 0;
+	inflight = le16_to_cpu(q->avail.idx) - q->last_used;
+	if (pending > inflight || inflight > q->size)
+		return -EIO;
+	/* 观察到 used.idx 之后，才读取完成项和设备写入的内容。 */
+	io_barrier();
+	slot = q->last_used % q->size;
+	used->id = le32_to_cpu(q->used.ring[slot].id);
+	used->len = le32_to_cpu(q->used.ring[slot].len);
+	if (used->id >= q->size)
+		return -EIO;
+	q->last_used++;
+	return 1;
 }

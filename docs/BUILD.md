@@ -41,6 +41,7 @@ cat /disk/note | cksum
 |---|---|
 | `make` / `make all` | 编译内核 `build/minux.elf` 并生成默认数据盘 `build/disk.ext2` |
 | `make run` | 构建并在 QEMU 中启动（`DISK=/path/to/data.ext2` 挂载已有镜像；`DISK=` 无盘使用内存文件系统启动） |
+| `make run NET=1` | 为 QEMU 增加一张使用用户网络的 virtio-mmio 网卡，Minux 将其注册为 `eth0` |
 | `make debug` | 启动 QEMU 并暂停（`-s -S`），等待 GDB 连接 `localhost:1234` |
 | `make dump` | 将内核反汇编输出到 `build/minux.asm` |
 | `make test` | 在 `build/test/` 下运行全量回归（`V=1` 查看完整日志；`make test-ext2-persistence` 单独运行重启验收） |

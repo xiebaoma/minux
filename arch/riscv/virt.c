@@ -10,6 +10,7 @@
 #include <minux/errno.h>
 #include <minux/page.h>
 #include <minux/virtio_blk.h>
+#include <minux/virtio_net.h>
 #include <minux/limits.h>
 #include <minux/panic.h>
 #include <minux/string.h>
@@ -19,11 +20,13 @@ static struct virt_devices *platform;
 static struct virt_irq_devices *probe;
 static const void *slot_reg;
 static u32 slot_reg_len;
+static u32 slot_irq, slot_irq_parent;
 static bool slot_compatible, slot_enabled;
 static bool in_soc, in_plic, in_uart;
 static bool soc_has_ranges, plic_compatible, uart_compatible;
 static u32 soc_address_cells, soc_size_cells;
 static u32 plic_phandle, uart_interrupt_parent;
+static u32 virtio_net_irq;
 
 /*
  这个函数是在设备树的 compatible 属性里，查找有没有某个指定的设备名称。
@@ -85,6 +88,8 @@ static void probe_node(const char *name, unsigned int depth)
 		in_soc = strcmp(name, "soc") == 0;
 	if (depth == 2) {
 		slot_reg = NULL;
+		slot_irq = 0;
+		slot_irq_parent = 0;
 		slot_compatible = false;
 		slot_enabled = true;
 		in_plic = in_soc &&
@@ -163,6 +168,12 @@ static void probe_property(const char *name, const void *value,
 		else if (!strcmp(name, "reg")) {
 			slot_reg = value;
 			slot_reg_len = len;
+		} else if (!strcmp(name, "interrupts")) {
+			if (!fdt_read_u32(value, len, &slot_irq))
+				slot_irq = 0;
+		} else if (!strcmp(name, "interrupt-parent")) {
+			if (!fdt_read_u32(value, len, &slot_irq_parent))
+				slot_irq_parent = 0;
 		} else if (!strcmp(name, "status")) {
 			slot_enabled = (len == 3 && !memcmp(value, "ok", 3)) ||
 				       (len == 5 && !memcmp(value, "okay", 5));
@@ -174,12 +185,16 @@ static void finish_device(unsigned int depth)
 {
 	uintptr_t base;
 	size_t size;
+	size_t index;
 
 	if (depth != 2 || !in_soc || !slot_compatible || !slot_enabled)
 		return;
 	if (!slot_reg || platform->nr_mmio == sizeof(platform->mmio) / sizeof(platform->mmio[0]))
 		panic("missing reg or too many virtio-mmio slots");
 	read_mmio_reg(slot_reg, slot_reg_len, &base, &size);
+	index = platform->nr_mmio - VIRT_IRQ_MMIO_COUNT;
+	platform->virtio_irqs[index].number = slot_irq;
+	platform->virtio_irqs[index].parent = slot_irq_parent;
 	platform->mmio[platform->nr_mmio++] = (struct memblock_region){ base, base + size };
 }
 
@@ -260,6 +275,46 @@ struct block_device *arch_probe_test_disk(size_t index)
 }
 #endif
 
+static void probe_virtio_net(void)
+{
+	const struct virt_devices *devices = &virt_boot.devices;
+
+	for (size_t i = VIRT_IRQ_MMIO_COUNT; i < devices->nr_mmio; i++) {
+		const struct memblock_region *slot = &devices->mmio[i];
+		size_t index = i - VIRT_IRQ_MMIO_COUNT;
+		u32 irq = devices->virtio_irqs[index].number;
+		uintptr_t regs;
+		int err;
+
+		if (!irq || irq > devices->irq.plic_ndev || irq == devices->irq.uart_irq ||
+		    devices->virtio_irqs[index].parent != plic_phandle)
+			continue;
+		regs = (uintptr_t)arch_phys_to_virt(slot->start);
+		err = virtio_net_probe(regs, slot->end - slot->start, virt_boot.timebase_frequency);
+		if (err == -ENODEV)
+			continue;
+		if (err) {
+			pr_err("virtio-net: probe failed: %d\n", err);
+			return;
+		}
+		virtio_net_irq = irq;
+		plic_enable_irq(irq);
+		pr_info("virtio-net: eth0, IRQ %u\n", irq);
+		return;
+	}
+}
+
+bool virt_handle_irq(u32 irq)
+{
+	if (irq == uart_irq_number())
+		uart_handle_interrupt();
+	else if (irq == virtio_net_irq)
+		virtio_net_handle_interrupt();
+	else
+		return false;
+	return true;
+}
+
 void platform_init_irqs(void)
 {
 	const struct virt_irq_devices *irq = &virt_boot.devices.irq;
@@ -268,6 +323,7 @@ void platform_init_irqs(void)
 		irq->plic_base, irq->plic_s_context, irq->uart_base, irq->uart_irq);
 	plic_init(irq);
 	uart_init(irq);
+	probe_virtio_net();
 	timer_init(virt_boot.timebase_frequency);
 	pr_info("timer: %u Hz, timebase: %u Hz\n", TIMER_HZ, virt_boot.timebase_frequency);
 }

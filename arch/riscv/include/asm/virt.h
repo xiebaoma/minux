@@ -16,9 +16,13 @@ struct virt_irq_devices {
 
 /* QEMU virt 提供 8 个 virtio-mmio 槽，前两段映射留给 PLIC 与 UART。 */
 #define VIRT_IRQ_MMIO_COUNT 2
+#define VIRTIO_MMIO_SLOTS 8
 struct virt_devices {
 	struct virt_irq_devices irq;
-	struct memblock_region mmio[VIRT_IRQ_MMIO_COUNT + 8];
+	struct memblock_region mmio[VIRT_IRQ_MMIO_COUNT + VIRTIO_MMIO_SLOTS];
+	struct {
+		u32 number, parent;
+	} virtio_irqs[VIRTIO_MMIO_SLOTS];
 	size_t nr_mmio;
 };
 
@@ -30,5 +34,6 @@ struct virt_boot_info {
 extern struct virt_boot_info virt_boot;
 
 void virt_probe_devices(const void *dtb, unsigned long hartid, struct virt_devices *devices);
+bool virt_handle_irq(u32 irq);
 
 #endif

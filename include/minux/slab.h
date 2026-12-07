@@ -7,7 +7,7 @@
 void slab_init(void);
 
 /*
- * 单 hart 普通内核上下文使用。返回至少 16 字节对齐的地址。
+ * 单 hart 普通内核和中断上下文均可使用。分配不会睡眠，返回至少 16 字节对齐的地址。
  * 零长度、超出 buddy 最大块或分配失败时返回 NULL。
  */
 void *kmalloc(size_t size);

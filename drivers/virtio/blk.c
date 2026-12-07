@@ -7,6 +7,7 @@
 #include "mmio.h"
 
 #define VIRTIO_BLK_SLOTS 3
+#define VIRTIO_BLK_QUEUE_SIZE 4
 
 enum {
 	VIRTIO_BLK_T_IN  = 0,
@@ -17,6 +18,7 @@ enum {
 struct virtio_blk {
 	struct block_device dev;
 	struct virtio_mmio transport;
+	struct virtqueue queue;
 	struct {
 		u32 type, reserved;
 		u64 sector;
@@ -32,14 +34,29 @@ _Static_assert(sizeof(disks[0].header) == 16, "virtio-blk request header layout"
 static int submit_sector(struct virtio_blk *d, u32 type, u64 sector,
 			 u16 data_flags, u32 *written)
 {
+	struct virtq_used used;
+	u64 start;
+	int ret;
+
 	if (d->transport.failed)
 		return -EIO;
 	d->header.type = cpu_to_le32(type);
 	d->header.reserved = 0;
 	d->header.sector = cpu_to_le64(sector);
 	d->status = 0xff;
-	d->transport.desc[1].flags = cpu_to_le16(data_flags);
-	return virtio_mmio_submit(&d->transport, written);
+	d->queue.desc[1].flags = cpu_to_le16(data_flags);
+	/* 块设备仍一次只提交一个请求，由调用线程轮询完成。 */
+	start = io_clock_ticks();
+	virtq_add(&d->queue, 0);
+	virtio_mmio_notify(&d->transport, &d->queue);
+	while ((ret = virtq_pop(&d->queue, &used)) == 0)
+		if (io_clock_ticks() - start >= d->transport.timeout_ticks)
+			return virtio_mmio_fail(&d->transport, -ETIMEDOUT);
+	if (ret < 0 || used.id != 0 || virtio_mmio_needs_reset(&d->transport))
+		return virtio_mmio_fail(&d->transport, -EIO);
+	*written = used.len;
+	virtio_mmio_ack_irq(&d->transport);
+	return 0;
 }
 
 static int read_sector(struct block_device *dev, u64 sector, void *dst)
@@ -80,20 +97,6 @@ static int write_sector(struct block_device *dev, u64 sector, const void *src)
 	return 0;
 }
 
-static bool set_desc(struct virtio_blk *d, unsigned int index, const void *buf,
-		     u32 size, u16 flags)
-{
-	u64 address;
-
-	if (!dma_address(buf, &address))
-		return false;
-	d->transport.desc[index] = (struct virtq_desc){
-		.address = cpu_to_le64(address), .length = cpu_to_le32(size),
-		.flags = cpu_to_le16(flags), .next = cpu_to_le16(index + 1),
-	};
-	return true;
-}
-
 int virtio_blk_probe(uintptr_t regs, size_t size, u32 clock_hz, struct block_device **out)
 {
 	struct virtio_blk *d = NULL;
@@ -120,13 +123,17 @@ int virtio_blk_probe(uintptr_t regs, size_t size, u32 clock_hz, struct block_dev
 
 	d->transport.regs = regs;
 	d->transport.timeout_ticks = 2ULL * clock_hz;
-	if (!set_desc(d, 0, &d->header, sizeof(d->header), VQ_NEXT) ||
-	    !set_desc(d, 1, d->data, sizeof(d->data), VQ_NEXT | VQ_WRITE) ||
-	    !set_desc(d, 2, &d->status, 1, VQ_WRITE))
+	if (!virtq_set_desc(&d->queue, 0, &d->header, sizeof(d->header), VQ_NEXT, 1) ||
+	    !virtq_set_desc(&d->queue, 1, d->data, sizeof(d->data), VQ_NEXT | VQ_WRITE, 2) ||
+	    !virtq_set_desc(&d->queue, 2, &d->status, 1, VQ_WRITE, 0))
 		return -EIO;
-	err = virtio_mmio_start(&d->transport, VIRTIO_BLK_F_RO);
+	err = virtio_mmio_negotiate(&d->transport, VIRTIO_BLK_F_RO);
 	if (err)
 		return err;
+	err = virtio_mmio_init_queue(&d->transport, &d->queue, 0, VIRTIO_BLK_QUEUE_SIZE, false);
+	if (err)
+		return err;
+	virtio_mmio_ready(&d->transport);
 	err = virtio_mmio_config64(&d->transport, 0, &d->dev.sectors);
 	if (err)
 		return err;

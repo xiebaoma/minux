@@ -1,7 +1,7 @@
 #include <asm/plic.h>
 #include <asm/trap.h>
 #include <asm/timer.h>
-#include <asm/uart.h>
+#include <asm/virt.h>
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/panic.h>
@@ -157,9 +157,8 @@ void riscv_trap_handler(struct pt_regs *regs)
 
 		/* PLIC 可能同时排队多个来源，逐个认领并完成。 */
 		while ((irq = plic_claim()) != 0) {
-			if (irq != uart_irq_number())
+			if (!virt_handle_irq(irq))
 				panic("unhandled PLIC IRQ: %u", irq);
-			uart_handle_interrupt();
 			plic_complete(irq);
 		}
 		goto out;
