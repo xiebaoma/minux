@@ -126,12 +126,12 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
-USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear
+USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) disk/bin/child
 ROOT_DIRS := bin tmp dev disk disk/bin proc
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
-ROOT_FILES += test/cksum test/libc test/tools test/time test/poll test/proc
+ROOT_FILES += test/cksum test/libc test/tools test/time test/poll test/proc test/ps-race
 ROOT_DIRS += test
 endif
 
@@ -153,7 +153,8 @@ USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
                        $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o \
                        $(BUILD)/tests/user/cksum.o $(BUILD)/tests/user/libc.o \
                        $(BUILD)/tests/user/tools.o $(BUILD)/tests/user/time.o \
-                       $(BUILD)/tests/user/poll.o $(BUILD)/tests/user/proc.o
+                       $(BUILD)/tests/user/poll.o $(BUILD)/tests/user/proc.o \
+                       $(BUILD)/tests/user/ps_race.o
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
              $(USER_LIBDIR)/ctype.o $(USER_LIBDIR)/string.o $(USER_LIBDIR)/stdlib.o \
              $(USER_LIBDIR)/libgen.o $(USER_LIBDIR)/regex.o $(USER_LIBDIR)/malloc.o \
@@ -190,6 +191,10 @@ $(ROOTDIR)/test/proc: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(U
 $(ROOTDIR)/test/cksum: $(USER_CRT) $(BUILD)/user/cksum.o $(BUILD)/tests/user/cksum.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) --wrap=main --wrap=write -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
+
+$(ROOTDIR)/test/ps-race: $(USER_CRT) $(BUILD)/user/ps.o $(BUILD)/tests/user/ps_race.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+	@mkdir -p $(dir $@)
+	$(LD) $(USER_LDFLAGS) --wrap=main --wrap=openat -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
 $(ROOTDIR)/test/pipes: $(PIPE_TEST_OBJ) $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)

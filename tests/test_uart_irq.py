@@ -516,6 +516,60 @@ def main(args):
         command_output(b"cd /")
         command_output(b"rm -rf /tmp/tabtest")
 
+        def status_output(command, path):
+            out = command_output(command)
+            task = re.search(rb"user task (\d+): exec " + re.escape(path) + rb"\r\n", out)
+            if not task or b"user task " + task[1] + b": exit 0\r\n" not in out:
+                raise RuntimeError(f"status command failed for {command!r}: {out!r}")
+            return out, task[1]
+
+        def proc_memory():
+            out = command_output(b"cat /proc/meminfo")
+            values = re.search(rb"MemTotal: (\d+) kB\r\nMemFree: (\d+) kB", out)
+            if not values:
+                raise RuntimeError(f"unexpected /proc/meminfo output: {out!r}")
+            return int(values[1]), int(values[2])
+
+        total, available = proc_memory()
+        free_out, _ = status_output(b"free", b"/bin/free")
+        values = re.search(rb"(?m)^Mem: +(\d+) +(\d+) +(\d+)\r$", free_out)
+        if not values or not re.search(rb"(?m)^ *total +used +free\r$", free_out):
+            raise RuntimeError(f"unexpected free output: {free_out!r}")
+        free_total, used, free_kb = (int(value) for value in values.groups())
+        # cat and free each allocate their own task, ELF and I/O pages.
+        if free_total != total or used + free_kb != total or abs(free_kb - available) > 256:
+            raise RuntimeError(f"free disagrees with /proc/meminfo: {free_out!r}")
+
+        def uptime_cs(out, pattern):
+            value = re.search(pattern, out)
+            if not value:
+                raise RuntimeError(f"unexpected uptime output: {out!r}")
+            return int(value[1]) * 100 + int(value[2])
+
+        uptime_pattern = rb"(?m)^(\d+)\.(\d{2})\r$"
+        before = uptime_cs(command_output(b"cat /proc/uptime"), uptime_pattern)
+        uptime_out, _ = status_output(b"uptime", b"/bin/uptime")
+        shown = uptime_cs(uptime_out, rb"(?m)^up (\d+)\.(\d{2}) seconds\r$")
+        after = uptime_cs(command_output(b"cat /proc/uptime"), uptime_pattern)
+        if not before <= shown <= after:
+            raise RuntimeError(f"uptime disagrees with /proc/uptime: {uptime_out!r}")
+
+        stat_out = command_output(b"cat /proc/" + init[1] + b"/stat")
+        shell_stat = re.search(rb"(?m)^" + init[1] + rb" \(([^\r\n]+)\) [RSDZ] (\d+) (\d+)\r$",
+                               stat_out)
+        ps_out, ps_pid = status_output(b"ps", b"/bin/ps")
+        shell_row = re.search(rb"(?m)^ *" + init[1] + rb" +(\d+) +(\d+) +[RSDZ] ([^\r\n]+)\r$",
+                              ps_out)
+        if (not shell_stat or not shell_row or
+                shell_row.groups() != (shell_stat[2], shell_stat[3], shell_stat[1]) or
+                not re.search(rb"(?m)^ *PID +PPID +PGID +STAT +COMMAND\r$", ps_out) or
+                not re.search(rb"(?m)^ *" + ps_pid + rb" +" + init[1] + rb" +\d+ +R ps\r$", ps_out)):
+            raise RuntimeError(f"ps disagrees with /proc PID data: {ps_out!r}")
+
+        race_out, _ = status_output(b"/test/ps-race", b"/test/ps-race")
+        if race_out.count(b" ps-race\r\n") != 2 or b"ps:" in race_out:
+            raise RuntimeError(f"ps did not skip the reaped PID and list its successor: {race_out!r}")
+
         recovery = command_output(b"/test/commands pipeline-recovery")
         probe = re.search(rb"user task (\d+): exec /test/commands\r\n", recovery)
         if not probe or b"user task " + probe[1] + b": exit 0\r\n" not in recovery:
@@ -693,6 +747,7 @@ def main(args):
 
     if args.quiet:
         print("[       OK ] cksum (disk, pipe, empty file and missing file)")
+        print("[       OK ] free, uptime and ps (PATH, procfs and reaped PID)")
         print(f"[       OK ] serial integration (disk child exited {args.expected_status})")
         if args.image:
             print("[       OK ] host disk persistence")
@@ -709,6 +764,7 @@ def main(args):
     print("cksum file and pipe output matched host cksum, including empty and missing file cases")
     print("Script pipeline recovery after 32 failures, argv boundaries and exit status passed")
     print("Shell cd/pwd/ls, relative ./child, PATH lookup and .. across /disk mount passed")
+    print("Status commands match procfs and ps continues after a PID is reaped")
     print("Foreground process groups, TTY Ctrl-C, SIGINT pipeline termination and recovery passed")
     if args.image:
         print("Host readback of written fixture sectors and ext2 volume integrity passed")
