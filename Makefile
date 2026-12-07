@@ -39,7 +39,7 @@ USER_LDFLAGS := -T $(USER_LDSCRIPT) $(ARCH_LDFLAGS) -s
 
 # 自动收集这些目录下的源文件：新建 .c 文件后无需改 Makefile。
 # 链接顺序无所谓：_start 位于 .text.entry 段，链接脚本保证它排在最前。
-SRC_DIRS := $(ARCH_DIR) init lib kernel mm fs block $(ARCH_DRIVER_DIRS)
+SRC_DIRS := $(ARCH_DIR) init lib kernel mm fs block net $(ARCH_DRIVER_DIRS)
 SRCS := $(foreach d,$(SRC_DIRS),$(wildcard $(d)/*.c $(d)/*.S))
 ifeq ($(TEST),1)
 SRCS     += $(wildcard tests/*.c) $(ARCH_TEST_SRCS)

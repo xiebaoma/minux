@@ -5,6 +5,7 @@
 #include <minux/init.h>
 #include <minux/irq.h>
 #include <minux/memblock.h>
+#include <minux/netdevice.h>
 #include <minux/page.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
@@ -35,6 +36,9 @@ void start_kernel(void)
 		panic("cannot initialize buddy allocator");
 	slab_init();
 	task_init();
+	err = loopback_init();
+	if (err)
+		panic("cannot initialize loopback: %d", err);
 	memblock_for_each_free_range(&boot_memblock, log_free_range, NULL);
 	nr_free_pages = buddy_free_pages();
 	pr_info("memory: %llu RAM pages, %llu reserved, %llu free\n",

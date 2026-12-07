@@ -34,6 +34,8 @@ void test_fdt(void);
 void test_memblock(void);
 void test_buddy(void);
 void test_slab(void);
+void test_skbuff(void);
+void test_loopback(void);
 void test_mm(void);
 void test_elf(void);
 void test_memory_block(void);
