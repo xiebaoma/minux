@@ -24,6 +24,8 @@ static const struct test_suite suites[] = {
 	{ "memblock", test_memblock },
 	{ "buddy",  test_buddy },
 	{ "slab",   test_slab },
+	{ "sk_buff", test_skbuff },
+	{ "loopback", test_loopback },
 	ARCH_EARLY_TEST_SUITES
 	{ "mm",     test_mm },
 	{ "elf",    test_elf },
