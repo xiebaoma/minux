@@ -61,6 +61,24 @@ struct file *fd_get_file(int fd)
 	return task_current()->files.slots[fd];
 }
 
+static int unused_fd(const struct fdtable *table)
+{
+	for (int fd = 0; fd < FD_MAX; fd++)
+		if (!table->slots[fd])
+			return fd;
+	return -EMFILE;
+}
+
+int fd_install(struct file *file)
+{
+	struct fdtable *table = &task_current()->files;
+	int fd = unused_fd(table);
+
+	if (fd >= 0)
+		table->slots[fd] = file;
+	return fd;
+}
+
 static int resolve_task_base(int dirfd, const char *path, struct path *start, struct path *root)
 {
 	const struct fs_struct *fs = &task_current()->fs;
@@ -218,10 +236,9 @@ long sys_openat(int dirfd, uintptr_t pathname, int flags, unsigned int mode)
 	if (err)
 		return err;
 	/* 把可能失败的 fd 分配放在创建或截断文件之前。 */
-	for (fd = 0; fd < FD_MAX && table->slots[fd]; fd++)
-		;
-	if (fd == FD_MAX)
-		return -EMFILE;
+	fd = unused_fd(table);
+	if (fd < 0)
+		return fd;
 	file = kmalloc(sizeof(*file));
 	if (!file)
 		return -ENOMEM;

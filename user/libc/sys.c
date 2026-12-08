@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <minux/signal.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
@@ -23,6 +24,33 @@ _Static_assert(offsetof(struct stat, st_atim) == 72, "stat st_atim offset");
 _Static_assert(sizeof(struct timespec) == sizeof(struct minux_timespec), "timespec size");
 _Static_assert(offsetof(struct timespec, tv_nsec) == offsetof(struct minux_timespec, tv_nsec),
 	       "timespec tv_nsec offset");
+_Static_assert(sizeof(struct sockaddr_in) == sizeof(struct minux_sockaddr_in) &&
+	       offsetof(struct sockaddr_in, sin_port) == offsetof(struct minux_sockaddr_in, port) &&
+	       offsetof(struct sockaddr_in, sin_addr) == offsetof(struct minux_sockaddr_in, addr),
+	       "sockaddr_in ABI layout");
+_Static_assert(sizeof(socklen_t) == 4, "socklen_t ABI size");
+
+int socket(int domain, int type, int protocol)
+{
+	return __syscall_ret(__syscall3(__NR_socket, domain, type, protocol));
+}
+
+int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
+{
+	return __syscall_ret(__syscall3(__NR_bind, fd, (long)addr, addrlen));
+}
+
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+	       const struct sockaddr *dest, socklen_t addrlen)
+{
+	return __syscall_ret(__syscall6(__NR_sendto, fd, (long)buf, len, flags, (long)dest, addrlen));
+}
+
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
+		 struct sockaddr *src, socklen_t *addrlen)
+{
+	return __syscall_ret(__syscall6(__NR_recvfrom, fd, (long)buf, len, flags, (long)src, (long)addrlen));
+}
 
 int clock_gettime(clockid_t clockid, struct timespec *time)
 {

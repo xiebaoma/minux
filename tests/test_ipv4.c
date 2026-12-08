@@ -91,7 +91,7 @@ static int send_probe(u32 dst, u8 data, u64 deadline)
 	if (!skb)
 		return -ENOMEM;
 	*skb_put(skb, 1) = data;
-	return ipv4_output(skb, dst, 253, deadline);
+	return ipv4_output(skb, 0, dst, 253, deadline);
 }
 
 static void run_arp_probe(void *arg)

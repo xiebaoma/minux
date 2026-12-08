@@ -43,8 +43,11 @@ bool net_rx_ready(void);
 void ethernet_input(struct sk_buff *skb);
 int ethernet_output(struct sk_buff *skb, const u8 *dst, u16 type);
 bool ipv4_unicast(u32 addr);
+bool ipv4_local(u32 addr);
+int ipv4_source(u32 bound, u32 dst, u32 *src);
 void ipv4_input(struct sk_buff *skb);
-void icmp_input(struct sk_buff *skb, u32 src);
+void icmp_input(struct sk_buff *skb, u32 src, u32 dst);
+void udp_input(struct sk_buff *skb, u32 src, u32 dst);
 int arp_output(struct sk_buff *skb, u32 peer, u64 deadline);
 void arp_input(struct sk_buff *skb, const u8 *ethernet_src);
 /* 在关本地中断的区间内调用。 */

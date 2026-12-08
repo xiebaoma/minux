@@ -29,6 +29,23 @@ bool ipv4_unicast(u32 addr)
 	       (!ipv4_on_link(addr) || (host && host != ~IPV4_NETMASK));
 }
 
+bool ipv4_local(u32 addr)
+{
+	return addr == IPV4_LOOPBACK || (net_eth0 && addr == IPV4_ETH0);
+}
+
+int ipv4_source(u32 bound, u32 dst, u32 *src)
+{
+	bool local = ipv4_local(dst);
+
+	if (!ipv4_unicast(dst) || (!local && (!net_eth0 || bound == IPV4_LOOPBACK)))
+		return -ENETUNREACH;
+	if (bound && !ipv4_local(bound))
+		return -EADDRNOTAVAIL;
+	*src = bound ? bound : (local ? dst : IPV4_ETH0);
+	return 0;
+}
+
 struct sk_buff *ipv4_alloc(size_t payload_len)
 {
 	const size_t headroom = ETH_HEADER_LEN + IPV4_HEADER_LEN;
@@ -38,17 +55,15 @@ struct sk_buff *ipv4_alloc(size_t payload_len)
 	return alloc_skb(headroom + payload_len, headroom);
 }
 
-int ipv4_output(struct sk_buff *skb, u32 dst, u8 protocol, u64 deadline)
+int ipv4_output(struct sk_buff *skb, u32 src, u32 dst, u8 protocol, u64 deadline)
 {
-	bool local = dst == IPV4_LOOPBACK || (net_eth0 && dst == IPV4_ETH0);
+	bool local = ipv4_local(dst);
 	size_t len = skb_len(skb);
-	int err;
+	int err = ipv4_source(src, dst, &src);
 	u8 *ip;
 
-	if (!ipv4_unicast(dst) || (!local && !net_eth0)) {
-		err = -ENETUNREACH;
+	if (err)
 		goto drop;
-	}
 	if (len > IPV4_MTU - IPV4_HEADER_LEN) {
 		err = -EMSGSIZE;
 		goto drop;
@@ -64,7 +79,7 @@ int ipv4_output(struct sk_buff *skb, u32 dst, u8 protocol, u64 deadline)
 	net_put_be16(ip + 6, 0x4000); /* DF，发送长度受接口 MTU 限制。 */
 	ip[8] = 64;
 	ip[9] = protocol;
-	net_put_be32(ip + 12, local ? dst : IPV4_ETH0);
+	net_put_be32(ip + 12, src);
 	net_put_be32(ip + 16, dst);
 	net_put_be16(ip + 10, inet_checksum(ip, IPV4_HEADER_LEN));
 	if (local)
@@ -81,6 +96,7 @@ void ipv4_input(struct sk_buff *skb)
 	const u8 *ip = skb->data;
 	u32 src, dst;
 	u16 len;
+	u8 protocol;
 
 	if (skb_len(skb) < IPV4_HEADER_LEN || ip[0] != 0x45)
 		goto drop;
@@ -91,15 +107,20 @@ void ipv4_input(struct sk_buff *skb)
 	src = net_get_be32(ip + 12);
 	dst = net_get_be32(ip + 16);
 	if (skb->dev == net_lo) {
-		if (src != dst || (dst != IPV4_LOOPBACK && !(net_eth0 && dst == IPV4_ETH0)))
+		if (!ipv4_local(src) || !ipv4_local(dst))
 			goto drop;
 	} else if (dst != IPV4_ETH0 || !ipv4_unicast(src) || src == IPV4_LOOPBACK || src == IPV4_ETH0) {
 		goto drop;
 	}
-	if (ip[9] == IPPROTO_ICMP) {
-		skb_trim(skb, len); /* Ethernet 帧尾可能有填充。 */
-		skb_pull(skb, IPV4_HEADER_LEN);
-		icmp_input(skb, src);
+	protocol = ip[9];
+	skb_trim(skb, len); /* Ethernet 帧尾可能有填充。 */
+	skb_pull(skb, IPV4_HEADER_LEN);
+	switch (protocol) {
+	case IPPROTO_ICMP:
+		icmp_input(skb, src, dst);
+		return;
+	case IPPROTO_UDP:
+		udp_input(skb, src, dst);
 		return;
 	}
 

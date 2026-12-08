@@ -18,11 +18,12 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。
 
-| 当前支持范围（34 个） | 系统调用（RV64 编号） | 参数和行为 |
+| 当前支持范围（38 个） | 系统调用（RV64 编号） | 参数和行为 |
 |---|---|---|
 | 路径、目录与元数据 | `getcwd`（17）、`mkdirat`（34）、`unlinkat`（35）、`chdir`（49）、`fchdir`（50）、`openat`（56）、`getdents64`（61）、`newfstatat`（79）、`fstat`（80）、`renameat2`（276） | 相对路径按工作目录或目录 fd 解析；支持建删目录、重命名（含 `RENAME_NOREPLACE`）、`unlinkat(AT_REMOVEDIR)`、128B RV64 `stat`（覆盖文件/目录/TTY/管道）与目录分批枚举。[VFS 路径与目录](FS.md#vfs-路径工作目录与目录枚举) |
 | 文件与管道 | `dup3`（24）、`fcntl`（25）、`close`（57）、`pipe2`（59）、`lseek`（62）、`read`（63）、`write`（64） | `dup3` 的 flags 需为 0。`fcntl` 支持 `F_GETFL` 和 `F_SETFL`。`pipe2` 支持 `O_NONBLOCK`，管道容量为 4096 字节。`lseek` 支持 `SEEK_SET`、`SEEK_CUR` 和 `SEEK_END`，对流设备返回 `-ESPIPE`。普通文件支持 `O_APPEND` 原子追加写。 [文件状态标志与非阻塞 I/O](FS.md#v32-文件状态标志与非阻塞-io) |
-| 多路复用 | `ppoll`（73） | 支持管道与 TTY 就绪、挂断及错误事件，支持相对超时和临时信号掩码。原始调用在传入掩码时要求第五个参数为 8 字节。 [多路复用](FS.md#v32-多路复用) |
+| 多路复用 | `ppoll`（73） | 支持管道与 TTY 就绪、挂断及错误事件，以及 UDP 的 `POLLIN`。支持相对超时和临时信号掩码。原始调用在传入掩码时要求第五个参数为 8 字节。 [多路复用](FS.md#v32-多路复用) |
+| IPv4 UDP | `socket`（198）、`bind`（200）、`sendto`（206）、`recvfrom`（207） | `AF_INET`、`SOCK_DGRAM` 支持 `SOCK_NONBLOCK`，协议可用 `0` 或 `IPPROTO_UDP`。支持 `sockaddr_in`、通配地址、临时端口、`MSG_DONTWAIT` 和接收端的 `MSG_TRUNC`。每个套接字最多排队 16 个数据报，满时丢弃新到的数据报，最后一个 fd 引用关闭时释放绑定。 |
 | 控制台 | `ioctl`（29） | 串口 TTY 支持 `TIOCGPGRP`、`TIOCSPGRP` 和 `TIOCGWINSZ`（固定 80×24）。[串口与前台进程组](FS.md#串口按行输入与前台进程组) |
 | 进程 | `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）、`wait4`（260） | `clone` 提供 `fork` 语义，flags 为 `SIGCHLD`，栈参数为 0。`execve` 加载静态 RV64 ELF。`wait4` 支持阻塞等待和 `WNOHANG`，`rusage` 需为 `NULL`。[退出与等待](SCHED.md#v06-退出与等待) · [ELF 与初始栈](MM.md#v06-静态-elf-与初始栈) |
 | 时间 | `nanosleep`（101）、`clock_gettime`（113） | 支持相对时长的可中断睡眠和 `CLOCK_MONOTONIC`。 [单调时钟与定时等待](SCHED.md#v32-单调时钟与定时等待) |

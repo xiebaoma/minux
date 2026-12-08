@@ -30,6 +30,10 @@
 #define __NR_setpgid        154
 #define __NR_getpgid        155
 #define __NR_getpid         172
+#define __NR_socket         198
+#define __NR_bind           200
+#define __NR_sendto         206
+#define __NR_recvfrom       207
 #define __NR_munmap         215
 #define __NR_clone          220
 #define __NR_execve         221

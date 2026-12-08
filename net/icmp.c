@@ -73,7 +73,7 @@ int icmp_echo(u32 dst, u16 id, u16 seq, const void *data, size_t len, u64 deadli
 	}
 	list_add_tail(&waiter.node, &echo_waiters);
 	arch_local_irq_restore(flags);
-	err = ipv4_output(skb, dst, IPPROTO_ICMP, deadline);
+	err = ipv4_output(skb, 0, dst, IPPROTO_ICMP, deadline);
 	if (!err)
 		err = wait_event_interruptible_until(&waiter.wait, reply_ready, &waiter, deadline);
 	flags = arch_local_irq_save();
@@ -82,7 +82,7 @@ int icmp_echo(u32 dst, u16 id, u16 seq, const void *data, size_t len, u64 deadli
 	return err;
 }
 
-void icmp_input(struct sk_buff *skb, u32 src)
+void icmp_input(struct sk_buff *skb, u32 src, u32 dst)
 {
 	u8 *icmp = skb->data;
 	size_t len = skb_len(skb);
@@ -96,7 +96,7 @@ void icmp_input(struct sk_buff *skb, u32 src)
 		net_put_be16(icmp + 2, 0);
 		net_put_be16(icmp + 2, inet_checksum(icmp, len));
 		/* RX 线程不能等待 ARP，由邻居队列接管待发应答。 */
-		ipv4_output(skb, src, IPPROTO_ICMP, 0);
+		ipv4_output(skb, dst, src, IPPROTO_ICMP, 0);
 		return;
 	}
 	//目标主机 → 探测方

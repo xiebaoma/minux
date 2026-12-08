@@ -28,6 +28,12 @@ long sys_ppoll(uintptr_t fds, size_t nfds, uintptr_t timeout,
 long sys_newfstatat(int dirfd, uintptr_t pathname, uintptr_t statbuf, int flags);
 long sys_fstat(int fd, uintptr_t statbuf);
 long sys_close(int fd);
+long sys_socket(int domain, int type, int protocol);
+long sys_bind(int fd, uintptr_t addr, unsigned int addrlen);
+long sys_sendto(int fd, uintptr_t buf, size_t len, unsigned int flags,
+		uintptr_t dest, unsigned int addrlen);
+long sys_recvfrom(int fd, uintptr_t buf, size_t len, unsigned int flags,
+		  uintptr_t src, uintptr_t addrlen);
 long sys_renameat2(int olddirfd, uintptr_t oldpath, int newdirfd, uintptr_t newpath,
 		   unsigned int flags);
 long sys_clone(unsigned long flags, uintptr_t stack, const struct pt_regs *regs);

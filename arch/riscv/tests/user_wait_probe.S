@@ -256,6 +256,12 @@ wait_probe_proc:
     la      s0, .Lproc
     j       .Lrun_test
 
+    .globl wait_probe_udp
+wait_probe_udp:
+    addi    sp, sp, -16
+    la      s0, .Ludp
+    j       .Lrun_test
+
     .globl wait_probe_tools
 wait_probe_tools:
     addi    sp, sp, -16
@@ -1842,6 +1848,7 @@ wait_probe_fault:
 .Ltime: .asciz "/test/time"
 .Lpoll: .asciz "/test/poll"
 .Lproc: .asciz "/test/proc"
+.Ludp: .asciz "/test/udp"
 .Lcommands: .asciz "/test/commands"
 .Lmmap: .asciz "/test/mmap"
 .Ldirs: .asciz "/test/dirs"

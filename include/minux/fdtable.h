@@ -11,6 +11,8 @@ struct fdtable {
 };
 
 struct file *fd_get_file(int fd);
+/* 成功时 fd 表接管已有的文件引用，失败时仍归调用者。 */
+int fd_install(struct file *file);
 int file_open_at(int dirfd, const char *path, int flags, struct file **out);
 int file_open(const char *path, int flags, struct file **out);
 void file_put(struct file *file);
