@@ -70,6 +70,16 @@ static long dispatch_syscall(struct pt_regs *regs)
 		return sys_getpgid((int)regs->x[10]);
 	case __NR_getpid:
 		return sys_getpid();
+	case __NR_socket:
+		return sys_socket((int)regs->x[10], (int)regs->x[11], (int)regs->x[12]);
+	case __NR_bind:
+		return sys_bind((int)regs->x[10], regs->x[11], (unsigned int)regs->x[12]);
+	case __NR_sendto:
+		return sys_sendto((int)regs->x[10], regs->x[11], regs->x[12],
+				  (unsigned int)regs->x[13], regs->x[14], (unsigned int)regs->x[15]);
+	case __NR_recvfrom:
+		return sys_recvfrom((int)regs->x[10], regs->x[11], regs->x[12],
+				    (unsigned int)regs->x[13], regs->x[14], regs->x[15]);
 	case __NR_munmap:
 		return sys_munmap(regs->x[10], regs->x[11]);
 	case __NR_clone:

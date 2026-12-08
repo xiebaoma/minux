@@ -188,8 +188,12 @@ void run_network_selftests(void)
 	run_suite("IPv4 and ICMP", test_ipv4);
 	if (test_net_irq)
 		run_suite("ARP", test_arp);
-	if (test_net_gateway)
+	if (test_net_gateway) {
 		run_suite("ICMP gateway", test_icmp_gateway);
+	} else {
+		run_suite("UDP interrupt", test_udp_interrupt);
+		run_suite("user UDP", test_user_udp);
+	}
 	test_puts("==== ");
 	test_putu(all_total - all_failures);
 	test_puts("/");

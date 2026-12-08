@@ -382,7 +382,16 @@ char *strerror(int errnum)
 		[ENOSYS] = "Function not implemented",
 		[ENOTEMPTY] = "Directory not empty",
 		[EOVERFLOW] = "Value too large for data type",
+		[ENOTSOCK] = "Socket operation on non-socket",
+		[EDESTADDRREQ] = "Destination address required",
+		[EMSGSIZE] = "Message too long",
+		[EPROTONOSUPPORT] = "Protocol not supported",
+		[ESOCKTNOSUPPORT] = "Socket type not supported",
 		[ENOTSUP] = "Operation not supported",
+		[EAFNOSUPPORT] = "Address family not supported",
+		[EADDRINUSE] = "Address already in use",
+		[EADDRNOTAVAIL] = "Cannot assign requested address",
+		[ENETUNREACH] = "Network is unreachable",
 		[ETIMEDOUT] = "Connection timed out",
 	};
 

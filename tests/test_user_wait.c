@@ -32,6 +32,7 @@ extern const char wait_probe_tools[];
 extern const char wait_probe_time[];
 extern const char wait_probe_poll[];
 extern const char wait_probe_proc[];
+extern const char wait_probe_udp[];
 extern const char wait_probe_pgrp[];
 extern const char wait_probe_signal[];
 
@@ -211,6 +212,12 @@ void test_user_proc(void)
 	if (ready)
 		test_runtime_user_probe(wait_probe_proc, "/test/proc",
 					"procfs: directory, read-only snapshots, memory, uptime and PID lifecycle");
+}
+
+void test_user_udp(void)
+{
+	test_runtime_user_probe(wait_probe_udp, "/test/udp",
+				"UDP: libc ABI, datagrams, socket readiness, interruption and port lifetime");
 }
 
 void test_user_wait(void)
