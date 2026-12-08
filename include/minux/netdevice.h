@@ -19,6 +19,8 @@ struct net_device {
 int netdev_register(struct net_device *dev);
 struct net_device *netdev_get_by_name(const char *name);
 int loopback_init(void);
+/* 建立静态 IPv4 接口并启动收包线程，调用者关闭本地中断。 */
+int net_start(void);
 
 /* 普通内核上下文调用。dev 为已注册设备，调用者无条件交出独占的 skb。 */
 int netdev_xmit(struct net_device *dev, struct sk_buff *skb);

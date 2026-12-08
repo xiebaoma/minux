@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -25,6 +26,9 @@ WRITE_SECTOR = 29
 WRITE_COUNT = 2
 NET_MAC = bytes.fromhex("52 54 00 12 34 56")
 NET_PEER_MAC = bytes.fromhex("02 00 00 00 00 01")
+GUEST_IP = bytes((10, 0, 2, 15))
+PEER_IP = bytes((10, 0, 2, 99))
+GATEWAY_IP = bytes((10, 0, 2, 2))
 
 
 def fixture_sector(sector):
@@ -83,26 +87,103 @@ def check_boot_reservations(output):
             raise RuntimeError(f"boot range [{start:#x}, {end:#x}) missing before buddy")
 
 
-def exchange_net_frames(net, deadline):
-    with net.makefile("rb") as reply:
-        for start in range(0, 64, 8):
-            frames = []
-            for seq in range(start, start + 8):
-                length = 1514 if seq % 2 else 60
-                payload = bytes((seq + i * 17) & 255 for i in range(length - 14))
-                frames.append(NET_MAC + NET_PEER_MAC + b"\x88\xb5" + payload)
-            net.settimeout(max(0.01, min(3, deadline - time.monotonic())))
-            # QEMU 的 stream socket 网络后端在每帧前加四字节大端长度。
-            net.sendall(b"".join(len(frame).to_bytes(4, "big") + frame for frame in frames))
-            for seq, frame in enumerate(frames, start):
-                length = reply.read(4)
-                if len(length) != 4 or int.from_bytes(length, "big") != len(frame):
-                    raise RuntimeError(f"unexpected frame length in response {seq}: {length!r}")
-                if reply.read(len(frame)) != frame[6:12] + frame[:6] + frame[12:]:
-                    raise RuntimeError(f"frame {seq} differs from the sent Ethernet frame")
+def send_net_frames(net, frames):
+    # QEMU 的 stream socket 网络后端在每帧前加四字节大端长度。
+    net.sendall(b"".join(len(frame).to_bytes(4, "big") + frame for frame in frames))
 
 
-def run(args, net=None, peer=None):
+def read_net_frame(reply):
+    prefix = reply.read(4)
+    length = int.from_bytes(prefix, "big")
+    if len(prefix) != 4 or not 14 <= length <= 1514:
+        raise RuntimeError(f"unexpected QEMU Ethernet frame length: {prefix!r}")
+    frame = reply.read(length)
+    if len(frame) != length:
+        raise RuntimeError("truncated QEMU Ethernet frame")
+    return frame
+
+
+def exchange_net_frames(net, reply, deadline):
+    for start in range(0, 64, 8):
+        frames = []
+        for seq in range(start, start + 8):
+            length = 1514 if seq % 2 else 60
+            payload = bytes((seq + i * 17) & 255 for i in range(length - 14))
+            frames.append(NET_MAC + NET_PEER_MAC + b"\x88\xb5" + payload)
+        net.settimeout(max(0.01, min(3, deadline - time.monotonic())))
+        send_net_frames(net, frames)
+        for seq, frame in enumerate(frames, start):
+            if read_net_frame(reply) != frame[6:12] + frame[:6] + frame[12:]:
+                raise RuntimeError(f"frame {seq} differs from the sent Ethernet frame")
+
+
+def arp_frame(sender_mac, sender_ip, target_mac, target_ip):
+    dest = target_mac or b"\xff" * 6
+    op = 2 if target_mac else 1
+    body = struct.pack("!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, op, sender_mac, sender_ip,
+                       target_mac or bytes(6), target_ip)
+    return (dest + sender_mac + b"\x08\x06" + body).ljust(60, b"\0")
+
+
+def internet_checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    value = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while value >> 16:
+        value = (value & 0xffff) + (value >> 16)
+    return (~value) & 0xffff
+
+
+def echo_request(peer_ip, identifier, *, bad_ip=False, bad_icmp=False, truncated=False):
+    icmp = struct.pack("!BBHHH", 8, 0, 0, identifier, 1) + b"\x00echo"
+    checksum = internet_checksum(icmp) ^ bad_icmp
+    icmp = icmp[:2] + struct.pack("!H", checksum) + icmp[4:]
+    length = 200 if truncated else 20 + len(icmp)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, length, 0, 0x4000, 64, 1, 0, peer_ip, GUEST_IP)
+    checksum = internet_checksum(ip) ^ bad_ip
+    ip = ip[:10] + struct.pack("!H", checksum) + ip[12:]
+    return (NET_MAC + NET_PEER_MAC + b"\x08\x00" + ip + icmp).ljust(60, b"\0")
+
+
+def exchange_arp(net, reply):
+    if read_net_frame(reply) != arp_frame(NET_MAC, GUEST_IP, None, PEER_IP):
+        raise RuntimeError("expected a broadcast ARP request for the on-link destination")
+    probe_ip = bytes((10, 0, 2, 98))
+    send_net_frames(net, [arp_frame(NET_PEER_MAC, probe_ip, None, GUEST_IP)])
+    if read_net_frame(reply) != arp_frame(NET_MAC, GUEST_IP, NET_PEER_MAC, probe_ip):
+        raise RuntimeError("guest did not answer a request for its Ethernet address")
+
+    send_net_frames(net, [echo_request(probe_ip, 1, bad_ip=True),
+                          echo_request(probe_ip, 2, truncated=True),
+                          echo_request(probe_ip, 3, bad_icmp=True),
+                          echo_request(probe_ip, 4)])
+    echo = read_net_frame(reply)
+    # The valid request is the only frame that may produce a reply.
+    if (echo[:14] != NET_PEER_MAC + NET_MAC + b"\x08\x00" or len(echo) != 60 or
+            echo[16:18] != b"\x00\x21" or echo[23] != 1 or echo[26:34] != GUEST_IP + probe_ip or
+            internet_checksum(echo[14:34]) or echo[34:36] != b"\0\0" or
+            internet_checksum(echo[34:47]) or echo[38:47] != b"\x00\x04\x00\x01\x00echo" or
+            echo[47:] != bytes(13)):
+        raise RuntimeError("only the valid IPv4/ICMP Echo Request should produce an Echo Reply")
+
+    valid = arp_frame(NET_PEER_MAC, PEER_IP, NET_MAC, GUEST_IP)
+    invalid = bytearray(valid)
+    invalid[22] ^= 0x04  # ARP sender MAC must match the Ethernet source.
+    send_net_frames(net, [invalid, valid])
+    for seq in range(5):
+        frame = read_net_frame(reply)
+        header = frame[14:34]
+        if (frame[:14] != NET_PEER_MAC + NET_MAC + b"\x08\x00" or len(header) != 20 or
+                internet_checksum(header) or
+                header[0] != 0x45 or header[2:4] != b"\x00\x15" or header[9] != 253 or
+                header[12:] != GUEST_IP + PEER_IP or frame[34:] != bytes([seq]) + bytes(25)):
+            raise RuntimeError(f"ARP queue did not release expected IPv4 frame {seq}")
+    if read_net_frame(reply) != arp_frame(NET_MAC, GUEST_IP, None, GATEWAY_IP):
+        raise RuntimeError("expected off-link traffic to resolve the default gateway")
+    # Leave the gateway request unanswered to exercise the guest's timed cleanup.
+
+
+def run(args, net=None, peer=None, reply=None):
     expected = str(args.expected_status).encode()
     pattern_cksum = host_cksum(probe_pattern())
     empty_cksum = host_cksum(b"")
@@ -183,8 +264,13 @@ def run(args, net=None, peer=None):
         if net is not None:
             runtime = wait_for(b"virtio-net test: ready\r\n", runtime)
             stage = "virtio-net frame exchange"
-            exchange_net_frames(net, deadline)
+            exchange_net_frames(net, reply, deadline)
             print("[       OK ] virtio-net host frame round trips (64)", flush=True)
+            stage = "boot and kernel selftests"
+            runtime = wait_for(b"arp test: queued\r\n", runtime)
+            stage = "ARP and IPv4/ICMP frame exchange"
+            exchange_arp(net, reply)
+            print("[       OK ] ARP and IPv4/ICMP host frame exchange", flush=True)
             stage = "boot and kernel selftests"
         ready = wait_for(b": start /init\r\n", runtime)
         check_boot_reservations(output)
@@ -808,8 +894,8 @@ def run(args, net=None, peer=None):
 def main(args):
     if args.virtio_net:
         net, peer = socket.socketpair()
-        with net, peer:
-            run(args, net, peer)
+        with net, peer, net.makefile("rb") as reply:
+            run(args, net, peer, reply)
     else:
         run(args)
 

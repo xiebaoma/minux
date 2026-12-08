@@ -1,0 +1,58 @@
+#include <minux/errno.h>
+#include <minux/irq.h>
+#include <minux/skbuff.h>
+#include <minux/task.h>
+#include "internal.h"
+
+struct net_device *net_lo, *net_eth0;
+static struct wait_queue net_wait = WAIT_QUEUE_INIT(net_wait);
+static bool work_pending;
+
+void net_rx_wake(void)
+{
+	unsigned long flags = arch_local_irq_save();
+
+	work_pending = true;
+	wake_up_all(&net_wait);
+	arch_local_irq_restore(flags);
+}
+
+static bool work_ready(void *arg)
+{
+	(void)arg;
+	return work_pending || net_rx_ready();
+}
+
+static void net_worker(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		unsigned long flags = arch_local_irq_save();
+
+		wait_event_interruptible_until(&net_wait, work_ready, NULL, arp_next_deadline());
+		work_pending = false;
+		arch_local_irq_restore(flags);
+		arp_expire();
+		for (unsigned int i = 0; i < NET_RX_QUEUE_LIMIT; i++) {
+			struct sk_buff *skb = net_rx_dequeue();
+
+			if (!skb)
+				break;
+			if (skb->dev == net_lo)
+				ipv4_input(skb);
+			else if (skb->dev == net_eth0)
+				ethernet_input(skb);
+			else
+				kfree_skb(skb);
+		}
+	}
+}
+
+int net_start(void)
+{
+	net_lo = netdev_get_by_name("lo");
+	net_eth0 = netdev_get_by_name("eth0");
+	if (!net_lo)
+		return -ENODEV;
+	return task_create(net_worker, NULL) ? 0 : -ENOMEM;
+}

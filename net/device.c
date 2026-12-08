@@ -3,6 +3,7 @@
 #include <minux/skbuff.h>
 #include <minux/spinlock.h>
 #include <minux/string.h>
+#include "internal.h"
 
 static LIST_HEAD(devices);
 static LIST_HEAD(rx_queue);
@@ -77,6 +78,8 @@ int netif_rx(struct net_device *dev, struct sk_buff *skb)
 	spin_unlock_irqrestore(&net_lock, flags);
 	if (err)
 		kfree_skb(skb);
+	else
+		net_rx_wake();
 	return err;
 }
 
@@ -92,4 +95,13 @@ struct sk_buff *net_rx_dequeue(void)
 	}
 	spin_unlock_irqrestore(&net_lock, flags);
 	return skb;
+}
+
+bool net_rx_ready(void)
+{
+	unsigned long flags = spin_lock_irqsave(&net_lock);
+	bool ready = !list_empty(&rx_queue);
+
+	spin_unlock_irqrestore(&net_lock, flags);
+	return ready;
 }

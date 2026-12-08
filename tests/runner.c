@@ -40,6 +40,7 @@ static int total;
 static int all_failures;
 static int all_total;
 static bool test_net_irq;
+static bool test_net_gateway;
 static enum {
 	EXT2_PERSIST_NONE,
 	EXT2_PERSIST_WRITE,
@@ -58,6 +59,7 @@ void selftest_set_bootargs(const void *value, size_t len)
 	static const char verify[] = "minux.test=ext2-verify";
 	static const char shell[] = "minux.test=ext2-shell";
 	static const char net[] = "minux.test=virtio-net";
+	static const char gateway[] = "minux.test=ipv4-gateway";
 
 	if (len == sizeof(write) && !memcmp(value, write, len))
 		ext2_persistence = EXT2_PERSIST_WRITE;
@@ -67,6 +69,8 @@ void selftest_set_bootargs(const void *value, size_t len)
 		ext2_persistence = EXT2_PERSIST_SHELL;
 	else if (len == sizeof(net) && !memcmp(value, net, len))
 		test_net_irq = true;
+	else if (len == sizeof(gateway) && !memcmp(value, gateway, len))
+		test_net_gateway = true;
 }
 
 void test_puts(const char *s)
@@ -131,7 +135,7 @@ void run_selftests(void)
 
 void run_rootfs_selftests(void)
 {
-	if (ext2_persistence == EXT2_PERSIST_SHELL)
+	if (ext2_persistence == EXT2_PERSIST_SHELL || test_net_gateway)
 		return;
 	if (ext2_persistence != EXT2_PERSIST_NONE) {
 		struct vfsmount *mnt = vfs_root.mnt;
@@ -159,6 +163,8 @@ void run_rootfs_selftests(void)
 
 void run_runtime_selftests(void)
 {
+	if (test_net_gateway)
+		return;
 	if (ext2_persistence == EXT2_PERSIST_SHELL) {
 		console_loglevel = CONSOLE_LOGLEVEL_ALL;
 		return;
@@ -173,11 +179,24 @@ void run_runtime_selftests(void)
 	run_suite("procfs", test_user_proc);
 	if (test_net_irq)
 		run_suite("virtio-net", test_virtio_net);
+}
+
+void run_network_selftests(void)
+{
+	if (ext2_persistence == EXT2_PERSIST_SHELL)
+		return;
+	run_suite("IPv4 and ICMP", test_ipv4);
+	if (test_net_irq)
+		run_suite("ARP", test_arp);
+	if (test_net_gateway)
+		run_suite("ICMP gateway", test_icmp_gateway);
 	test_puts("==== ");
 	test_putu(all_total - all_failures);
 	test_puts("/");
 	test_putu(all_total);
 	test_puts(all_failures ? " passed, FAILED ====\n" : " passed, all OK ====\n");
+	if (test_net_gateway)
+		machine_power_off();
 
 	/* 串口集成测试依赖 exec 和 exit 的进程跟踪日志。 */
 	console_loglevel = CONSOLE_LOGLEVEL_ALL;
