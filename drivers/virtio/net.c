@@ -12,6 +12,7 @@
 #define VIRTIO_NET_FREE_SLOTS ((1U << VIRTIO_NET_QUEUE_SIZE) - 1)
 #define VIRTIO_NET_F_MAC (1U << 5)
 #define ETH_HEADER_LEN 14U
+#define ETH_MIN_FRAME_LEN 60U
 #define ETH_FRAME_LEN 1514U
 
 struct virtio_net_packet {
@@ -51,6 +52,10 @@ static int transmit(struct virtio_net *net, const struct sk_buff *skb)
 	net->tx_free &= ~(1U << id);
 	packet = &net->tx_buffers[id];
 	memcpy(packet->frame, skb->data, len);
+	if (len < ETH_MIN_FRAME_LEN) {
+		memset(packet->frame + len, 0, ETH_MIN_FRAME_LEN - len);
+		len = ETH_MIN_FRAME_LEN;
+	}
 	net->tx.desc[id].length = cpu_to_le32(sizeof(packet->header) + len);
 	virtq_add(&net->tx, id);
 	virtio_mmio_notify(&net->transport, &net->tx);

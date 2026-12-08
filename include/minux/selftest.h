@@ -16,6 +16,7 @@ void selftest_report_boot_reservations(void);
 void run_selftests(void);
 void run_rootfs_selftests(void);
 void run_runtime_selftests(void);
+void run_network_selftests(void);
 long selftest_user_copy(uintptr_t to, uintptr_t from, size_t size);
 long selftest_user_wait(unsigned long action);
 #else
@@ -23,6 +24,7 @@ static inline void selftest_report_boot_reservations(void) { }
 static inline void run_selftests(void) { }
 static inline void run_rootfs_selftests(void) { }
 static inline void run_runtime_selftests(void) { }
+static inline void run_network_selftests(void) { }
 #endif
 
 #endif /* _MINUX_SELFTEST_H */

@@ -55,8 +55,20 @@ void start_kernel(void)
 	platform_init_irqs();
 	arch_local_irq_enable();
 	run_runtime_selftests();
-	/* 首次派发同时建立 idle，确保 /init 能立刻阻塞等待子进程。 */
+	/* 创建收包线程和首次派发之间保持关中断，先建立可阻塞的 idle 路径。 */
 	unsigned long flags = arch_local_irq_save();
+	err = net_start();
+	if (err)
+		panic("cannot start network worker: %d", err);
+	task_idle_once();
+	arch_local_irq_restore(flags);
+	run_network_selftests();
+
+	flags = arch_local_irq_save();
+#ifdef CONFIG_SELFTEST
+	/* 串口回归的计时窗口从 /init 启动开始。 */
+	unsigned long shell_start = timer_ticks();
+#endif
 	err = start_init_process();
 
 	if (err)
@@ -79,7 +91,7 @@ void start_kernel(void)
 			vfs_umount_tree(mnt);
 			machine_power_off();
 		}
-		current = timer_ticks();
+		current = timer_ticks() - shell_start;
 		if (!reported_tick && current >= TIMER_HZ) {
 			pr_info("timer: %u ticks\n", TIMER_HZ);
 			reported_tick = true;

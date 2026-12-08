@@ -100,6 +100,9 @@ $(BUILD)/blkdebug.conf: Makefile
 TEST_STAGE = sh tests/run_stage.sh
 QUIET_TEST = $(if $(filter 1,$(V)),,@)
 SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net $(if $(filter 1,$(V)),,--quiet)
+GATEWAY_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_gateway.py $(if $(filter 1,$(V)),--verbose) \
+	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,) $(QEMU_NET_FLAGS) \
+	-monitor none -serial stdio -append minux.test=ipv4-gateway
 EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
 	$(if $(filter 1,$(V)),--verbose) "$(TEST_BUILD)/disk.ext2" \
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) -monitor none -serial stdio
@@ -112,6 +115,7 @@ test:
 	$(QUIET_TEST)cp $(TEST_BUILD)/disk-alt.ext2 $(TEST_BUILD)/disk-alt-run.ext2
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
 	$(SERIAL_CHECK) --disk disk-alt.ext2 --origin $(TEST_BUILD)/disk-alt.ext2 --image $(TEST_BUILD)/disk-alt-run.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt-run.ext2) $(QEMU_TEST_FLAGS)
+	$(GATEWAY_CHECK)
 	$(EXT2_PERSISTENCE_CHECK)
 
 test-ext2-persistence:

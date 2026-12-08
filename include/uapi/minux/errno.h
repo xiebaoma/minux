@@ -36,6 +36,7 @@
 #define EOVERFLOW 75
 #define EMSGSIZE 90
 #define ENOTSUP 95
+#define ENETUNREACH 101
 #define ETIMEDOUT 110
 
 #endif
