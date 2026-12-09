@@ -2,3 +2,4 @@ build/
 *.dtb
 *.dts
 .DS_Store
+.idea/
