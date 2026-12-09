@@ -84,7 +84,7 @@ int signal_send_pgid(int pgid, int sig)
 		return -EINVAL;
 
 	flags = arch_local_irq_save();
-	list_for_each_entry(task, &user_tasks, task_node) {
+	list_for_each_entry(task, &all_tasks, task_node) {
 		if (task->pgid != pgid)
 			continue;
 		matched = true;
@@ -103,8 +103,8 @@ static int signal_send_all(int sig)
 	bool matched = false;
 
 	flags = arch_local_irq_save();
-	list_for_each_entry(task, &user_tasks, task_node) {
-		if (task->pid <= 1 || task == current)
+	list_for_each_entry(task, &all_tasks, task_node) {
+		if (!task_is_user(task) || task->pid <= 1 || task == current)
 			continue;
 		matched = true;
 		if (sig > 0)

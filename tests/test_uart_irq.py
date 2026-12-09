@@ -554,21 +554,50 @@ def main(args):
         if not before <= shown <= after:
             raise RuntimeError(f"uptime disagrees with /proc/uptime: {uptime_out!r}")
 
+        idle_stat = command_output(b"cat /proc/0/stat")
+        if not re.search(rb"(?m)^0 \(idle\) R 0 0\r$", idle_stat):
+            raise RuntimeError(f"unexpected /proc/0/stat output: {idle_stat!r}")
+
         stat_out = command_output(b"cat /proc/" + init[1] + b"/stat")
         shell_stat = re.search(rb"(?m)^" + init[1] + rb" \(([^\r\n]+)\) [RSDZ] (\d+) (\d+)\r$",
                                stat_out)
-        ps_out, ps_pid = status_output(b"ps", b"/bin/ps")
-        shell_row = re.search(rb"(?m)^ *" + init[1] + rb" +(\d+) +(\d+) +[RSDZ] ([^\r\n]+)\r$",
-                              ps_out)
-        if (not shell_stat or not shell_row or
-                shell_row.groups() != (shell_stat[2], shell_stat[3], shell_stat[1]) or
-                not re.search(rb"(?m)^ *PID +PPID +PGID +STAT +COMMAND\r$", ps_out) or
-                not re.search(rb"(?m)^ *" + ps_pid + rb" +" + init[1] + rb" +\d+ +R ps\r$", ps_out)):
-            raise RuntimeError(f"ps disagrees with /proc PID data: {ps_out!r}")
+        for ps_cmd in (b"ps", b"ps -u", b"ps --"):
+            ps_out, ps_pid = status_output(ps_cmd, b"/bin/ps")
+            shell_row = re.search(rb"(?m)^ *" + init[1] + rb" +(\d+) +(\d+) +[RSDZ] ([^\r\n]+)\r$",
+                                  ps_out)
+            if (not shell_stat or not shell_row or
+                    shell_row.groups() != (shell_stat[2], shell_stat[3], shell_stat[1]) or
+                    not re.search(rb"(?m)^ *PID +PPID +PGID +STAT +COMMAND\r$", ps_out) or
+                    not re.search(rb"(?m)^ *" + ps_pid + rb" +" + init[1] + rb" +\d+ +R ps\r$", ps_out) or
+                    re.search(rb"(?m)^ *0 +", ps_out) or b"[idle]" in ps_out):
+                raise RuntimeError(f"{ps_cmd!r} disagrees with user-only /proc PID data: {ps_out!r}")
 
-        race_out, _ = status_output(b"/test/ps-race", b"/test/ps-race")
-        if race_out.count(b" ps-race\r\n") != 2 or b"ps:" in race_out:
-            raise RuntimeError(f"ps did not skip the reaped PID and list its successor: {race_out!r}")
+        ps_k_out, ps_k_pid = status_output(b"ps -k", b"/bin/ps")
+        if (not re.search(rb"(?m)^ *PID +PPID +PGID +STAT +COMMAND\r$", ps_k_out) or
+                not re.search(rb"(?m)^ *0 +0 +0 +R \[idle\]\r$", ps_k_out) or
+                re.search(rb"(?m)^ *" + init[1] + rb" +", ps_k_out) or
+                re.search(rb"(?m)^ *" + ps_k_pid + rb" +", ps_k_out)):
+            raise RuntimeError(f"ps -k did not list only kernel tasks: {ps_k_out!r}")
+
+        for ps_all_cmd in (b"ps -a", b"ps -e", b"ps -uk", b"ps -u -k"):
+            ps_all_out, ps_all_pid = status_output(ps_all_cmd, b"/bin/ps")
+            idle_match = re.search(rb"(?m)^ *0 +0 +0 +R \[idle\]\r$", ps_all_out)
+            sh_match = re.search(rb"(?m)^ *" + init[1] + rb" +\d+ +\d+ +[RSDZ] [^\r\n]+\r$", ps_all_out)
+            self_match = re.search(rb"(?m)^ *" + ps_all_pid + rb" +" + init[1] + rb" +\d+ +R ps\r$", ps_all_out)
+            if (not idle_match or not sh_match or not self_match or
+                    not (idle_match.start() < sh_match.start() < self_match.start())):
+                raise RuntimeError(f"{ps_all_cmd!r} did not list kernel and user tasks in PID order: {ps_all_out!r}")
+
+        for bad_ps in (b"ps -z", b"ps extra"):
+            bad_out = command_output(bad_ps)
+            if (b"usage: ps [-aeuk]\r\n" not in bad_out or
+                    not re.search(rb"user task \d+: exit 1\r\n", bad_out)):
+                raise RuntimeError(f"unexpected error output for {bad_ps!r}: {bad_out!r}")
+
+        for race_cmd in (b"/test/ps-race", b"/test/ps-race -a"):
+            race_out, _ = status_output(race_cmd, b"/test/ps-race")
+            if race_out.count(b" ps-race\r\n") != 2 or b"ps:" in race_out:
+                raise RuntimeError(f"{race_cmd!r} did not skip the reaped PID and list its successor: {race_out!r}")
 
         recovery = command_output(b"/test/commands pipeline-recovery")
         probe = re.search(rb"user task (\d+): exec /test/commands\r\n", recovery)

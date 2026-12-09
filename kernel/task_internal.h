@@ -5,7 +5,12 @@
 #include <minux/task.h>
 
 extern struct task_struct boot_task;
-extern struct list_head user_tasks;
+extern struct list_head all_tasks;
+
+static inline bool task_is_user(const struct task_struct *task)
+{
+	return task->pgid > 0;
+}
 
 void init_task_lists(struct task_struct *task);
 void task_reap_dead(struct task_struct *task);

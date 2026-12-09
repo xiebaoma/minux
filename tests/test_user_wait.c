@@ -7,8 +7,10 @@
 #include <minux/ramfs.h>
 #include <minux/selftest.h>
 #include <minux/slab.h>
+#include <minux/sprintf.h>
 #include <minux/string.h>
 #include <minux/task.h>
+#include <minux/wait.h>
 #include "test.h"
 #include "user_wait_probe.h"
 
@@ -201,16 +203,67 @@ void test_user_poll(void)
 				"ppoll: multiple fds, pipe events, timeout, faults and temporary signal mask");
 }
 
+struct kproc_probe {
+	struct wait_queue gate;
+	bool release;
+	bool done;
+};
+
+static bool kproc_should_exit(void *arg)
+{
+	return ((struct kproc_probe *)arg)->release;
+}
+
+static void kproc_worker(void *arg)
+{
+	struct kproc_probe *probe = arg;
+
+	wait_event(&probe->gate, kproc_should_exit, probe);
+	probe->done = true;
+}
+
 void test_user_proc(void)
 {
 	struct inode *inode;
 	bool ready = !vfs_lookup(root_inode, "/proc/meminfo", &inode) &&
-		     !vfs_lookup(root_inode, "/proc/uptime", &inode);
+		     !vfs_lookup(root_inode, "/proc/uptime", &inode) &&
+		     !vfs_lookup(root_inode, "/proc/0/stat", &inode) &&
+		     !vfs_lookup(root_inode, "/test/proc", &inode);
 
-	check(ready, "procfs: locate permanent memory and uptime files");
-	if (ready)
-		test_runtime_user_probe(wait_probe_proc, "/test/proc",
-					"procfs: directory, read-only snapshots, memory, uptime and PID lifecycle");
+	check(ready, "procfs: locate permanent memory, uptime and idle task files");
+	if (!ready)
+		return;
+
+	u64 base_pages = buddy_free_pages();
+	size_t base_slab = slab_allocated_objects();
+	struct kproc_probe kprobe = { 0 };
+	char kdir[24], kstat[32];
+
+	init_wait_queue(&kprobe.gate);
+	struct task_struct *kt = task_create_named("kworker", kproc_worker, &kprobe);
+	check(kt && kt->pid > 0 && kt->pgid == 0, "procfs: assign positive PID and zero PGID to kernel thread");
+	if (!kt)
+		return;
+	int kpid = kt->pid;
+	while (kt->state != TASK_BLOCKED)
+		task_idle_once();
+	snprintf(kdir, sizeof(kdir), "/proc/%d", kpid);
+	snprintf(kstat, sizeof(kstat), "/proc/%d/stat", kpid);
+	check(!vfs_lookup(root_inode, kstat, &inode), "procfs: expose blocked kernel thread stat");
+
+	test_runtime_user_probe(wait_probe_proc, "/test/proc",
+				"procfs: directory, read-only snapshots, memory, uptime and kernel/user PID lifecycle");
+
+	kprobe.release = true;
+	wake_up_all(&kprobe.gate);
+	while (!kprobe.done || task_get_info(kpid, NULL))
+		task_idle_once();
+	check(kprobe.done &&
+	      vfs_lookup(root_inode, kdir, &inode) == -ENOENT &&
+	      vfs_lookup(root_inode, kstat, &inode) == -ENOENT &&
+	      buddy_free_pages() == base_pages &&
+	      slab_allocated_objects() == base_slab,
+	      "procfs: invalidate exited kernel thread dentries and reclaim all resources");
 }
 
 void test_user_wait(void)

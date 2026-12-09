@@ -15,12 +15,17 @@
 #include <minux/wait.h>
 #include "task_internal.h"
 
-LIST_HEAD(user_tasks);
-static unsigned int next_user_pid = 1;
+LIST_HEAD(all_tasks);
+static size_t user_task_count;
+static unsigned int next_pid = 1;
 
 bool task_has_user_tasks(void)
 {
-	return !list_empty(&user_tasks);
+	unsigned long flags = arch_local_irq_save();
+	bool has_user = user_task_count != 0;
+
+	arch_local_irq_restore(flags);
+	return has_user;
 }
 
 void init_task_lists(struct task_struct *task)
@@ -59,7 +64,13 @@ static void detach_child(struct task_struct *child)
 
 static void task_unpublish(struct task_struct *task)
 {
-	list_del_init(&task->task_node);
+	if (!list_empty(&task->task_node)) {
+		list_del_init(&task->task_node);
+		if (task_is_user(task)) {
+			BUG_ON(!user_task_count);
+			user_task_count--;
+		}
+	}
 	if (task->pid > 0)
 		procfs_forget_pid(task->pid);
 }
@@ -137,32 +148,59 @@ static struct task_struct *task_alloc(void)
 	return task;
 }
 
+static void init_task_comm(struct task_struct *task, const char *name)
+{
+	const char *src = (name && *name) ? name : "kthread";
+
+	strncpy(task->comm, src, sizeof(task->comm) - 1);
+	task->comm[sizeof(task->comm) - 1] = '\0';
+}
+
 static void task_publish(struct task_struct *task)
 {
 	unsigned long flags = arch_local_irq_save();
 
-	if (task->pid > 0)
-		list_add_tail(&task->task_node, &user_tasks);
+	list_add_tail(&task->task_node, &all_tasks);
+	if (task_is_user(task))
+		user_task_count++;
 	if (task->parent)
 		list_add_tail(&task->sibling, &task->parent->children);
 	task_enqueue_runnable_locked(task);
 	arch_local_irq_restore(flags);
 }
 
-struct task_struct *task_create(void (*entry)(void *), void *arg)
+struct task_struct *task_create_named(const char *name, void (*entry)(void *), void *arg)
 {
 	struct task_struct *task;
+	unsigned long flags;
 
 	if (!entry)
 		return NULL;
 	task = task_alloc();
 	if (!task)
 		return NULL;
+
+	flags = arch_local_irq_save();
+	if (next_pid <= INT_MAX)
+		task->pid = next_pid++;
+	if (!task->pid) {
+		arch_local_irq_restore(flags);
+		task_release_resources(task);
+		kfree(task);
+		return NULL;
+	}
+	init_task_comm(task, name);
 	task->entry = entry;
 	task->arg = arg;
 	task->context = arch_init_thread(task_stack_top(task), task_start);
 	task_publish(task);
+	arch_local_irq_restore(flags);
 	return task;
+}
+
+struct task_struct *task_create(void (*entry)(void *), void *arg)
+{
+	return task_create_named(NULL, entry, arg);
 }
 
 struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
@@ -180,8 +218,8 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 
 	/* 从分配 PID 到发布保持关中断，使任务表按 PID 递增。 */
 	flags = arch_local_irq_save();
-	if (next_user_pid <= INT_MAX)
-		task->pid = next_user_pid++;
+	if (next_pid <= INT_MAX)
+		task->pid = next_pid++;
 	if (!task->pid) {
 		arch_local_irq_restore(flags);
 		task_release_resources(task);
@@ -213,7 +251,7 @@ int task_fork(const struct pt_regs *regs)
 	struct task_struct *child;
 	int pid = -EAGAIN;
 
-	if (next_user_pid > INT_MAX)
+	if (next_pid > INT_MAX)
 		goto out;
 	pid = -ENOMEM;
 	child = task_alloc();
@@ -233,7 +271,7 @@ int task_fork(const struct pt_regs *regs)
 	memcpy(child->comm, current->comm, sizeof(child->comm));
 	child->sig_ignore = current->sig_ignore;
 	child->sig_blocked = current->sig_blocked;
-	pid = next_user_pid++;
+	pid = next_pid++;
 	child->pid = pid;
 	task_publish(child);
 out:
@@ -268,23 +306,35 @@ bool task_destroy(struct task_struct *task)
 	return true;
 }
 
+static struct task_struct *task_find_any_by_pid_locked(int pid)
+{
+	struct task_struct *task;
+
+	if (pid < 0)
+		return NULL;
+	list_for_each_entry(task, &all_tasks, task_node) {
+		if (task->pid == pid)
+			return task;
+		if (task->pid > pid)
+			break;
+	}
+	return NULL;
+}
+
 struct task_struct *task_find_by_pid_locked(int pid)
 {
 	struct task_struct *task;
 
 	if (pid <= 0)
 		return NULL;
-	list_for_each_entry(task, &user_tasks, task_node) {
-		if (task->pid == pid)
-			return task;
-	}
-	return NULL;
+	task = task_find_any_by_pid_locked(pid);
+	return (task && task_is_user(task)) ? task : NULL;
 }
 
 bool task_get_info(int pid, struct task_info *out)
 {
 	unsigned long flags = arch_local_irq_save();
-	const struct task_struct *task = task_find_by_pid_locked(pid);
+	const struct task_struct *task = task_find_any_by_pid_locked(pid);
 	bool present = task && task->state != TASK_DEAD;
 
 	if (present && out) {
@@ -302,7 +352,7 @@ void task_for_each_pid(int first, bool (*visit)(int pid, void *arg), void *arg)
 	unsigned long flags = arch_local_irq_save();
 	const struct task_struct *task;
 
-	list_for_each_entry(task, &user_tasks, task_node) {
+	list_for_each_entry(task, &all_tasks, task_node) {
 		if (task->pid >= first && task->state != TASK_DEAD && !visit(task->pid, arg))
 			break;
 	}
@@ -315,7 +365,7 @@ bool task_pgid_exists_locked(int pgid)
 
 	if (pgid <= 0)
 		return false;
-	list_for_each_entry(task, &user_tasks, task_node) {
+	list_for_each_entry(task, &all_tasks, task_node) {
 		if (task->pgid == pgid)
 			return true;
 	}

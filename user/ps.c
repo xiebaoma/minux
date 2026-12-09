@@ -8,6 +8,11 @@
 #include <string.h>
 #include <unistd.h>
 
+enum {
+	PS_USER = 1U << 0,
+	PS_KERNEL = 1U << 1,
+};
+
 struct proc_stat {
 	int ppid, pgid;
 	char state;
@@ -16,9 +21,14 @@ struct proc_stat {
 
 static int parse_id(const char *text, char **end)
 {
-	long id = strtol(text, end, 10);
+	long id;
 
-	return isdigit((unsigned char)*text) && id <= INT_MAX ? (int)id : -1;
+	if (!isdigit((unsigned char)*text) ||
+	    (text[0] == '0' && isdigit((unsigned char)text[1])))
+		return -1;
+	errno = 0;
+	id = strtol(text, end, 10);
+	return (!errno && id >= 0 && id <= INT_MAX) ? (int)id : -1;
 }
 
 static int parse_stat(char *text, int pid, struct proc_stat *stat)
@@ -39,7 +49,8 @@ static int parse_stat(char *text, int pid, struct proc_stat *stat)
 	if (stat->ppid < 0 || *end != ' ')
 		return -1;
 	stat->pgid = parse_id(end + 1, &end);
-	if (stat->pgid <= 0 || strcmp(end, "\n"))
+	if (stat->pgid < 0 || (pid == 0 && stat->pgid != 0) ||
+	    (stat->pgid == 0 && stat->ppid != 0) || strcmp(end, "\n"))
 		return -1;
 	*name_end = '\0';
 	for (char *p = stat->name; *p; p++)
@@ -70,7 +81,7 @@ static int read_stat(int fd, char *text, size_t size)
 	return -1;
 }
 
-static int print_process(int procfd, int pid)
+static int print_process(int procfd, int pid, unsigned int filter)
 {
 	char path[sizeof("2147483647/stat")], text[128];
 	struct proc_stat stat;
@@ -79,7 +90,7 @@ static int print_process(int procfd, int pid)
 	int fd = openat(procfd, path, O_RDONLY);
 
 	if (fd < 0) {
-		/* readdir 已返回 PID 后，父进程可能已回收它。 */
+		/* readdir 已返回 PID 后，任务可能已退出或被父进程回收。 */
 		if (errno == ENOENT)
 			return 0;
 	} else {
@@ -88,8 +99,16 @@ static int print_process(int procfd, int pid)
 		if (close(fd) < 0 && !err)
 			err = errno;
 		if (!err && parse_stat(text, pid, &stat) == 0) {
-			if (dprintf(STDOUT_FILENO, "%6d %6d %6d %4c %s\n",
-				    pid, stat.ppid, stat.pgid, stat.state, stat.name) < 0) {
+			unsigned int kind = stat.pgid == 0 ? PS_KERNEL : PS_USER;
+
+			if (!(filter & kind))
+				return 0;
+			int n = stat.pgid == 0
+				? dprintf(STDOUT_FILENO, "%6d %6d %6d %4c [%s]\n",
+					  pid, stat.ppid, stat.pgid, stat.state, stat.name)
+				: dprintf(STDOUT_FILENO, "%6d %6d %6d %4c %s\n",
+					  pid, stat.ppid, stat.pgid, stat.state, stat.name);
+			if (n < 0) {
 				perror("ps: stdout");
 				return -1;
 			}
@@ -101,7 +120,7 @@ static int print_process(int procfd, int pid)
 	return -1;
 }
 
-static int list_processes(DIR *dir)
+static int list_processes(DIR *dir, unsigned int filter)
 {
 	if (dprintf(STDOUT_FILENO, "%6s %6s %6s %4s %s\n",
 		    "PID", "PPID", "PGID", "STAT", "COMMAND") < 0) {
@@ -124,24 +143,69 @@ static int list_processes(DIR *dir)
 			continue;
 		int pid = parse_id(entry->d_name, &end);
 
-		if (pid > 0 && !*end && print_process(dirfd(dir), pid) < 0)
+		if (pid < 0 || *end)
+			continue;
+		if (pid == 0 && !(filter & PS_KERNEL))
+			continue;
+		if (print_process(dirfd(dir), pid, filter) < 0)
 			return -1;
 	}
 }
 
+static int parse_options(int argc, char *argv[], unsigned int *out)
+{
+	const char *prog = (argc > 0 && argv[0] && argv[0][0]) ? argv[0] : "ps";
+	unsigned int filter = 0;
+	int argi = 1;
+
+	while (argi < argc && argv[argi][0] == '-' && argv[argi][1]) {
+		const char *opt = argv[argi] + 1;
+
+		if (!strcmp(opt, "-")) {
+			argi++;
+			break;
+		}
+		for (; *opt; opt++) {
+			switch (*opt) {
+			case 'u':
+				filter |= PS_USER;
+				break;
+			case 'k':
+				filter |= PS_KERNEL;
+				break;
+			case 'a':
+			case 'e':
+				filter |= PS_USER | PS_KERNEL;
+				break;
+			default:
+				fprintf(stderr, "ps: invalid option -- '%c'\n", *opt);
+				fprintf(stderr, "usage: %s [-aeuk]\n", prog);
+				return -1;
+			}
+		}
+		argi++;
+	}
+	if (argi < argc) {
+		fprintf(stderr, "usage: %s [-aeuk]\n", prog);
+		return -1;
+	}
+	*out = filter ? filter : PS_USER;
+	return 0;
+}
+
 int main(int argc, char *argv[])
 {
-	if (argc > 1) {
-		fprintf(stderr, "usage: %s\n", argv[0]);
+	unsigned int filter;
+
+	if (parse_options(argc, argv, &filter) < 0)
 		return 1;
-	}
 	DIR *dir = opendir("/proc");
 
 	if (!dir) {
 		perror("ps: /proc");
 		return 1;
 	}
-	int err = list_processes(dir);
+	int err = list_processes(dir, filter);
 
 	if (closedir(dir) < 0 && !err) {
 		perror("ps: /proc");

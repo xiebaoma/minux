@@ -42,7 +42,7 @@ v1.4 将就绪队列与等待切换（`kernel/sched.c`）、父子关系与进�
 
 ## v1.4 进程组与信号
 
-每个用户任务加入全局链表 `user_tasks`，直到僵尸进程被 `wait4` 回收或孤儿进程释放时才摘除，保证组长先行退出为 `TASK_ZOMBIE` 期间同一管道的其余成员和父进程仍能引用该进程组。初始用户任务的 `pgid` 等于自身 `pid`，`fork` 继承父进程的 `pgid` 并清零 `did_exec`，`execve` 保留 `pgid` 并将 `did_exec` 置真。
+所有存活及待回收任务按 PID 递增挂入全局链表 `all_tasks`：启动/idle 任务固定为 PID `0`（`pgid == 0`），`task_create` / `task_create_named` 创建的内核线程与用户任务共用递增正整数 PID（内核线程 `pgid == 0`，退出时立即摘除；用户任务 `pgid > 0`，直到僵尸进程被 `wait4` 回收或孤儿进程释放时才摘除，保证组长先行退出为 `TASK_ZOMBIE` 期间同一管道的其余成员和父进程仍能引用该进程组）。初始用户任务的 `pgid` 等于自身 `pid`，`fork` 继承父进程的 `pgid` 并清零 `did_exec`，`execve` 保留 `pgid` 并将 `did_exec` 置真。进程组查询与信号发送仅作用于用户任务。
 
 - `setpgid(pid, pgid)`（154）/ `getpgid(pid)`（155）：`pid == 0` 指代当前进程，`pgid == 0` 指代目标 `pid`。仅允许修改自身或直接子进程（否则 `-ESRCH`）；子进程执行 `execve` 后父进程再修改返回 `-EACCES`；并入非自身 `pgid` 时要求该进程组仍存在（否则 `-EPERM`）。子进程变更进程组时唤醒父进程的 `child_wait`，避免按组 `wait4` 因失去最后一个匹配子进程而永久睡眠。
 - `rt_sigaction(sig, act, oldact, 8)`（134）：支持查询与设置 `SIG_DFL`、`SIG_IGN`（`sa_flags` 须为 `0`，禁止修改 `SIGKILL`/`SIGSTOP`）。设为 `SIG_IGN` 时自动清除该信号的挂起位；`fork` 与 `execve` 均保留 `SIG_IGN` 状态。
