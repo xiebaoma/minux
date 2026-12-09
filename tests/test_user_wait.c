@@ -10,6 +10,8 @@
 #include <minux/sprintf.h>
 #include <minux/string.h>
 #include <minux/task.h>
+#include <minux/timer.h>
+#include <minux/virtio_net.h>
 #include <minux/wait.h>
 #include "test.h"
 #include "user_wait_probe.h"
@@ -36,6 +38,7 @@ extern const char wait_probe_poll[];
 extern const char wait_probe_proc[];
 extern const char wait_probe_udp[];
 extern const char wait_probe_icmp[];
+extern const char wait_probe_udp_network[];
 extern const char wait_probe_pgrp[];
 extern const char wait_probe_signal[];
 
@@ -169,7 +172,8 @@ static int fail_truncate(struct inode *inode)
 	return -EIO;
 }
 
-static void test_runtime_user_probe(const char *entry, const char *path, const char *description)
+static void test_runtime_user_probe(const char *entry, const char *path, const char *description,
+				    void (*after_exit)(void))
 {
 	struct inode *inode;
 	int err = vfs_lookup(root_inode, path, &inode);
@@ -188,6 +192,8 @@ static void test_runtime_user_probe(const char *entry, const char *path, const c
 		while (task_has_user_tasks())
 			task_idle_once();
 		check(observed.parent_done, description);
+		if (after_exit)
+			after_exit();
 		check(buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
 		      "runtime probe: reclaim tasks, files, and allocations after exit");
 	}
@@ -196,13 +202,13 @@ static void test_runtime_user_probe(const char *entry, const char *path, const c
 void test_user_time(void)
 {
 	test_runtime_user_probe(wait_probe_time, "/test/time",
-				"time: libc clock, sleep, errno, signal exit and parent reaping");
+				"time: libc clock, sleep, errno, signal exit and parent reaping", NULL);
 }
 
 void test_user_poll(void)
 {
 	test_runtime_user_probe(wait_probe_poll, "/test/poll",
-				"ppoll: multiple fds, pipe events, timeout, faults and temporary signal mask");
+				"ppoll: multiple fds, pipe events, timeout, faults and temporary signal mask", NULL);
 }
 
 struct kproc_probe {
@@ -254,7 +260,7 @@ void test_user_proc(void)
 	check(!vfs_lookup(root_inode, kstat, &inode), "procfs: expose blocked kernel thread stat");
 
 	test_runtime_user_probe(wait_probe_proc, "/test/proc",
-				"procfs: directory, read-only snapshots, memory, uptime and kernel/user PID lifecycle");
+				"procfs: directory, read-only snapshots, memory, uptime and kernel/user PID lifecycle", NULL);
 
 	kprobe.release = true;
 	wake_up_all(&kprobe.gate);
@@ -271,13 +277,35 @@ void test_user_proc(void)
 void test_user_udp(void)
 {
 	test_runtime_user_probe(wait_probe_udp, "/test/udp",
-				"UDP: libc ABI, datagrams, socket readiness, interruption and port lifetime");
+				"UDP: libc ABI, datagrams, socket readiness, interruption and port lifetime", NULL);
 }
 
 void test_user_icmp(void)
 {
 	test_runtime_user_probe(wait_probe_icmp, "/test/icmp",
-				"ICMP: Echo-only datagrams, identifier isolation, readiness and fd lifetime");
+				"ICMP: Echo-only datagrams, identifier isolation, readiness and fd lifetime", NULL);
+}
+
+static void check_network_drained(void)
+{
+	u64 deadline = monotonic_time_ns() + NSEC_PER_SEC;
+
+	while ((!selftest_net_queues_empty() || !virtio_net_tx_idle()) && monotonic_time_ns() < deadline)
+		task_idle_once();
+	check(selftest_net_queues_empty(), "UDP: receive and ARP queues are empty after socket close");
+	check(virtio_net_tx_idle(), "UDP: virtio TX descriptors reclaimed after the final datagram");
+}
+
+void test_user_udp_network(void)
+{
+	struct inode *console;
+	int err = vfs_lookup(root_inode, "/dev/console", &console);
+
+	/* 探针用串口告知宿主机何时端口已绑定，把目录项纳入内存基线。 */
+	check(!err, "UDP: locate the console for the host handshake");
+	if (!err)
+		test_runtime_user_probe(wait_probe_udp_network, "/test/udp-network",
+					"UDP: compare short and MTU datagrams in both directions", check_network_drained);
 }
 
 void test_user_wait(void)

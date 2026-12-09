@@ -29,11 +29,25 @@
 | v3.0 | 稳定发布 | 汇总构建说明、持久盘用法和发布回归。日常 `make run` 复用数据盘，自动化测试使用临时镜像副本。 | 从干净源码构建，双盘回归各通过 28 组、993 项内核检查与串口回归，磁盘子程序分别返回 42、73，临时副本通过 ext2 重启与 `e2fsck -fn` 验收。正式镜像写入 `/disk/note` 并重启后，`cat` 输出 `minux`，两次 `cksum` 均为 `681398194 6 /disk/note`。[发布基线](BASELINE-v3.0.md) | ✅ 完成 |
 | v3.1 | VFS 目录变更与 Unix 文件工具 | 实现 `fstat`/`newfstatat`、`lseek`、`mkdirat`、`unlinkat`（含 `AT_REMOVEDIR`）与 `renameat2`，补齐 VFS `dentry`/inode 摘除回收及 ext2 目录项增删、链接计数和块释放；支持 `O_APPEND` 与 shell `>>` 追加重定向。扩展 libc 缓冲流、格式化/数值解析与 POSIX `<regex.h>`，原生实现 `mkdir`、`rm`、`mv`、`cp`、`grep`、`head`、`tail`、`tee` 并原生重写 `cksum`（移除外部第三方依赖）。 | ramfs 与可写 ext2 通过建删目录、打开中文件 `unlink` 延迟释放、重命名覆盖及写故障回滚自测。shell 下用原生工具完成目录创建、复制移动、`grep \| head` 管道及 `>>` 追加，同镜像只读重启读回与 `cksum` 一致且宿主机 `e2fsck -fn` 返回 0。[验收记录](FS.md#v31-发布回归) | ✅ 完成 |
 | v3.2 | 时间、多路复用与 `/proc` | 基于 RISC-V `time` 计数器实现 `clock_gettime` 和 `nanosleep`。每进程支持 64 个 fd，提供 `fcntl`（`O_NONBLOCK`）和管道、TTY 的 `ppoll`。挂载只读 `/proc`，提供 `free`、`uptime` 和 `ps`。 | 双盘各通过 34 组、1332 项内核检查与串口回归，磁盘子程序分别返回 42、73。覆盖定时唤醒、信号中断、非阻塞读写、fd 就绪、`/proc` 快照和进程回收。正式镜像通过状态命令、shell 交互和持久盘重启验证，宿主机 `e2fsck -fn` 返回 0。 [验收记录](FS.md#v32-发布回归) | ✅ 完成 |
-| v3.3 | 网络设备、`sk_buff` 与 IPv4/UDP | 参照 Linux 网络分层设计带头尾预留空间的 `sk_buff` 与 `net_device` 接口，实现回环设备 `lo`；扩展 `virtio-mmio` 支持收发双队列与 PLIC 中断，实现 `virtio-net` 驱动；完成以太网、带等待队列的 ARP 缓存、IPv4、ICMP Echo 及 UDP 套接字（`socket`/`bind`/`sendto`/`recvfrom`），提供 `ping` 命令。 | 内核自测覆盖校验和、`sk_buff` 边界、ARP 解析排队与回环收发；`make test` 在 QEMU 用户网络下自动验证客体 `ping` 虚拟网关（`10.0.2.2`）往返成功、UDP 套接字与宿主机脚本双向收发长短报文，关闭后无页帧与 `slab` 泄漏。 | 🚧 进行中 |
+| v3.3 | 网络设备、`sk_buff` 与 IPv4/UDP | 参照 Linux 网络分层设计带头尾预留空间的 `sk_buff` 与 `net_device` 接口，实现回环设备 `lo`；扩展 `virtio-mmio` 支持收发双队列与 PLIC 中断，实现 `virtio-net` 驱动；完成以太网、带等待队列的 ARP 缓存、IPv4、ICMP Echo 及 UDP 套接字（`socket`/`bind`/`sendto`/`recvfrom`），提供 `ping` 命令。 | 双盘各通过 42 组、1391 项内核检查与串口回归。QEMU 用户网络通过网关 `ping`、客体主动发送和宿主机 `hostfwd=udp` 双向验收，关闭套接字后队列、页帧和 slab 计数恢复。ext2 重启与 `e2fsck -fn` 验收通过。[验收记录](#v33-发布验收) | ✅ 完成 |
 | v3.4 | TCP 协议栈与流式套接字 | 实现 TCP 状态机（三次握手、监听队列、按序重组、滑动窗口、超时重传、四次挥手与 `RST`），提供 `listen`、`accept`、`connect`、`setsockopt`（`SO_REUSEADDR`）与 `shutdown`；将流式套接字接入 VFS `stream_operations`、`ppoll` 与 `O_NONBLOCK`，使 `read`/`write`/`close` 及管道重定向直接作用于连接。 | 内核自测通过回环并发连接、半关闭、乱序重排与丢包重传注入检查；QEMU 下客体与宿主机测试端双向建立连接并传输跨窗口大小的数据流（`cksum` 一致），对端关闭、`SIGPIPE`/`-EPIPE` 与非阻塞 `ppoll` 事件行为符合 Linux ABI。 | ⏳ 待开始 |
 | v3.5 | DNS、网络工具与双机联调 | libc 增加网络字节序、地址转换与基于 UDP 的最小 DNS 查询接口；提供用户态 `nc`、静态文件服务 `httpd` 与可选 DHCP 客户端 `dhcpc`；构建脚本补充端口转发、跨机虚拟网线隧道与 `pcap` 抓包参数。 | shell 中可将网络接收流经管道交由 `grep`、`cksum` 处理并落盘到 `/disk`；宿主机客户端并发请求客体 `httpd` 读取 `/disk` 上的跨间接块文件，字节与校验值完全匹配，支持 macOS 与 Windows 跨机访问。 | ⏳ 待开始 |
 | v4.0 | 稳定发布 | 汇总网络子系统设计文档（`docs/NET.md`）、扩充后的系统调用与 libc 支持范围、单机自动化回归及双机联调说明，收敛连接、fd 与内存回收边界。 | 从干净源码构建，双盘回归通过全部内核检查、串口与 Unix 工具链回归、ext2 重启及 `e2fsck -fn` 验收，并自动通过回环与宿主机双向 ICMP/UDP/TCP/HTTP 网络回归；正式镜像可稳定交互运行网络服务与 Unix 命令行工作流。 | ⏳ 待开始 |
 
+
+## v3.3 发布验收
+
+2026-12-09 在 macOS 15.7.4 arm64 上使用独立空构建目录执行 `make test V=1` 和 `make all`。GCC 16.2.0、binutils 2.47.20260726、QEMU 11.1.3 和 e2fsprogs 1.47.4 完成构建与验收，编译和链接均无告警。 [测试入口](../Makefile#L109)
+
+| 场景 | 内核自测 | 验收结果 |
+|---|---:|---|
+| `disk.ext2` | 42 组，1391/1391 通过 | 串口及扇区读回通过，磁盘子程序返回 42 |
+| `disk-alt.ext2` | 42 组，1391/1391 通过 | 串口及扇区读回通过，磁盘子程序返回 73 |
+| QEMU 用户网络 | 20 组，557/557 通过 | 网关 ICMP、shell 中的 `ping` 和双向 UDP 通过 |
+
+- 双盘均用宿主机逐字节核对 64 帧 virtio-net 往返，验证 ARP 排队、IPv4/ICMP 报文检查、回环及 UDP 和 ICMP 套接字。 [串口回归](../tests/test_uart_irq.py)
+- 独立网络阶段通过客体主动发送和宿主机经 `hostfwd=udp` 主动发送两条路径。每条路径各往返一份 17 字节和一份 1472 字节负载，两端逐字节核对。 `UDP user network` 通过 7/7 项检查，确认关闭套接字后接收队列和 ARP 队列排空、virtio TX 描述符回收、buddy 空闲页与 slab 活跃对象计数恢复。 [宿主机脚本](../tests/test_qemu_network.py) · [资源回收检查](../tests/test_user_wait.c)
+- ext2 临时镜像通过内核写入（7/7）、只读重启读回（4/4）及 shell 写入后只读重启，`e2fsck -fn` 返回 0。正式镜像使用 `NET=1` 启动并成功 Ping 网关，写入 `/disk/v33-release-note` 后复用同一数据盘重启，读回 `minux-v3.3`，两次 `cksum` 均为 `503772294 11 /disk/v33-release-note`，宿主机 `e2fsck -fn` 返回 0。 [持久化脚本](../tools/test_ext2_persistence.py)
 
 ## 文档约定
 

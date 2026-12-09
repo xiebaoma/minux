@@ -12,6 +12,7 @@
 
 void selftest_set_bootargs(const void *value, size_t len);
 bool selftest_ext2_shell_mode(void);
+bool selftest_net_queues_empty(void);
 void selftest_report_boot_reservations(void);
 void run_selftests(void);
 void run_rootfs_selftests(void);
