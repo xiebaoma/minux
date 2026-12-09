@@ -15,7 +15,7 @@
 #define PROC_ROOT_INO 1
 #define PROC_MEMINFO_INO 2
 #define PROC_UPTIME_INO 3
-#define PID_COOKIE_BASE 3UL
+#define PID_COOKIE_BASE 4UL
 #define PID_NAME_SIZE 11
 
 struct procfs {
@@ -34,20 +34,24 @@ static LIST_HEAD(proc_mounts);
 
 static u64 pid_ino(int pid)
 {
-	return PROC_UPTIME_INO + 2 * (u64)pid - 1;
+	return PROC_UPTIME_INO + 1 + 2 * (u64)pid;
 }
 
 static int parse_pid(const char *name, size_t len)
 {
 	int pid = 0;
 
-	if (!len || name[0] == '0')
+	if (!len)
+		return -1;
+	if (len == 1 && name[0] == '0')
 		return 0;
+	if (name[0] == '0')
+		return -1;
 	for (size_t i = 0; i < len; i++) {
 		int digit = name[i] - '0';
 
 		if (digit < 0 || digit > 9 || pid > (INT_MAX - digit) / 10)
-			return 0;
+			return -1;
 		pid = pid * 10 + digit;
 	}
 	return pid;
@@ -173,7 +177,7 @@ static int proc_root_lookup(const struct inode *dir, const char *name, size_t le
 		return 0;
 	}
 	pid = parse_pid(name, len);
-	if (!task_get_info(pid, NULL))
+	if (pid < 0 || !task_get_info(pid, NULL))
 		return -ENOENT;
 	node = kzalloc(sizeof(*node));
 	if (!node)
