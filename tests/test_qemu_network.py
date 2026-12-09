@@ -1,25 +1,68 @@
-"""Check the kernel probe and shell ping using QEMU user networking."""
+"""Check ICMP and both UDP directions through QEMU user networking."""
 
 import argparse
 import os
 import re
 import select
+import socket
 import subprocess
 import sys
 import time
 
 
 PROMPT = rb"minux\$ "
+HOST = "127.0.0.1"
+GUEST = "10.0.2.15"
+GUEST_PORT = 42001
+UDP_LENGTHS = (17, 1472)
+INBOUND_SEED = 0x31
+OUTBOUND_SEED = 0xa7
 
 
-def test_session(qemu, verbose):
-    deadline = time.monotonic() + 12
+def udp_payload(size, seed, listener_port):
+    return listener_port.to_bytes(2, "big") + bytes((seed + i * 17) & 255 for i in range(2, size))
+
+
+def receive_udp(sock, expected, direction, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise RuntimeError(f"{direction} exceeded the network test deadline")
+    sock.settimeout(min(remaining, 3))
+    try:
+        data, peer = sock.recvfrom(65535)
+    except socket.timeout as exc:
+        raise RuntimeError(f"{direction} timed out awaiting {len(expected)} bytes") from exc
+    if data != expected:
+        raise RuntimeError(f"{direction} payload mismatch ({len(data)} received, {len(expected)} expected)")
+    return peer
+
+
+def exchange_udp(client, listener, forward, deadline):
+    listener_port = listener.getsockname()[1]
+    for size in UDP_LENGTHS:
+        payload = udp_payload(size, INBOUND_SEED, listener_port)
+        client.sendto(payload, forward)
+        if receive_udp(client, payload, "hostfwd UDP reply", deadline) != forward:
+            raise RuntimeError("hostfwd UDP reply came from an unexpected endpoint")
+
+    origin = None
+    for size in UDP_LENGTHS:
+        payload = udp_payload(size, OUTBOUND_SEED, listener_port)
+        peer = receive_udp(listener, payload, "guest-initiated UDP", deadline)
+        if peer[0] != HOST or (origin and origin != peer):
+            raise RuntimeError("guest-initiated UDP changed its source endpoint")
+        origin = peer
+        listener.sendto(payload, peer)
+
+
+def test_session(qemu, client, listener, forward, verbose):
+    deadline = time.monotonic() + 15
     output = bytearray()
 
-    def read_chunk():
+    def read_chunk(waiting_for="QEMU shutdown"):
         left = deadline - time.monotonic()
         if left <= 0 or not select.select([qemu.stdout], [], [], left)[0]:
-            raise RuntimeError("timed out reading QEMU serial output")
+            raise RuntimeError(f"timed out waiting for {waiting_for}")
         chunk = os.read(qemu.stdout.fileno(), 4096)
         output.extend(chunk)
         if verbose and chunk:
@@ -30,7 +73,7 @@ def test_session(qemu, verbose):
     def wait_for(pattern, start=0):
         regex = re.compile(pattern)
         while not (match := regex.search(output, start)):
-            if not read_chunk():
+            if not read_chunk(repr(pattern)):
                 raise RuntimeError(f"QEMU exited before {pattern!r}")
         return match
 
@@ -47,7 +90,10 @@ def test_session(qemu, verbose):
 
     try:
         kernel = wait_for(rb"\[       OK \] ICMP gateway \(\d+/\d+\)\r\n")
-        summary = wait_for(rb"==== (\d+)/(\d+) passed, all OK ====", kernel.end())
+        ready = wait_for(rb"UDP network ready\r\n", kernel.end())
+        exchange_udp(client, listener, forward, deadline)
+        udp = wait_for(rb"\[       OK \] UDP user network \(\d+/\d+\)\r\n", ready.end())
+        summary = wait_for(rb"==== (\d+)/(\d+) passed, all OK ====", udp.end())
         if summary[1] != summary[2]:
             raise RuntimeError("kernel selftest count mismatch")
         prompt = wait_for(PROMPT, summary.end()).end()
@@ -96,19 +142,32 @@ def test_session(qemu, verbose):
 
 
 def main(args):
-    qemu = subprocess.Popen(args.qemu, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT)
-    try:
-        test_session(qemu, args.verbose)
-    finally:
-        if qemu.poll() is None:
-            qemu.terminate()
-            try:
-                qemu.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                qemu.kill()
-                qemu.wait()
+    print("[ QEMU user network ]", flush=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        client.bind((HOST, 0))
+        listener.bind((HOST, 0))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
+            reserved.bind((HOST, 0))
+            forward = reserved.getsockname()
+        # The forward is bound by QEMU, so release its temporary port just before launch.
+        command = args.qemu + ["-netdev", f"user,id=test-net,ipv6=off,hostfwd=udp:{HOST}:{forward[1]}-{GUEST}:{GUEST_PORT}",
+                               "-device", "virtio-net-device,netdev=test-net"]
+        qemu = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT)
+        try:
+            test_session(qemu, client, listener, forward, args.verbose)
+        finally:
+            if qemu.poll() is None:
+                qemu.terminate()
+                try:
+                    qemu.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    qemu.kill()
+                    qemu.wait()
     print("[       OK ] ICMP Echo Reply from the QEMU gateway (10.0.2.2)")
+    print("[       OK ] UDP guest-initiated and hostfwd round trips (17 and 1472 bytes each)")
+    print("[       OK ] UDP queues drained and page frames and slab objects restored")
     print("[       OK ] shell ping (loopback, gateway, count, RTT, timeout and Ctrl-C)")
 
 
@@ -122,4 +181,4 @@ if __name__ == "__main__":
     try:
         main(args)
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-        raise SystemExit(f"[  FAILED  ] QEMU gateway and ping: {exc}") from exc
+        raise SystemExit(f"[  FAILED  ] QEMU user network: {exc}") from exc

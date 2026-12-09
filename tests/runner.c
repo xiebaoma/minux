@@ -40,7 +40,7 @@ static int total;
 static int all_failures;
 static int all_total;
 static bool test_net_irq;
-static bool test_net_gateway;
+static bool test_user_network;
 static enum {
 	EXT2_PERSIST_NONE,
 	EXT2_PERSIST_WRITE,
@@ -59,7 +59,7 @@ void selftest_set_bootargs(const void *value, size_t len)
 	static const char verify[] = "minux.test=ext2-verify";
 	static const char shell[] = "minux.test=ext2-shell";
 	static const char net[] = "minux.test=virtio-net";
-	static const char gateway[] = "minux.test=ipv4-gateway";
+	static const char network[] = "minux.test=network";
 
 	if (len == sizeof(write) && !memcmp(value, write, len))
 		ext2_persistence = EXT2_PERSIST_WRITE;
@@ -69,8 +69,8 @@ void selftest_set_bootargs(const void *value, size_t len)
 		ext2_persistence = EXT2_PERSIST_SHELL;
 	else if (len == sizeof(net) && !memcmp(value, net, len))
 		test_net_irq = true;
-	else if (len == sizeof(gateway) && !memcmp(value, gateway, len))
-		test_net_gateway = true;
+	else if (len == sizeof(network) && !memcmp(value, network, len))
+		test_user_network = true;
 }
 
 void test_puts(const char *s)
@@ -135,7 +135,7 @@ void run_selftests(void)
 
 void run_rootfs_selftests(void)
 {
-	if (ext2_persistence == EXT2_PERSIST_SHELL || test_net_gateway)
+	if (ext2_persistence == EXT2_PERSIST_SHELL || test_user_network)
 		return;
 	if (ext2_persistence != EXT2_PERSIST_NONE) {
 		struct vfsmount *mnt = vfs_root.mnt;
@@ -163,7 +163,7 @@ void run_rootfs_selftests(void)
 
 void run_runtime_selftests(void)
 {
-	if (test_net_gateway)
+	if (test_user_network)
 		return;
 	if (ext2_persistence == EXT2_PERSIST_SHELL) {
 		console_loglevel = CONSOLE_LOGLEVEL_ALL;
@@ -188,8 +188,9 @@ void run_network_selftests(void)
 	run_suite("IPv4 and ICMP", test_ipv4);
 	if (test_net_irq)
 		run_suite("ARP", test_arp);
-	if (test_net_gateway) {
+	if (test_user_network) {
 		run_suite("ICMP gateway", test_icmp_gateway);
+		run_suite("UDP user network", test_user_udp_network);
 	} else {
 		run_suite("UDP interrupt", test_udp_interrupt);
 		run_suite("user UDP", test_user_udp);

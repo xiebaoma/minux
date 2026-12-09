@@ -20,10 +20,10 @@ U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7
 
 | 当前支持范围（38 个） | 系统调用（RV64 编号） | 参数和行为 |
 |---|---|---|
-| 路径、目录与元数据 | `getcwd`（17）、`mkdirat`（34）、`unlinkat`（35）、`chdir`（49）、`fchdir`（50）、`openat`（56）、`getdents64`（61）、`newfstatat`（79）、`fstat`（80）、`renameat2`（276） | 相对路径按工作目录或目录 fd 解析；支持建删目录、重命名（含 `RENAME_NOREPLACE`）、`unlinkat(AT_REMOVEDIR)`、128B RV64 `stat`（覆盖文件/目录/TTY/管道）与目录分批枚举。[VFS 路径与目录](FS.md#vfs-路径工作目录与目录枚举) |
+| 路径、目录与元数据 | `getcwd`（17）、`mkdirat`（34）、`unlinkat`（35）、`chdir`（49）、`fchdir`（50）、`openat`（56）、`getdents64`（61）、`newfstatat`（79）、`fstat`（80）、`renameat2`（276） | 相对路径按工作目录或目录 fd 解析；支持建删目录、重命名（含 `RENAME_NOREPLACE`）、`unlinkat(AT_REMOVEDIR)`、128B RV64 `stat`（覆盖文件、目录、TTY、管道和套接字）与目录分批枚举。[VFS 路径与目录](FS.md#vfs-路径工作目录与目录枚举) |
 | 文件与管道 | `dup3`（24）、`fcntl`（25）、`close`（57）、`pipe2`（59）、`lseek`（62）、`read`（63）、`write`（64） | `dup3` 的 flags 需为 0。`fcntl` 支持 `F_GETFL` 和 `F_SETFL`。`pipe2` 支持 `O_NONBLOCK`，管道容量为 4096 字节。`lseek` 支持 `SEEK_SET`、`SEEK_CUR` 和 `SEEK_END`，对流设备返回 `-ESPIPE`。普通文件支持 `O_APPEND` 原子追加写。 [文件状态标志与非阻塞 I/O](FS.md#v32-文件状态标志与非阻塞-io) |
 | 多路复用 | `ppoll`（73） | 支持管道与 TTY 就绪、挂断及错误事件，以及 UDP 和 ICMP 数据报套接字的 `POLLIN`。支持相对超时和临时信号掩码。原始调用在传入掩码时要求第五个参数为 8 字节。 [多路复用](FS.md#v32-多路复用) |
-| IPv4 数据报 | `socket`（198）、`bind`（200）、`sendto`（206）、`recvfrom`（207） | `AF_INET`、`SOCK_DGRAM` 支持 `SOCK_NONBLOCK`，协议可用 `0`、`IPPROTO_UDP` 或 `IPPROTO_ICMP`。共享接收队列最多容纳 16 个数据报，支持 `MSG_DONTWAIT` 和接收端的 `MSG_TRUNC`。UDP 支持通配绑定和临时端口。ICMP 套接字发送 Echo Request 并接收带头部的 Echo Reply，内核设置 Echo 标识符和校验和。最后一个 fd 引用关闭时释放绑定。 |
+| IPv4 数据报 | `socket`（198）、`bind`（200）、`sendto`（206）、`recvfrom`（207） | `AF_INET`、`SOCK_DGRAM` 支持 `SOCK_NONBLOCK`，协议可用 `0`（UDP）、`IPPROTO_UDP` 或 `IPPROTO_ICMP`。每个套接字的接收队列最多容纳 16 个数据报，支持 `MSG_DONTWAIT` 和接收端的 `MSG_TRUNC`。最后一个 fd 引用关闭时释放绑定和待收数据报。 |
 | 控制台 | `ioctl`（29） | 串口 TTY 支持 `TIOCGPGRP`、`TIOCSPGRP` 和 `TIOCGWINSZ`（固定 80×24）。[串口与前台进程组](FS.md#串口按行输入与前台进程组) |
 | 进程 | `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）、`wait4`（260） | `clone` 提供 `fork` 语义，flags 为 `SIGCHLD`，栈参数为 0。`execve` 加载静态 RV64 ELF。`wait4` 支持阻塞等待和 `WNOHANG`，`rusage` 需为 `NULL`。[退出与等待](SCHED.md#v06-退出与等待) · [ELF 与初始栈](MM.md#v06-静态-elf-与初始栈) |
 | 时间 | `nanosleep`（101）、`clock_gettime`（113） | 支持相对时长的可中断睡眠和 `CLOCK_MONOTONIC`。 [单调时钟与定时等待](SCHED.md#v32-单调时钟与定时等待) |
@@ -31,6 +31,8 @@ U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7
 | 虚拟内存 | `munmap`（215）、`mmap`（222） | `mmap` 支持私有匿名映射，`munmap` 支持解除部分映射。[映射标志与 VMA 拆分](MM.md#v12-私有匿名映射与-vma-拆分) |
 
 未知调用返回 `-ENOSYS`。分发前将 `sepc` 增加 4，使返回用户态后从下一条指令继续执行。`execve` 成功时用新程序的入口、栈指针和清零后的寄存器替换旧现场，并执行 `fence.i`。
+
+IPv4 数据报使用 16 字节的 `sockaddr_in`，端口和地址采用网络字节序。UDP 支持通配绑定和 `49152–65535` 的临时端口，在 MTU 1500 下最大负载为 1472 字节，超出返回 `EMSGSIZE`。接收时短缓冲区会截断这一份数据报，传入 `MSG_TRUNC` 则返回原始长度。ICMP 套接字发送 Echo Request 并接收带头部的 Echo Reply，内核设置 Echo 标识符和校验和。 [v3.3 网络验收](ROADMAP.md#v33-发布验收)
 
 取指、读和写缺页分别转成对应的内存访问权限。若内存管理成功补页或完成写时复制，保留 `sepc` 并重试原指令。其余同步用户异常会记录 PID、异常号和地址，将异常映射成退出状态中的信号编号，然后通过 `task_exit_current()` 切走。此外，每次从系统调用、定时器抢占或已完成认领的外部中断返回 U 模式前，`riscv_trap_handler()` 都会调用 `signal_deliver_pending()` 投递未屏蔽的待处理信号。父进程可用 `wait4` 读取该状态。[内存管理](MM.md) · [退出与等待](SCHED.md)
 

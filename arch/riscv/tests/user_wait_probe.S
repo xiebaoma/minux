@@ -268,6 +268,12 @@ wait_probe_icmp:
     la      s0, .Licmp
     j       .Lrun_test
 
+    .globl wait_probe_udp_network
+wait_probe_udp_network:
+    addi    sp, sp, -16
+    la      s0, .Ludp_network
+    j       .Lrun_test
+
     .globl wait_probe_tools
 wait_probe_tools:
     addi    sp, sp, -16
@@ -1856,6 +1862,7 @@ wait_probe_fault:
 .Lproc: .asciz "/test/proc"
 .Ludp: .asciz "/test/udp"
 .Licmp: .asciz "/test/icmp"
+.Ludp_network: .asciz "/test/udp-network"
 .Lcommands: .asciz "/test/commands"
 .Lmmap: .asciz "/test/mmap"
 .Ldirs: .asciz "/test/dirs"

@@ -60,7 +60,7 @@ USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
 DISK_CHILD := $(BUILD)/$(ARCH_CHILD_SRC:.S=.elf)
 PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
 
-.PHONY: all run test test-ext2-persistence debug dump clean
+.PHONY: all run test test-network test-ext2-persistence debug dump clean
 
 ifeq ($(TEST),1)
 EXT2_FIXTURE := $(BLOCK_FIXTURE)
@@ -100,9 +100,9 @@ $(BUILD)/blkdebug.conf: Makefile
 TEST_STAGE = sh tests/run_stage.sh
 QUIET_TEST = $(if $(filter 1,$(V)),,@)
 SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net $(if $(filter 1,$(V)),,--quiet)
-GATEWAY_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_gateway.py $(if $(filter 1,$(V)),--verbose) \
-	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,) $(QEMU_NET_FLAGS) \
-	-monitor none -serial stdio -append minux.test=ipv4-gateway
+NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter 1,$(V)),--verbose) \
+	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,) \
+	-monitor none -serial stdio -append minux.test=network
 EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
 	$(if $(filter 1,$(V)),--verbose) "$(TEST_BUILD)/disk.ext2" \
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) -monitor none -serial stdio
@@ -115,8 +115,12 @@ test:
 	$(QUIET_TEST)cp $(TEST_BUILD)/disk-alt.ext2 $(TEST_BUILD)/disk-alt-run.ext2
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
 	$(SERIAL_CHECK) --disk disk-alt.ext2 --origin $(TEST_BUILD)/disk-alt.ext2 --image $(TEST_BUILD)/disk-alt-run.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt-run.ext2) $(QEMU_TEST_FLAGS)
-	$(GATEWAY_CHECK)
+	$(NETWORK_CHECK)
 	$(EXT2_PERSISTENCE_CHECK)
+
+test-network:
+	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf
+	$(NETWORK_CHECK)
 
 test-ext2-persistence:
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf $(TEST_BUILD)/disk.ext2
@@ -137,6 +141,7 @@ ROOT_DIRS := bin tmp dev disk disk/bin proc
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
 ROOT_FILES += test/cksum test/libc test/tools test/time test/poll test/proc test/ps-race test/udp test/icmp
+ROOT_FILES += test/udp-network
 ROOT_DIRS += test
 endif
 
@@ -159,7 +164,8 @@ USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
                        $(BUILD)/tests/user/cksum.o $(BUILD)/tests/user/libc.o \
                        $(BUILD)/tests/user/tools.o $(BUILD)/tests/user/time.o \
                        $(BUILD)/tests/user/poll.o $(BUILD)/tests/user/proc.o \
-                       $(BUILD)/tests/user/ps_race.o $(BUILD)/tests/user/udp.o $(BUILD)/tests/user/icmp.o
+                       $(BUILD)/tests/user/ps_race.o $(BUILD)/tests/user/udp.o $(BUILD)/tests/user/icmp.o \
+                       $(BUILD)/tests/user/udp-network.o
 LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
              $(USER_LIBDIR)/ctype.o $(USER_LIBDIR)/string.o $(USER_LIBDIR)/stdlib.o \
              $(USER_LIBDIR)/libgen.o $(USER_LIBDIR)/regex.o $(USER_LIBDIR)/malloc.o \
@@ -189,7 +195,8 @@ $(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDS
 
 $(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals \
 $(ROOTDIR)/test/libc $(ROOTDIR)/test/tools $(ROOTDIR)/test/time $(ROOTDIR)/test/poll \
-$(ROOTDIR)/test/proc $(ROOTDIR)/test/udp $(ROOTDIR)/test/icmp: $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+$(ROOTDIR)/test/proc $(ROOTDIR)/test/udp $(ROOTDIR)/test/icmp $(ROOTDIR)/test/udp-network: \
+$(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 

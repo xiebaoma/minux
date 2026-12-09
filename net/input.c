@@ -1,7 +1,9 @@
 #include <minux/errno.h>
 #include <minux/irq.h>
+#include <minux/selftest.h>
 #include <minux/skbuff.h>
 #include <minux/task.h>
+#include <minux/timer.h>
 #include "internal.h"
 
 struct net_device *net_lo, *net_eth0;
@@ -56,3 +58,14 @@ int net_start(void)
 		return -ENODEV;
 	return task_create(net_worker, NULL) ? 0 : -ENOMEM;
 }
+
+#ifdef CONFIG_SELFTEST
+bool selftest_net_queues_empty(void)
+{
+	unsigned long flags = arch_local_irq_save();
+	bool empty = !work_pending && !net_rx_ready() && arp_next_deadline() == TIMER_NO_DEADLINE;
+
+	arch_local_irq_restore(flags);
+	return empty;
+}
+#endif
