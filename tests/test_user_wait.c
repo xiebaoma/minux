@@ -33,6 +33,7 @@ extern const char wait_probe_time[];
 extern const char wait_probe_poll[];
 extern const char wait_probe_proc[];
 extern const char wait_probe_udp[];
+extern const char wait_probe_icmp[];
 extern const char wait_probe_pgrp[];
 extern const char wait_probe_signal[];
 
@@ -218,6 +219,12 @@ void test_user_udp(void)
 {
 	test_runtime_user_probe(wait_probe_udp, "/test/udp",
 				"UDP: libc ABI, datagrams, socket readiness, interruption and port lifetime");
+}
+
+void test_user_icmp(void)
+{
+	test_runtime_user_probe(wait_probe_icmp, "/test/icmp",
+				"ICMP: Echo-only datagrams, identifier isolation, readiness and fd lifetime");
 }
 
 void test_user_wait(void)

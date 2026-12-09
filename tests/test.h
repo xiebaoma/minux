@@ -42,6 +42,7 @@ void test_arp(void);
 void test_icmp_gateway(void);
 void test_udp_interrupt(void);
 void test_user_udp(void);
+void test_user_icmp(void);
 void test_mm(void);
 void test_elf(void);
 void test_memory_block(void);

@@ -1,6 +1,6 @@
 #include <minux/netdevice.h>
 
-//loopback 是把包“发给自己”，virtio_net 是把包“发给设备” 。
+//loopback 是把包“发给自己”，把包原样塞回接收队列
 static int loopback_xmit(struct net_device *dev, struct sk_buff *skb)
 {
 	return netif_rx(dev, skb);

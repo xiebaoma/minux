@@ -221,7 +221,7 @@ static void test_limits_and_errors(void)
 	REQUIRE(bind_to(receiver, &loop) == 0 && bind_to(marker, &barrier) == 0 && pipe(pipefd) == 0);
 	REQUIRE(socket(1, SOCK_DGRAM, 0) == -1 && errno == EAFNOSUPPORT);
 	REQUIRE(socket(AF_INET, SOCK_STREAM, 0) == -1 && errno == ESOCKTNOSUPPORT);
-	REQUIRE(socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP) == -1 && errno == EPROTONOSUPPORT);
+	REQUIRE(socket(AF_INET, SOCK_DGRAM, 255) == -1 && errno == EPROTONOSUPPORT);
 	REQUIRE(bind_to(pipefd[0], &loop) == -1 && errno == ENOTSOCK);
 	REQUIRE(recvfrom(-1, &byte, 1, MSG_DONTWAIT, NULL, NULL) == -1 && errno == EBADF);
 	REQUIRE(bind(sender, NULL, sizeof(loop)) == -1 && errno == EFAULT);

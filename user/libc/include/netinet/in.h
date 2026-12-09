@@ -24,7 +24,7 @@ struct sockaddr_in {
 static inline uint16_t htons(uint16_t value)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-	return __builtin_bswap16(value);
+	return (uint16_t)((value << 8) | (value >> 8));
 #else
 	return value;
 #endif
@@ -33,7 +33,9 @@ static inline uint16_t htons(uint16_t value)
 static inline uint32_t htonl(uint32_t value)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-	return __builtin_bswap32(value);
+	/* freestanding RV64IMAC 使用移位实现动态字节交换。 */
+	return (value << 24) | ((value & 0x0000ff00U) << 8) |
+	       ((value >> 8) & 0x0000ff00U) | (value >> 24);
 #else
 	return value;
 #endif

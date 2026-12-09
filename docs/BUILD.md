@@ -47,7 +47,9 @@ cat /disk/note | cksum
 | `make test` | 在 `build/test/` 下运行全量回归（`V=1` 查看完整日志；`make test-ext2-persistence` 单独运行重启验收） |
 | `make clean` | 清理 `build/` 目录（清理前请先备份需保留的 `build/disk.ext2`） |
 
-`lo` 使用 `127.0.0.1`。`make test` 运行内核 ICMP Echo 探针，分别验证回环和 QEMU 网关，并检查 ARP 待发队列的合并、唤醒和超时回收。
+`lo` 使用 `127.0.0.1`。在 Minux shell 中运行 `ping -c 1 127.0.0.1` 测回环，启用 `NET=1` 后可运行 `ping -c 2 -W 1 10.0.2.2` 测网关。`-c` 指定发包次数，省略时持续发送，按 Ctrl-C 返回 shell。`-W` 指定每包等待秒数，默认 1 秒。命令接受数字 IPv4 地址，以单调时钟计算 RTT。有限次数运行全部收到应答时返回 0，有超时返回 1，参数或系统错误返回 2。
+
+`make test` 检查内核 ICMP Echo、ARP 待发队列，以及 shell 中的 `ping` 收发、超时和 Ctrl-C。
 
 ## Windows x64 原生启动
 

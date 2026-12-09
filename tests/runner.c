@@ -193,15 +193,13 @@ void run_network_selftests(void)
 	} else {
 		run_suite("UDP interrupt", test_udp_interrupt);
 		run_suite("user UDP", test_user_udp);
+		run_suite("user ICMP", test_user_icmp);
 	}
 	test_puts("==== ");
 	test_putu(all_total - all_failures);
 	test_puts("/");
 	test_putu(all_total);
 	test_puts(all_failures ? " passed, FAILED ====\n" : " passed, all OK ====\n");
-	if (test_net_gateway)
-		machine_power_off();
-
 	/* 串口集成测试依赖 exec 和 exit 的进程跟踪日志。 */
 	console_loglevel = CONSOLE_LOGLEVEL_ALL;
 }
