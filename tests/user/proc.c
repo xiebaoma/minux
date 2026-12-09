@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,7 +153,56 @@ static void test_readonly(void)
 	REQUIRE(mkdir("/proc/new", 0755) == -1 && errno == EROFS);
 	REQUIRE(unlink("/proc/uptime") == -1 && errno == EROFS);
 	REQUIRE(rename("/proc/meminfo", "/proc/other") == -1 && errno == EROFS);
+	REQUIRE(stat("/proc/00", &st) == -1 && errno == ENOENT);
+	REQUIRE(stat("/proc/01", &st) == -1 && errno == ENOENT);
 	REQUIRE(stat("/proc/2147483648", &st) == -1 && errno == ENOENT);
+}
+
+static void test_kernel_tasks(void)
+{
+	char stat_buf[TEXT_SIZE], path[40];
+	DIR *dir = opendir("/proc");
+	struct dirent *ent;
+	int saw_idle = 0, saw_kworker = 0, prev_pid = -1;
+
+	REQUIRE(has_entry("/proc", "0", DT_DIR) && has_entry("/proc/0", "stat", DT_REG));
+	read_path("/proc/0/stat", stat_buf);
+	REQUIRE(!strcmp(stat_buf, "0 (idle) R 0 0\n"));
+
+	REQUIRE(dir != NULL);
+	for (;;) {
+		char *end;
+		long id;
+
+		errno = 0;
+		ent = readdir(dir);
+		if (!ent)
+			break;
+		if (ent->d_type != DT_DIR || ent->d_name[0] < '0' || ent->d_name[0] > '9')
+			continue;
+		id = strtol(ent->d_name, &end, 10);
+		REQUIRE(*end == '\0' && id > prev_pid);
+		prev_pid = (int)id;
+		if (id == 0) {
+			saw_idle = 1;
+			continue;
+		}
+		snprintf(path, sizeof(path), "/proc/%ld/stat", id);
+		read_path(path, stat_buf);
+		char expected[64];
+		snprintf(expected, sizeof(expected), "%ld (kworker) D 0 0\n", id);
+		if (!strcmp(stat_buf, expected)) {
+			pid_t kpid = (pid_t)id;
+
+			saw_kworker = 1;
+			REQUIRE(kill(kpid, 0) == -1 && errno == ESRCH);
+			REQUIRE(kill(kpid, SIGKILL) == -1 && errno == ESRCH);
+			REQUIRE(getpgid(kpid) == -1 && errno == ESRCH);
+			REQUIRE(setpgid(kpid, kpid) == -1 && errno == ESRCH);
+		}
+	}
+	REQUIRE(errno == 0 && closedir(dir) == 0);
+	REQUIRE(saw_idle && saw_kworker);
 }
 
 static char stat_state(const char *buf, pid_t pid)
@@ -221,6 +271,7 @@ int main(void)
 	test_meminfo();
 	test_uptime();
 	test_readonly();
+	test_kernel_tasks();
 	test_child(1);
 	/* 回收后不重查 PID 路径，交给内核资源基线检查缓存是否主动摘除。 */
 	test_child(0);

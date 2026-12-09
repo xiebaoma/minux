@@ -34,11 +34,11 @@ struct task_info {
 struct task_struct {
 	char comm[TASK_COMM_LEN];
 	enum task_state state;
-	int pid; 								/* 用户任务的进程号，内核线程使用 0。 */
-	int pgid;								/* 用户任务的进程组号，内核线程使用 0。 */
+	int pid; 								/* 任务号：启动/idle 任务为 0，其余内核与用户任务为递增正整数。 */
+	int pgid;								/* 用户任务的进程组号（>0），内核任务使用 0。 */
 	bool did_exec;							/* 自 fork 后是否已成功执行 execve。 */
 	struct list_head run_list; 				/* 就绪队列和等待队列共用此节点。 */
-	struct list_head task_node;				/* 全局用户任务链表节点，直至描述符释放。 */
+	struct list_head task_node;				/* 全局任务链表节点，按 PID 递增，直至描述符释放。 */
 	struct arch_thread_context *context; 	/* 架构保存在内核栈上的切换现场。 */
 	struct page *stack_page;				//指向内核栈分配块的首个页描述符。Minux 为每个新线程分配 4 个连续页，共 16 KiB。创建时用 page_address() 从描述符取得栈底地址，销毁时用它把整块页还给 buddy 分配器。
 	void (*entry)(void *);					//线程入口函数指针。指向一个接收 void * 参数、返回类型为 void 的函数。
@@ -74,6 +74,7 @@ void task_for_each_pid(int first, bool (*visit)(int pid, void *arg), void *arg);
  * 例如在同一个关中断区间内创建任务并操作其初始状态。
  */
 struct task_struct *task_create(void (*entry)(void *), void *arg);
+struct task_struct *task_create_named(const char *name, void (*entry)(void *), void *arg);
 /*
  * 从已映射的入口和符合用户 ABI 的栈指针启动用户任务。
  * 成功后任务接管独占的 mm，失败时 mm 仍归调用者。返回值同样是借用指针。
