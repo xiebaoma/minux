@@ -4,6 +4,7 @@
 #include <minux/mm.h>
 #include <minux/paging.h>
 #include <minux/signal.h>
+#include <minux/string.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
 #include <minux/timer.h>
@@ -30,7 +31,9 @@ static struct task_struct *dead_task;
 void task_init(void)
 {
 	boot_task.state = TASK_RUNNING;
+	memcpy(boot_task.comm, "idle", sizeof("idle"));
 	init_task_lists(&boot_task);
+	list_add_tail(&boot_task.task_node, &all_tasks);
 	current_task = &boot_task;
 }
 

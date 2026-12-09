@@ -846,7 +846,7 @@ static bool read_group_stats(const struct ext2_fs *fs, u16 *free_blocks,
 
 static bool inode_is_zeroed(struct ext2_fs *fs, u32 ino)
 {
-	u8 raw[256];
+	u8 raw[BLK_SECTOR_SIZE];
 	u64 desc_sector = (u64)(fs->first_block + 1) * TEST_BLOCK_SIZE / BLK_SECTOR_SIZE;
 	u8 desc[BLK_SECTOR_SIZE];
 
