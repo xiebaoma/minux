@@ -42,18 +42,48 @@ cat /disk/note | cksum
 | `make` / `make all` | 编译内核 `build/minux.elf` 并生成默认数据盘 `build/disk.ext2` |
 | `make run` | 构建并在 QEMU 中启动（`DISK=/path/to/data.ext2` 挂载已有镜像；`DISK=` 无盘使用内存文件系统启动） |
 | `make run NET=1` | 启用 QEMU 用户网络，`eth0` 使用静态地址 `10.0.2.15/24` 和网关 `10.0.2.2` |
-| `make debug` | 启动 QEMU 并暂停（`-s -S`），等待 GDB 连接 `localhost:1234` |
+| `make run NET=1 PCAP=build/eth0.pcap` | 启用 QEMU 用户网络并将 `eth0` 原始以太网帧写入指定 `pcap` 文件（仅传 `PCAP=...` 也会自动启用网络） |
+| `make debug` | 启动 QEMU 并暂停（`-s -S`），等待 GDB 连接 `localhost:1234`（同样支持 `NET=1` 与 `PCAP=...`） |
 | `make dump` | 将内核反汇编输出到 `build/minux.asm` |
 | `make test` | 在 `build/test/` 下运行双盘、串口、QEMU 用户网络和 ext2 重启回归，`V=1` 查看完整日志 |
-| `make test-network` | 单独运行 QEMU 用户网络验收 |
+| `make test-network` | 单独运行 QEMU 用户网络验收（传入 `PCAP=build/test/network.pcap` 可保留本次 `eth0` 抓包） |
 | `make test-ext2-persistence` | 单独运行 ext2 写入及重启验收 |
 | `make clean` | 清理 `build/` 目录（清理前请先备份需保留的 `build/disk.ext2`） |
 
 `lo` 使用 `127.0.0.1`。在 Minux shell 中运行 `ping -c 1 127.0.0.1` 测回环，启用 `NET=1` 后可运行 `ping -c 2 -W 1 10.0.2.2` 测网关。`-c` 指定发包次数，省略时持续发送，按 Ctrl-C 返回 shell。`-W` 指定每包等待秒数，默认 1 秒。命令接受数字 IPv4 地址，以单调时钟计算 RTT。有限次数运行全部收到应答时返回 0，有超时返回 1，参数或系统错误返回 2。
 
-`make test-network` 检查内核 ICMP Echo、shell 中 `ping` 的收发、超时和 Ctrl-C，以及 UDP 双向收发和内存回收。宿主机脚本在 `127.0.0.1` 动态分配 UDP 端口，客体向网关地址 `10.0.2.2` 发起一组往返，宿主机经 `hostfwd=udp` 向客体 `10.0.2.15` 发起另一组往返。两条路径逐字节核对 17 字节和 1472 字节的负载。
+`make test-network` 检查内核 ICMP Echo、shell 中 `ping` 的收发、超时和 Ctrl-C，以及 UDP 双向收发、内存回收和 `eth0` `pcap` 抓包。宿主机脚本在 `127.0.0.1` 动态分配 UDP 端口，客体向网关地址 `10.0.2.2` 发起一组往返，宿主机经 `hostfwd=udp` 向客体 `10.0.2.15` 发起另一组往返。两条路径逐字节核对 17 字节和 1472 字节的负载。收发路径说明与冷启动抓包复现步骤见 [网络子系统与收发路径](NET.md)。
 
 发布验收可使用空的 `ARCH_BUILD_DIR`。例如，`make test all ARCH_BUILD_DIR=build/release-check V=1` 在单独目录构建自测和正式镜像，磁盘回归使用测试镜像副本。 [v3.3 验收记录](ROADMAP.md#v33-发布验收)
+
+### 在 CLion 中调试内核
+
+以 Makefile 项目打开仓库。在工具栏选中 **Minux QEMU (Debug Server)**，点 **Run**。也可以在项目终端运行 `make -f tools/clion-debug.mk debug`。QEMU 会暂停并在 `127.0.0.1:1234` 等待连接，串口输出和 Minux shell 都在启动它的终端里。
+
+在 `init/main.c` 的 `start_kernel()` 内打断点，选中 **Minux Kernel Debug**。在 CLion 2026.3 的工具栏上选择 **Minux RISC-V GDB**，再点 **Debug**。连接刚建立时，CPU 可能停在固件入口，点 **Resume** 可运行到内核断点。结束后在 QEMU 终端按 Ctrl-A 再按 `x` 退出。
+
+调试配置读取用 `-g -Og` 构建的 `build/debug/minux.elf`，默认挂载 `build/debug/disk.ext2`。
+
+调试 ICMP 时，可以在 `net/icmp.c` 的 `ping_send()` 中对 `set_checksum(icmp, len)` 这一行打断点，然后在 Minux shell 执行 `ping -c 1 127.0.0.1`。停住后可在 **Threads & Variables** 里查看调用栈和 `icmp`、`len` 等变量。
+
+#### 调试用户态程序
+
+在宿主机的项目目录生成目标程序的调试 ELF。例如，`make -f tools/clion-debug.mk user-symbols PROGRAM=cat` 生成 `build/debug/symbols/bin/cat`。省略 `PROGRAM` 会为所有自带命令生成符号，也会生成 `/init` 对应的 `build/debug/symbols/init.elf` 和 `/disk/bin/child` 对应的 `build/debug/symbols/child.elf`。符号文件须来自当前 QEMU 启动镜像所用的同一套构建产物。
+
+等 Minux 显示 `minux$`，暂停 CPU，在 CLion 的 **Debug → GDB** 标签页运行 `add-symbol-file /项目绝对路径/build/debug/symbols/bin/cat`，并在 `user/cat.c` 中打断点。恢复运行后，在 Minux shell 执行 `cat /proc/uptime`。每个新的 GDB 会话都要重新加载目标程序的符号。切换程序前，禁用上一程序的断点，并用 `remove-symbol-file` 加上符号文件的绝对路径卸载它。
+
+各用户程序复用同一段虚拟地址。要避免其他进程误触发断点，可先禁用用户态断点，用下面的 GDB 命令在 `cat` 的页表生效后停住。设置断点后恢复运行，再从 Minux shell 启动 `cat`。
+
+```gdb
+tbreak kernel/exec.c:208 if $_streq('kernel/sched.c'::current_task->comm, "cat")
+```
+
+停住后加载 `cat` 的符号，用 `satp` 寄存器的值将源码断点限制到该次启动的地址空间，再恢复运行。
+
+```gdb
+set $program_satp = $satp
+tbreak user/cat.c:main if $satp == $program_satp
+```
 
 ## Windows x64 原生启动
 

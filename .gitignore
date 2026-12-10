@@ -2,4 +2,5 @@ build/
 *.dtb
 *.dts
 .DS_Store
-.idea/
+.idea/*
+!.idea/debug-profiles.json

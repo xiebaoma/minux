@@ -26,9 +26,11 @@ WRITE_SECTOR = 29
 WRITE_COUNT = 2
 NET_MAC = bytes.fromhex("52 54 00 12 34 56")
 NET_PEER_MAC = bytes.fromhex("02 00 00 00 00 01")
+NET_GATEWAY_MAC = bytes.fromhex("02 00 00 00 00 02")
 GUEST_IP = bytes((10, 0, 2, 15))
 PEER_IP = bytes((10, 0, 2, 99))
 GATEWAY_IP = bytes((10, 0, 2, 2))
+OFFLINK_IP = bytes((203, 0, 113, 7))
 
 
 def fixture_sector(sector):
@@ -183,6 +185,21 @@ def exchange_arp(net, reply):
     # Leave the gateway request unanswered to exercise the guest's timed cleanup.
 
 
+def exchange_arp_retry(net, reply, deadline):
+    net.settimeout(max(0.01, min(3, deadline - time.monotonic())))
+    if read_net_frame(reply) != arp_frame(NET_MAC, GUEST_IP, None, GATEWAY_IP):
+        raise RuntimeError("expected a fresh ARP request after gateway expiry")
+    send_net_frames(net, [arp_frame(NET_GATEWAY_MAC, GATEWAY_IP, NET_MAC, GUEST_IP)])
+    for seq in (2, 3, 4):
+        frame = read_net_frame(reply)
+        header = frame[14:34]
+        if (frame[:14] != NET_GATEWAY_MAC + NET_MAC + b"\x08\x00" or len(header) != 20 or
+                internet_checksum(header) or
+                header[0] != 0x45 or header[2:4] != b"\x00\x15" or header[9] != 253 or
+                header[12:] != GUEST_IP + OFFLINK_IP or frame[34:] != bytes([seq]) + bytes(25)):
+            raise RuntimeError(f"gateway ARP retry did not send expected IPv4 frame {seq}")
+
+
 def run(args, net=None, peer=None, reply=None):
     expected = str(args.expected_status).encode()
     pattern_cksum = host_cksum(probe_pattern())
@@ -270,6 +287,10 @@ def run(args, net=None, peer=None, reply=None):
             runtime = wait_for(b"arp test: queued\r\n", runtime)
             stage = "ARP and IPv4/ICMP frame exchange"
             exchange_arp(net, reply)
+            stage = "boot and kernel selftests"
+            runtime = wait_for(b"arp test: retry queued\r\n", runtime)
+            stage = "ARP timeout re-resolution frame exchange"
+            exchange_arp_retry(net, reply, deadline)
             print("[       OK ] ARP and IPv4/ICMP host frame exchange", flush=True)
             stage = "boot and kernel selftests"
         ready = wait_for(b": start /init\r\n", runtime)
