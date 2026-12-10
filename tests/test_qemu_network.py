@@ -1,11 +1,11 @@
 """Check ICMP and both UDP directions through QEMU user networking."""
 
 import argparse
-from contextlib import nullcontext
 import os
 from pathlib import Path
 import re
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -23,6 +23,8 @@ GUEST_PORT = 42001
 UDP_LENGTHS = (17, 1472)
 INBOUND_SEED = 0x31
 OUTBOUND_SEED = 0xa7
+LOOP_PORT = 42002
+UDPCAT_LENGTHS = (0, *UDP_LENGTHS)
 
 
 def udp_payload(size, seed, listener_port):
@@ -61,31 +63,163 @@ def exchange_udp(client, listener, forward, deadline):
         listener.sendto(payload, peer)
 
 
-def test_session(qemu, client, listener, forward, verbose):
-    deadline = time.monotonic() + 15
-    output = bytearray()
+class Console:
+    def __init__(self, qemu, verbose):
+        self.qemu = qemu
+        self.verbose = verbose
+        self.deadline = time.monotonic() + 15
+        self.output = bytearray()
 
-    def read_chunk(waiting_for="QEMU shutdown"):
-        left = deadline - time.monotonic()
-        if left <= 0 or not select.select([qemu.stdout], [], [], left)[0]:
+    def read_chunk(self, waiting_for="QEMU shutdown"):
+        left = self.deadline - time.monotonic()
+        if left <= 0 or not select.select([self.qemu.stdout], [], [], left)[0]:
             raise RuntimeError(f"timed out waiting for {waiting_for}")
-        chunk = os.read(qemu.stdout.fileno(), 4096)
-        output.extend(chunk)
-        if verbose and chunk:
+        chunk = os.read(self.qemu.stdout.fileno(), 4096)
+        self.output.extend(chunk)
+        if self.verbose and chunk:
             sys.stdout.buffer.write(chunk)
             sys.stdout.buffer.flush()
         return chunk
 
-    def wait_for(pattern, start=0):
+    def wait_for(self, pattern, start=0):
         regex = re.compile(pattern)
-        while not (match := regex.search(output, start)):
-            if not read_chunk(repr(pattern)):
+        while not (match := regex.search(self.output, start)):
+            if not self.read_chunk(repr(pattern)):
                 raise RuntimeError(f"QEMU exited before {pattern!r}")
         return match
 
-    def send(data):
-        qemu.stdin.write(data)
-        qemu.stdin.flush()
+    def send(self, data):
+        self.qemu.stdin.write(data)
+        self.qemu.stdin.flush()
+
+    def command(self, command, start):
+        self.send(command + b"\n")
+        prompt = self.wait_for(PROMPT, start)
+        return bytes(self.output[start:prompt.start()]), prompt.end()
+
+
+def run_qemu(command, verbose, test):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as qemu:
+        console = Console(qemu, verbose)
+        try:
+            test(console)
+            console.send(b"\x04")
+            while console.read_chunk():
+                pass
+            if qemu.wait(timeout=max(0.1, console.deadline - time.monotonic())):
+                raise RuntimeError("QEMU returned a nonzero status")
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            if not verbose:
+                sys.stderr.buffer.write(console.output[-6000:])
+            raise
+        finally:
+            if qemu.poll() is None:
+                qemu.terminate()
+                try:
+                    qemu.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    qemu.kill()
+                    qemu.wait()
+
+
+def udpcat_payload(size):
+    return bytes((INBOUND_SEED + i * 17) & 255 for i in range(size))
+
+
+def udpcat_path(size):
+    return f"/disk/udp-{size}".encode()
+
+
+def checksum(data):
+    result = subprocess.run(["cksum"], input=data, capture_output=True, timeout=3, check=True)
+    return b" ".join(result.stdout.split())
+
+
+def require_exits(output, commands, status=0):
+    pids = re.findall(rb"user task (\d+): exec /bin/(\w+)\r\n", output)
+    if sorted(name for _, name in pids) != sorted(commands):
+        raise RuntimeError(f"unexpected shell processes: {pids!r}")
+    for pid, name in pids:
+        if b"user task %s: exit %d\r\n" % (pid, status) not in output:
+            raise RuntimeError(f"{name!r} did not exit with status {status}")
+
+
+def check_udpcat(console, client, listener, forward, prompt):
+    receive = f"udpcat -l {GUEST} {GUEST_PORT}".encode()
+    loop_send = f"udpcat 127.0.0.1 {LOOP_PORT}".encode()
+    loop_receive = f"udpcat -l -W 3 127.0.0.1 {LOOP_PORT}".encode()
+    send_to_host = f"udpcat 10.0.2.2 {listener.getsockname()[1]}".encode()
+    exec_udp = rb"user task (\d+): exec /bin/udpcat\r\n"
+
+    console.send(receive + b"\n")
+    waiting = console.wait_for(exec_udp, prompt)
+    # The exec trace precedes the bind and ppoll calls. Give the guest a few ticks.
+    time.sleep(0.05)
+    console.send(b"\x03")
+    killed = console.wait_for(rb"user task " + waiting[1] + rb": signal 2\r\n", waiting.end())
+    prompt = console.wait_for(PROMPT, killed.end()).end()
+
+    for size in UDPCAT_LENGTHS:
+        payload, path = udpcat_payload(size), udpcat_path(size)
+        pipeline = b" | ".join((receive, loop_send, loop_receive, b"tee " + path, b"cksum"))
+        console.send(pipeline + b"\n")
+        started = prompt
+        for _ in range(3):
+            started = console.wait_for(exec_udp, started).end()
+        time.sleep(0.05)
+        client.sendto(payload, forward)
+        done = console.wait_for(PROMPT, started)
+        output = bytes(console.output[prompt:done.start()])
+        require_exits(output, (b"udpcat", b"udpcat", b"udpcat", b"tee", b"cksum"))
+        if b"\r\n" + checksum(payload) + b"\r\n" not in output:
+            raise RuntimeError(f"udpcat pipeline checksum mismatch for {size} bytes")
+
+        output, prompt = console.command(send_to_host + b" < " + path, done.end())
+        require_exits(output, (b"udpcat",))
+        receive_udp(listener, payload, "udpcat guest-initiated UDP", console.deadline)
+
+    output, prompt = console.command(b"cp " + udpcat_path(1472) + b" /tmp/oversize", prompt)
+    require_exits(output, (b"cp",))
+    output, prompt = console.command(b"echo >> /tmp/oversize", prompt)
+    require_exits(output, (b"echo",))
+    output, prompt = console.command(send_to_host + b" < /tmp/oversize", prompt)
+    require_exits(output, (b"udpcat",), 2)
+    if b"udpcat: input exceeds 1472 bytes\r\n" not in output or select.select([listener], [], [], 0.05)[0]:
+        raise RuntimeError("udpcat did not reject oversized stdin without sending a datagram")
+
+    started = time.monotonic()
+    output, prompt = console.command(b"udpcat -l -W 1 127.0.0.1 42002", prompt)
+    require_exits(output, (b"udpcat",), 1)
+    if b"udpcat: receive timed out\r\n" not in output or time.monotonic() - started < 0.85:
+        raise RuntimeError("udpcat did not honor its one-second receive timeout")
+
+    for args in (b"localhost 42002", b"127.0.0.256 42002", b"127.0.0.1 0",
+                 b"127.0.0.1 65536", b"-W 1 127.0.0.1 42002", b"-l -W 0 127.0.0.1 42002"):
+        output, prompt = console.command(b"udpcat " + args, prompt)
+        require_exits(output, (b"udpcat",), 2)
+        if b"usage: udpcat" not in output:
+            raise RuntimeError(f"udpcat did not diagnose invalid arguments {args!r}")
+
+
+def check_udpcat_disk(console):
+    prompt = console.wait_for(PROMPT).end()
+    for size in UDPCAT_LENGTHS:
+        path, payload = udpcat_path(size), udpcat_payload(size)
+        output, prompt = console.command(b"cat " + path, prompt)
+        cat = re.search(rb"user task (\d+): exec /bin/cat\r\n", output)
+        # OpenSBI inserts CR before LF when writing the serial console.
+        serial_payload = payload.replace(b"\n", b"\r\n")
+        if not cat or output[cat.end():] != serial_payload + b"user task " + cat[1] + b": exit 0\r\n":
+            raise RuntimeError(f"rebooted udpcat file byte mismatch for {size} bytes")
+        output, prompt = console.command(b"cksum " + path, prompt)
+        require_exits(output, (b"cksum",))
+        if b"\r\n" + checksum(payload) + b" " + path + b"\r\n" not in output:
+            raise RuntimeError(f"rebooted udpcat cksum mismatch for {size} bytes")
+
+
+def test_session(console, client, listener, forward):
+    send, wait_for = console.send, console.wait_for
 
     def start_ping(arguments, start):
         send(b"ping " + arguments + b"\n")
@@ -94,57 +228,47 @@ def test_session(qemu, client, listener, forward, verbose):
     def wait_exit(proc, status, start):
         return wait_for(rb"user task " + proc[1] + rb": exit " + status + rb"\r\n", start).end()
 
-    try:
-        kernel = wait_for(rb"\[       OK \] ICMP gateway \(\d+/\d+\)\r\n")
-        ready = wait_for(rb"UDP network ready\r\n", kernel.end())
-        exchange_udp(client, listener, forward, deadline)
-        udp = wait_for(rb"\[       OK \] UDP user network \(\d+/\d+\)\r\n", ready.end())
-        summary = wait_for(rb"==== (\d+)/(\d+) passed, all OK ====", udp.end())
-        if summary[1] != summary[2]:
-            raise RuntimeError("kernel selftest count mismatch")
-        prompt = wait_for(PROMPT, summary.end()).end()
+    kernel = wait_for(rb"\[       OK \] ICMP gateway \(\d+/\d+\)\r\n")
+    ready = wait_for(rb"UDP network ready\r\n", kernel.end())
+    exchange_udp(client, listener, forward, console.deadline)
+    udp = wait_for(rb"\[       OK \] UDP user network \(\d+/\d+\)\r\n", ready.end())
+    summary = wait_for(rb"==== (\d+)/(\d+) passed, all OK ====", udp.end())
+    if summary[1] != summary[2]:
+        raise RuntimeError("kernel selftest count mismatch")
+    prompt = wait_for(PROMPT, summary.end()).end()
 
-        loop = start_ping(b"-c 1 127.0.0.1", prompt)
-        got = wait_for(rb"bytes from 127\.0\.0\.1: icmp_seq=1 time=\d+\.\d{3} ms\r\n", loop.end())
-        totals = wait_for(rb"1 packets transmitted, 1 received\r\n", got.end())
-        prompt = wait_for(PROMPT, wait_exit(loop, b"0", totals.end())).end()
+    loop = start_ping(b"-c 1 127.0.0.1", prompt)
+    got = wait_for(rb"bytes from 127\.0\.0\.1: icmp_seq=1 time=\d+\.\d{3} ms\r\n", loop.end())
+    totals = wait_for(rb"1 packets transmitted, 1 received\r\n", got.end())
+    prompt = wait_for(PROMPT, wait_exit(loop, b"0", totals.end())).end()
 
-        gateway = start_ping(b"-c2 -W1 10.0.2.2", prompt)
-        first = wait_for(rb"bytes from 10\.0\.2\.2: icmp_seq=1 time=\d+\.\d{3} ms\r\n", gateway.end())
-        second = wait_for(rb"bytes from 10\.0\.2\.2: icmp_seq=2 time=\d+\.\d{3} ms\r\n", first.end())
-        totals = wait_for(rb"2 packets transmitted, 2 received\r\n", second.end())
-        prompt = wait_for(PROMPT, wait_exit(gateway, b"0", totals.end())).end()
+    gateway = start_ping(b"-c2 -W1 10.0.2.2", prompt)
+    first = wait_for(rb"bytes from 10\.0\.2\.2: icmp_seq=1 time=\d+\.\d{3} ms\r\n", gateway.end())
+    second = wait_for(rb"bytes from 10\.0\.2\.2: icmp_seq=2 time=\d+\.\d{3} ms\r\n", first.end())
+    totals = wait_for(rb"2 packets transmitted, 2 received\r\n", second.end())
+    prompt = wait_for(PROMPT, wait_exit(gateway, b"0", totals.end())).end()
 
-        started = time.monotonic()
-        silent = start_ping(b"-c 1 -W 1 10.0.2.99", prompt)
-        expired = wait_for(rb"Request timeout for icmp_seq=1\r\n", silent.end())
-        if time.monotonic() - started < 0.85:
-            raise RuntimeError("ping timed out before its one-second wait")
-        totals = wait_for(rb"1 packets transmitted, 0 received\r\n", expired.end())
-        prompt = wait_for(PROMPT, wait_exit(silent, b"1", totals.end())).end()
+    started = time.monotonic()
+    silent = start_ping(b"-c 1 -W 1 10.0.2.99", prompt)
+    expired = wait_for(rb"Request timeout for icmp_seq=1\r\n", silent.end())
+    if time.monotonic() - started < 0.85:
+        raise RuntimeError("ping timed out before its one-second wait")
+    totals = wait_for(rb"1 packets transmitted, 0 received\r\n", expired.end())
+    prompt = wait_for(PROMPT, wait_exit(silent, b"1", totals.end())).end()
 
-        invalid = start_ping(b"127.0.0.256", prompt)
-        usage = wait_for(rb"usage: ping", invalid.end())
-        prompt = wait_for(PROMPT, wait_exit(invalid, b"2", usage.end())).end()
+    invalid = start_ping(b"127.0.0.256", prompt)
+    usage = wait_for(rb"usage: ping", invalid.end())
+    prompt = wait_for(PROMPT, wait_exit(invalid, b"2", usage.end())).end()
 
-        continuous = start_ping(b"10.0.2.2", prompt)
-        got = wait_for(rb"bytes from 10\.0\.2\.2: icmp_seq=1 time=\d+\.\d{3} ms\r\n", continuous.end())
-        send(b"\x03")
-        killed = wait_for(rb"user task " + continuous[1] + rb": signal 2\r\n", got.end())
-        prompt = wait_for(PROMPT, killed.end()).end()
-        send(b"echo after-ping\n")
-        echoed = wait_for(rb"\r\nafter-ping\r\n", prompt)
-        wait_for(PROMPT, echoed.end())
-
-        send(b"\x04")
-        while read_chunk():
-            pass
-        if qemu.wait(timeout=max(0.1, deadline - time.monotonic())):
-            raise RuntimeError("QEMU returned a nonzero status")
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
-        if not verbose:
-            sys.stderr.buffer.write(output[-6000:])
-        raise
+    continuous = start_ping(b"10.0.2.2", prompt)
+    got = wait_for(rb"bytes from 10\.0\.2\.2: icmp_seq=1 time=\d+\.\d{3} ms\r\n", continuous.end())
+    send(b"\x03")
+    killed = wait_for(rb"user task " + continuous[1] + rb": signal 2\r\n", got.end())
+    prompt = wait_for(PROMPT, killed.end()).end()
+    send(b"echo after-ping\n")
+    echoed = wait_for(rb"\r\nafter-ping\r\n", prompt)
+    prompt = wait_for(PROMPT, echoed.end()).end()
+    check_udpcat(console, client, listener, forward, prompt)
 
 
 def read_pcap_frames(path):
@@ -228,50 +352,46 @@ def verify_pcap(path, listener_port):
         raise RuntimeError("pcap missing gateway ARP request/reply")
     if not (icmp_req and icmp_reply):
         raise RuntimeError("pcap missing gateway ICMP Echo request/reply")
-    if udp_in != expected_sizes or udp_in_reply != expected_sizes:
+    if udp_in != set(UDPCAT_LENGTHS) or udp_in_reply != expected_sizes:
         raise RuntimeError(f"pcap missing hostfwd UDP lengths: in={sorted(udp_in)}, reply={sorted(udp_in_reply)}")
-    if udp_out != expected_sizes or udp_out_reply != expected_sizes:
+    if udp_out != set(UDPCAT_LENGTHS) or udp_out_reply != expected_sizes:
         raise RuntimeError(f"pcap missing guest-initiated UDP lengths: out={sorted(udp_out)}, reply={sorted(udp_out_reply)}")
 
 
 def main(args):
     print("[ QEMU user network ]", flush=True)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
+    with tempfile.TemporaryDirectory(prefix="minux-network-") as tmpdir, \
+         socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        image = Path(tmpdir) / "disk.ext2"
+        shutil.copyfile(args.disk, image)
+        drive = str(image).replace(",", ",,")
+        pcap_path = Path(args.pcap) if args.pcap else Path(tmpdir) / "eth0.pcap"
+        pcap_path.parent.mkdir(parents=True, exist_ok=True)
+        pcap_arg = str(pcap_path).replace(",", ",,")
         client.bind((HOST, 0))
         listener.bind((HOST, 0))
         listener_port = listener.getsockname()[1]
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
             reserved.bind((HOST, 0))
             forward = reserved.getsockname()
-        pcap_ctx = nullcontext(None) if args.pcap else tempfile.TemporaryDirectory(prefix="minux-pcap-")
-        with pcap_ctx as tmpdir:
-            pcap_path = Path(args.pcap) if args.pcap else Path(tmpdir) / "eth0.pcap"
-            pcap_path.parent.mkdir(parents=True, exist_ok=True)
-            pcap_arg = str(pcap_path).replace(",", ",,")
-            # The forward is bound by QEMU, so release its temporary port just before launch.
-            command = args.qemu + [
-                "-netdev", f"user,id=test-net,ipv6=off,hostfwd=udp:{HOST}:{forward[1]}-{GUEST}:{GUEST_PORT}",
-                "-device", "virtio-net-device,netdev=test-net",
-                "-object", f"filter-dump,id=test-pcap,netdev=test-net,file={pcap_arg}",
-            ]
-            qemu = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT)
-            try:
-                test_session(qemu, client, listener, forward, args.verbose)
-            finally:
-                if qemu.poll() is None:
-                    qemu.terminate()
-                    try:
-                        qemu.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        qemu.kill()
-                        qemu.wait()
-            verify_pcap(pcap_path, listener_port)
+        # The forward is bound by QEMU, so release its temporary port just before launch.
+        command = [arg.replace("{image}", drive) for arg in args.qemu] + [
+            "-append", "minux.test=network",
+            "-netdev", f"user,id=test-net,ipv6=off,hostfwd=udp:{HOST}:{forward[1]}-{GUEST}:{GUEST_PORT}",
+            "-device", "virtio-net-device,netdev=test-net",
+            "-object", f"filter-dump,id=test-pcap,netdev=test-net,file={pcap_arg}",
+        ]
+        run_qemu(command, args.verbose, lambda console: test_session(console, client, listener, forward))
+        verify_pcap(pcap_path, listener_port)
+        reboot = [arg.replace("{image}", drive + ",readonly=on") for arg in args.qemu]
+        run_qemu(reboot + ["-append", "minux.test=ext2-shell"], args.verbose, check_udpcat_disk)
     print("[       OK ] ICMP Echo Reply from the QEMU gateway (10.0.2.2)")
     print("[       OK ] UDP guest-initiated and hostfwd round trips (17 and 1472 bytes each)")
     print("[       OK ] UDP queues drained and page frames and slab objects restored")
     print("[       OK ] shell ping (loopback, gateway, count, RTT, timeout and Ctrl-C)")
+    print("[       OK ] shell udpcat (loopback and host UDP, 0/17/1472 bytes, oversize, timeout and Ctrl-C rebind)")
+    print("[       OK ] udpcat | tee | cksum (file bytes and cksum match after read-only reboot)")
     print("[       OK ] eth0 pcap capture recorded ARP, ICMP and UDP frames")
 
 
@@ -279,11 +399,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--pcap", help="save QEMU eth0 capture to this pcap path")
+    parser.add_argument("--disk", type=Path, required=True, help="unmodified ext2 template")
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if not args.qemu:
-        parser.error("missing QEMU command")
+    if not any(arg.endswith("file={image}") for arg in args.qemu):
+        parser.error("the QEMU boot drive must use file={image}")
     try:
         main(args)
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"[  FAILED  ] QEMU user network: {exc}") from exc

@@ -246,6 +246,7 @@ make test-network PCAP=build/test/network.pcap
 1. 内核 `ICMP gateway` 向 `10.0.2.2` 发送 Echo Request（冷启动首次触发对网关的 ARP 解析）。
 2. `/test/udp-network` 绑定 `10.0.2.15:42001`，接收宿主机经 QEMU `hostfwd=udp` 发来的 17B / 1472B UDP 数据报并原样回发；随后客体使用临时端口向宿主机监听端口（经 `10.0.2.2`）主动发起 17B / 1472B 往返。
 3. 进入 shell 执行 `ping -c 1 127.0.0.1`、`ping -c2 -W1 10.0.2.2`、`ping -c 1 -W 1 10.0.2.99`（无应答，触发同网段 ARP 广播与超时）以及 Ctrl-C 中断的连续 `ping`。
+4. 通过 shell 的 `udpcat` 把宿主机发来的 0、17 和 1472 字节 UDP 负载接到回环，再经 `tee` 写入临时磁盘并传给 `cksum`。客体将文件读回并发往宿主机，脚本逐字节对比。随后以只读方式重启同一镜像，在 shell 核对文件字节和校验值。另测接收超时、Ctrl-C 后端口重绑以及超长输入拒绝。 [交互式 `udpcat` 用法](BUILD.md#用-udpcat-和宿主机交换数据报)
 
 运行完成后在宿主机检查抓包：
 

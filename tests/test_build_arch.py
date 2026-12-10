@@ -8,7 +8,7 @@ import unittest
 def plan(*options, check=True):
     # Exercise the defaults even when the parent was invoked with ARCH or TEST.
     env = os.environ.copy()
-    for name in ("ARCH", "TEST", "OS", "MINUX_WINDOWS_BUILD", "MAKEFLAGS", "MFLAGS",
+    for name in ("ARCH", "TEST", "OS", "MINUX_WINDOWS_BUILD", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
                  "GNUMAKEFLAGS", "MAKEOVERRIDES"):
         env.pop(name, None)
     return subprocess.run(
@@ -59,6 +59,9 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("-netdev user,id=minux-net", pcap_only)
         self.assertIn('-object filter-dump,id=minux-pcap,netdev=minux-net,file="build/cap,,1/eth0.pcap"', pcap_only)
         self.assertIn('mkdir -p "build/cap,1/"', pcap_only)
+        self.assertNotIn("hostfwd=", net_only)
+        forward = plan("UDP_PORT=42001").stdout
+        self.assertIn("-netdev user,id=minux-net,hostfwd=udp:127.0.0.1:42001-10.0.2.15:42001", forward)
 
 
 if __name__ == "__main__":
