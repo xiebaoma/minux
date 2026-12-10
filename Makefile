@@ -53,9 +53,19 @@ $(BUILD)/$(ARCH_DIR)/tests/%.o: CPPFLAGS += -Itests
 BLOCK_FIXTURE := $(BUILD)/block-test.img
 EXT2_DISK := $(BUILD)/disk.ext2
 DISK ?= $(EXT2_DISK)
+COMMA := ,
 NET ?= 0
+PCAP ?=
+PCAP_FILE := $(strip $(PCAP))
+NET_ENABLED := $(or $(filter 1,$(NET)),$(if $(PCAP_FILE),1))
+QEMU_PCAP_ARG = $(subst $(COMMA),$(COMMA)$(COMMA),$(PCAP_FILE))
 BOOT_DISK_PREREQ ?= $(DISK)
-QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) $(if $(filter 1,$(NET)),$(QEMU_NET_FLAGS))
+QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) \
+             $(if $(NET_ENABLED),$(QEMU_NET_FLAGS)) \
+             $(if $(PCAP_FILE),$(call qemu_pcap,$(QEMU_PCAP_ARG)))
+ifneq ($(PCAP_FILE),)
+PREPARE_PCAP = @mkdir -p "$(dir $(PCAP_FILE))"
+endif
 USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
 DISK_CHILD := $(BUILD)/$(ARCH_CHILD_SRC:.S=.elf)
 PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
@@ -101,6 +111,7 @@ TEST_STAGE = sh tests/run_stage.sh
 QUIET_TEST = $(if $(filter 1,$(V)),,@)
 SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net $(if $(filter 1,$(V)),,--quiet)
 NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter 1,$(V)),--verbose) \
+	$(if $(PCAP_FILE),--pcap "$(PCAP_FILE)") \
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,) \
 	-monitor none -serial stdio -append minux.test=network
 EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
@@ -237,11 +248,13 @@ run:
 	@cmd.exe /d /c "tools\windows.cmd"
 else
 run: $(KERNEL) $(BOOT_DISK_PREREQ)
+	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS)
 endif
 
 # 启动后暂停，等待 GDB 连接 localhost:1234
 debug: $(KERNEL) $(BOOT_DISK_PREREQ)
+	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS) $(QEMU_DEBUG_FLAGS)
 
 dump: $(KERNEL)

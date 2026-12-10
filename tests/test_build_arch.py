@@ -48,6 +48,18 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("tools/mkbootdisk.py build/disk.ext2", native)
         self.assertIn('-drive if=none,id=vd0,format=raw,file="build/disk.ext2"', native)
 
+    def test_network_and_pcap_flags(self):
+        plain = plan().stdout
+        self.assertNotIn("-netdev user,id=minux-net", plain)
+        self.assertNotIn("filter-dump", plain)
+        net_only = plan("NET=1").stdout
+        self.assertIn("-netdev user,id=minux-net", net_only)
+        self.assertNotIn("filter-dump", net_only)
+        pcap_only = plan("PCAP=build/cap,1/eth0.pcap").stdout
+        self.assertIn("-netdev user,id=minux-net", pcap_only)
+        self.assertIn('-object filter-dump,id=minux-pcap,netdev=minux-net,file="build/cap,,1/eth0.pcap"', pcap_only)
+        self.assertIn('mkdir -p "build/cap,1/"', pcap_only)
+
 
 if __name__ == "__main__":
     unittest.main()
