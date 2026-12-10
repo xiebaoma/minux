@@ -1,9 +1,0 @@
-{
-  "debug-profiles": [
-    {
-      "id": "b938a864-07d3-418e-9bbc-d3b2bba8dd53",
-      "type": "gdb",
-      "name": "Minux RISC-V GDB"
-    }
-  ]
-}

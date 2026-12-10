@@ -1,7 +1,0 @@
-<component name="ProjectRunConfigurationManager">
-  <configuration name="Minux Kernel Debug" type="CLion_Remote" version="1"
-                 remoteCommand="127.0.0.1:1234" symbolFile="$PROJECT_DIR$/build/debug/minux.elf">
-    <debugger kind="GDB" isBundled="true" />
-    <method v="2" />
-  </configuration>
-</component>
