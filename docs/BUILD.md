@@ -18,12 +18,12 @@ macOS 与 Linux 使用 RISC-V 交叉编译工具链和宿主机 `e2fsprogs` 构�
 ## macOS / Linux 构建与启动
 
 ```bash
-git clone --branch main https://github.com/xiebaoma/minux.git
+git clone --branch v4.0 https://github.com/xiebaoma/minux.git
 cd minux
 make run
 ```
 
-`make run` 构建内核 `build/minux.elf`，默认创建并在后续启动时复用数据盘 `build/disk.ext2`。符合可写条件的 ext2 镜像挂载到 `/disk` 后，可以在已有目录中创建、覆盖和截短普通文件。[可写镜像范围](FS.md#v23-首批可写范围与验收)
+`make run` 构建内核 `build/minux.elf`，默认创建并在后续启动时复用数据盘 `build/disk.ext2`。符合可写条件的 ext2 镜像挂载到 `/disk` 后，支持创建和变更普通文件与目录。 [文件系统与可写范围](FS.md)
 
 在 Minux shell 中写入 `/disk/note`，并用 `cksum` 查看文件或标准输入的 CRC 校验值和字节数：
 
@@ -86,7 +86,7 @@ python3 -c 'import socket, sys; s = socket.socket(socket.AF_INET, socket.SOCK_DG
 udpcat 10.0.2.2 42002 < /disk/udp-note
 ```
 
-发布验收可使用空的 `ARCH_BUILD_DIR`。例如，`make test all ARCH_BUILD_DIR=build/release-check V=1` 在单独目录构建自测和正式镜像，磁盘回归使用测试镜像副本。 [v3.3 验收记录](ROADMAP.md#v33-发布验收)
+发布验收可使用空的 `ARCH_BUILD_DIR`。例如，`make test all ARCH_BUILD_DIR=build/release-check PCAP=build/release-check/network.pcap V=1` 在单独目录构建自测和正式镜像，磁盘回归使用测试镜像副本。 [v4.0 发布基线与复现步骤](BASELINE-v4.0.md)
 
 ### 在 CLion 中调试内核
 
