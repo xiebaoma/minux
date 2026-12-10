@@ -1,9 +1,0 @@
-<component name="ProjectRunConfigurationManager">
-  <configuration name="Minux QEMU (Debug Server)" type="ShConfigurationType">
-    <option name="SCRIPT_TEXT" value="make -f tools/clion-debug.mk debug" />
-    <option name="EXECUTE_SCRIPT_FILE" value="false" />
-    <option name="SCRIPT_WORKING_DIRECTORY" value="$PROJECT_DIR$" />
-    <option name="EXECUTE_IN_TERMINAL" value="true" />
-    <method v="2" />
-  </configuration>
-</component>

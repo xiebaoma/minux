@@ -23,6 +23,7 @@ SERIAL_TEST := tests/test_uart_irq.py
 QEMU := qemu-system-riscv64
 QEMU_BASE_FLAGS := -machine virt -nographic -bios default -m 128M -smp 1
 QEMU_NET_FLAGS := -netdev user,id=minux-net -device virtio-net-device,netdev=minux-net
+qemu_pcap = -object filter-dump,id=minux-pcap,netdev=minux-net,file="$(1)"
 QEMU_TEST_FLAGS = -drive if=none,id=vd1,format=raw,readonly=on,file="$(TEST_BUILD)/block-test.img" \
                   -device virtio-blk-device,drive=vd1 \
                   -drive if=none,id=vd2,format=raw,file="blkdebug:$(TEST_BUILD)/blkdebug.conf:$(TEST_BUILD)/block-err.img" \

@@ -30,7 +30,7 @@
 | v3.1 | VFS 目录变更与 Unix 文件工具 | 实现 `fstat`/`newfstatat`、`lseek`、`mkdirat`、`unlinkat`（含 `AT_REMOVEDIR`）与 `renameat2`，补齐 VFS `dentry`/inode 摘除回收及 ext2 目录项增删、链接计数和块释放；支持 `O_APPEND` 与 shell `>>` 追加重定向。扩展 libc 缓冲流、格式化/数值解析与 POSIX `<regex.h>`，原生实现 `mkdir`、`rm`、`mv`、`cp`、`grep`、`head`、`tail`、`tee` 并原生重写 `cksum`（移除外部第三方依赖）。 | ramfs 与可写 ext2 通过建删目录、打开中文件 `unlink` 延迟释放、重命名覆盖及写故障回滚自测。shell 下用原生工具完成目录创建、复制移动、`grep \| head` 管道及 `>>` 追加，同镜像只读重启读回与 `cksum` 一致且宿主机 `e2fsck -fn` 返回 0。[验收记录](FS.md#v31-发布回归) | ✅ 完成 |
 | v3.2 | 时间、多路复用与 `/proc` | 基于 RISC-V `time` 计数器实现 `clock_gettime` 和 `nanosleep`。每进程支持 64 个 fd，提供 `fcntl`（`O_NONBLOCK`）和管道、TTY 的 `ppoll`。挂载只读 `/proc`，提供 `free`、`uptime` 和 `ps`。 | 双盘各通过 34 组、1332 项内核检查与串口回归，磁盘子程序分别返回 42、73。覆盖定时唤醒、信号中断、非阻塞读写、fd 就绪、`/proc` 快照和进程回收。正式镜像通过状态命令、shell 交互和持久盘重启验证，宿主机 `e2fsck -fn` 返回 0。 [验收记录](FS.md#v32-发布回归) | ✅ 完成 |
 | v3.3 | 网络设备、`sk_buff` 与 IPv4/UDP | 参照 Linux 网络分层设计带头尾预留空间的 `sk_buff` 与 `net_device` 接口，实现回环设备 `lo`；扩展 `virtio-mmio` 支持收发双队列与 PLIC 中断，实现 `virtio-net` 驱动；完成以太网、带等待队列的 ARP 缓存、IPv4、ICMP Echo 及 UDP 套接字（`socket`/`bind`/`sendto`/`recvfrom`），提供 `ping` 命令。 | 双盘各通过 42 组、1391 项内核检查与串口回归。QEMU 用户网络通过网关 `ping`、客体主动发送和宿主机 `hostfwd=udp` 双向验收，关闭套接字后队列、页帧和 slab 计数恢复。ext2 重启与 `e2fsck -fn` 验收通过。[验收记录](#v33-发布验收) | ✅ 完成 |
-| v3.4 | 网络收发路径与诊断 | 编写 `docs/NET.md`，以网关 `ping` 和一次 UDP 收发为例，串起系统调用、`sk_buff`、IPv4 下一跳、ARP 等待、virtio-net 和接收队列。说明每段由谁持有和释放报文、何时会阻塞，以及失败如何返回。为 QEMU `eth0` 增加可选 `pcap` 抓包，补齐 ARP 超时后重新解析的回归。 | 按文档从冷启动复现网关 `ping` 和一次宿主机 UDP 往返，在抓包中找到 ARP、ICMP 和 UDP 的对应报文。测试验证首次 ARP 解析超时后，再次发送可重新解析并发出，队列排空，页帧与 slab 活跃对象计数恢复。 | ⏳ 待开始 |
+| v3.4 | 网络收发路径与诊断 | 编写 `docs/NET.md`，以网关 `ping` 和一次 UDP 收发为例，串起系统调用、`sk_buff`、IPv4 下一跳、ARP 等待、virtio-net 和接收队列。说明每段由谁持有和释放报文、何时会阻塞，以及失败如何返回。为 QEMU `eth0` 增加可选 `pcap` 抓包，补齐 ARP 超时后重新解析的回归。 | 按文档从冷启动复现网关 `ping` 和一次宿主机 UDP 往返，在抓包中找到 ARP、ICMP 和 UDP 的对应报文。测试验证首次 ARP 解析超时后，再次发送可重新解析并发出，队列排空，页帧与 slab 活跃对象计数恢复。[网络文档](NET.md) · [验收记录](#v34-发布验收) | ✅ 完成 |
 | v3.5 | UDP 命令行工具与宿主机联调 | 提供小型 `udpcat`，使用数字 IPv4 地址和端口，从标准输入发送一个数据报，或等待一个数据报并将负载写到标准输出。复用现有套接字与 `ppoll`，支持接收超时和 Ctrl-C，补充本机 QEMU UDP 端口转发的运行参数与用法。 | 回环收发及宿主机与客体的双向收发均逐字节核对负载，覆盖空数据报、1472 字节上限、超长发送失败、接收超时和 Ctrl-C 后端口可重绑。宿主机发来的数据报在 Minux shell 经 `tee` 落盘并交给 `cksum`，重启读回的字节和校验值一致。 | ⏳ 待开始 |
 | v4.0 | IPv4/UDP 稳定发布 | 固化单机 QEMU 下的 IPv4/UDP 支持范围、网络设计和调试文档，汇总系统调用与 libc 接口、实际限制和发布验收记录。 | 从干净构建目录执行 `make test all`，通过双盘内核、串口和 Unix 工具回归、ext2 重启与 `e2fsck -fn`，以及回环、网关 ICMP 和宿主机双向 UDP 回归。用正式镜像走通 `ping`、`udpcat`、shell 管道和 `/disk` 持久化。 | ⏳ 待开始 |
 
@@ -39,6 +39,21 @@
 4.0 以单机 QEMU 下的 `lo` 和静态配置的 `eth0` 为验收环境，沿用当前 IPv4 单播、MTU 1500 和 UDP 数据报接口。v3.4 先用现有的 `ping` 读懂收发路径，再跟着 UDP 报文看队列和唤醒。v3.5 把同一条路径接到日常的 shell 工具。
 
 TCP 与流式套接字、HTTP、DNS、DHCP 和跨机联调移到 4.0 发布之后，版本待定。恢复 TCP 开发时，先在 `lo` 上验证阻塞建连、短数据双向传输和正常关闭，再分步扩展重传、流控和宿主机互通。
+
+## v3.4 发布验收
+
+2026-12-10 在 macOS 15.7.4 arm64 上使用 GCC 16.2.0、binutils 2.47.20260726、QEMU 11.1.3 和 e2fsprogs 1.47.4 完成 `make test`、`make all` 与冷启动抓包复现，编译和链接均无告警。 [网络文档](NET.md) · [测试入口](../Makefile#L120)
+
+| 场景 | 内核自测 | 验收结果 |
+|---|---:|---|
+| `disk.ext2` | 42 组，1399/1399 通过 | 串口、ARP 超时重解析及扇区读回通过，磁盘子程序返回 42 |
+| `disk-alt.ext2` | 42 组，1399/1399 通过 | 串口、ARP 超时重解析及扇区读回通过，磁盘子程序返回 73 |
+| QEMU 用户网络 | 20 组，557/557 通过 | 网关 ICMP、shell `ping`、双向 UDP 与 `eth0` `pcap` 抓包校验通过 |
+
+- `ARP` 套件扩展至 14/14 项检查：验证跨网段目标 `203.0.113.7` 首次触发网关 `10.0.2.2` ARP 解析并在 1 秒后以 `-ETIMEDOUT` 超时后，再次发送会重新发出广播 ARP Request 并排队后续报文；收到网关 ARP Reply（`02:00:00:00:00:02`）后按序发出全部待发帧并复用缓存，随后确认接收队列、ARP 队列与 virtio-net TX 描述符排空，buddy 空闲页与 slab 活跃对象计数恢复。 [ARP 自测](../tests/test_ipv4.c) · [宿主机链路回归](../tests/test_uart_irq.py)
+- 正式镜像冷启动执行 `make run NET=1 PCAP=build/eth0.pcap` 并在 shell 运行 `ping -c 1 10.0.2.2`，`tcpdump -nn -e -r build/eth0.pcap` 按序记录到网关 ARP Request/Reply 与 ICMP Echo Request/Reply 共 4 帧。
+- 独立网络阶段执行 `make test-network PCAP=build/test/network.pcap`，`tests/test_qemu_network.py` 与 `tcpdump` 均确认抓包中包含冷启动网关 ARP Request/Reply、ICMP Echo Request/Reply，以及 `hostfwd` 与客体主动两个方向的 17B/1472B UDP 往返报文。
+- ext2 临时镜像持久化回归（写入 7/7、只读重启 4/4、shell 写入与只读重启校验及 `e2fsck -fn` 返回 0）全部通过。
 
 ## v3.3 发布验收
 
