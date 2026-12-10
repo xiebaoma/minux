@@ -2,11 +2,13 @@
 #include <minux/errno.h>
 #include <minux/ipv4.h>
 #include <minux/netdevice.h>
+#include <minux/selftest.h>
 #include <minux/skbuff.h>
 #include <minux/slab.h>
 #include <minux/string.h>
 #include <minux/task.h>
 #include <minux/timer.h>
+#include <minux/virtio_net.h>
 #include "test.h"
 
 struct echo_probe {
@@ -106,6 +108,7 @@ void test_arp(void)
 {
 	struct arp_probe reply = { .dst = IPV4_ADDR(10, 0, 2, 99) };
 	struct arp_probe timeout = { .dst = IPV4_ADDR(203, 0, 113, 7) };
+	struct arp_probe retry = { .dst = IPV4_ADDR(203, 0, 113, 7), .data = 2 };
 	u64 pages = buddy_free_pages();
 	size_t objects = slab_allocated_objects();
 	bool queued = true;
@@ -136,6 +139,27 @@ void test_arp(void)
 	while (!timeout.done)
 		task_idle_once();
 	check(timeout.result == -ETIMEDOUT, "ARP: expiry wakes waiters with ETIMEDOUT");
+
+	started = task_create(run_arp_probe, &retry) != NULL;
+	check(started, "ARP: restart an off-link sender after expiry");
+	if (!started)
+		return;
+	task_idle_once();
+	check(!retry.done && send_probe(retry.dst, 3, 0) == 0,
+	      "ARP: queue packets while re-resolving an expired gateway");
+	test_puts("arp test: retry queued\n");
+	while (!retry.done)
+		task_idle_once();
+	check(retry.result == 0, "ARP: fresh resolution after expiry wakes the waiting sender");
+	check(send_probe(retry.dst, 4, 0) == 0, "ARP: reuse the re-resolved gateway MAC address");
+
+	u64 drain_deadline = monotonic_time_ns() + NSEC_PER_SEC;
+
+	while ((!selftest_net_queues_empty() || !virtio_net_tx_idle()) &&
+	       monotonic_time_ns() < drain_deadline)
+		task_idle_once();
+	check(selftest_net_queues_empty() && virtio_net_tx_idle(),
+	      "ARP: queues and virtio TX descriptors drain after re-resolution");
 	check(buddy_free_pages() == pages && slab_allocated_objects() == objects,
-	      "ARP: completed and expired queues reclaim all packets");
+	      "ARP: completed, expired and re-resolved queues reclaim all packets");
 }
