@@ -18,7 +18,7 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。
 
-| 当前支持范围（38 个） | 系统调用（RV64 编号） | 参数和行为 |
+| v4.0 支持范围（38 个） | 系统调用（RV64 编号） | 参数和行为 |
 |---|---|---|
 | 路径、目录与元数据 | `getcwd`（17）、`mkdirat`（34）、`unlinkat`（35）、`chdir`（49）、`fchdir`（50）、`openat`（56）、`getdents64`（61）、`newfstatat`（79）、`fstat`（80）、`renameat2`（276） | 相对路径按工作目录或目录 fd 解析；支持建删目录、重命名（含 `RENAME_NOREPLACE`）、`unlinkat(AT_REMOVEDIR)`、128B RV64 `stat`（覆盖文件、目录、TTY、管道和套接字）与目录分批枚举。[VFS 路径与目录](FS.md#vfs-路径工作目录与目录枚举) |
 | 文件与管道 | `dup3`（24）、`fcntl`（25）、`close`（57）、`pipe2`（59）、`lseek`（62）、`read`（63）、`write`（64） | `dup3` 的 flags 需为 0。`fcntl` 支持 `F_GETFL` 和 `F_SETFL`。`pipe2` 支持 `O_NONBLOCK`，管道容量为 4096 字节。`lseek` 支持 `SEEK_SET`、`SEEK_CUR` 和 `SEEK_END`，对流设备返回 `-ESPIPE`。普通文件支持 `O_APPEND` 原子追加写。 [文件状态标志与非阻塞 I/O](FS.md#v32-文件状态标志与非阻塞-io) |
@@ -32,9 +32,21 @@ U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7
 
 未知调用返回 `-ENOSYS`。分发前将 `sepc` 增加 4，使返回用户态后从下一条指令继续执行。`execve` 成功时用新程序的入口、栈指针和清零后的寄存器替换旧现场，并执行 `fence.i`。
 
-IPv4 数据报使用 16 字节的 `sockaddr_in`，端口和地址采用网络字节序。UDP 支持通配绑定和 `49152–65535` 的临时端口，在 MTU 1500 下最大负载为 1472 字节，超出返回 `EMSGSIZE`。接收时短缓冲区会截断这一份数据报，传入 `MSG_TRUNC` 则返回原始长度。ICMP 套接字发送 Echo Request 并接收带头部的 Echo Reply，内核设置 Echo 标识符和校验和。 [v3.3 网络验收](ROADMAP.md#v33-发布验收)
+IPv4 数据报使用 16 字节的 `sockaddr_in`，端口和地址采用网络字节序。UDP 支持通配绑定和 `49152–65535` 的临时端口，在 MTU 1500 下最大负载为 1472 字节，超出返回 `EMSGSIZE`。接收时短缓冲区会截断这一份数据报，传入 `MSG_TRUNC` 则返回原始长度。ICMP 套接字发送 Echo Request 并接收带头部的 Echo Reply，内核设置 Echo 标识符和校验和。 [网络收发与错误语义](NET.md#报文所有权阻塞点与失败语义)
 
 取指、读和写缺页分别转成对应的内存访问权限。若内存管理成功补页或完成写时复制，保留 `sepc` 并重试原指令。其余同步用户异常会记录 PID、异常号和地址，将异常映射成退出状态中的信号编号，然后通过 `task_exit_current()` 切走。此外，每次从系统调用、定时器抢占或已完成认领的外部中断返回 U 模式前，`riscv_trap_handler()` 都会调用 `signal_deliver_pending()` 投递未屏蔽的待处理信号。父进程可用 `wait4` 读取该状态。[内存管理](MM.md) · [退出与等待](SCHED.md)
+
+### libc 接口
+
+Minux 的自带程序静态链接最小 libc。下表列出 v3.1 至 v3.5 扩展所用的主要接口。系统调用封装将负错误码转换为 `-1` 并设置 `errno`。完整声明见 libc 头文件。 [头文件目录](../user/libc/include)
+
+| 用途 | 头文件 | 接口 |
+|---|---|---|
+| 文件、目录与缓冲 I/O | `<sys/stat.h>`、`<unistd.h>`、`<stdio.h>`、`<regex.h>` | `stat`、`fstat`、`fstatat`、`lseek`、`mkdir`、`mkdirat`、`unlink`、`unlinkat`、`rmdir`、`rename`、`renameat2`，以及 `FILE` 流、整数格式化与正则接口 |
+| 时间与就绪等待 | `<time.h>`、`<fcntl.h>`、`<poll.h>` | `clock_gettime(CLOCK_MONOTONIC)`、`nanosleep`、`fcntl` 的 `F_GETFL`/`F_SETFL` 和 `ppoll`。可用 `O_NONBLOCK` 配置 fd，`ppoll` 接收相对超时与可选信号掩码 |
+| IPv4 数据报 | `<sys/socket.h>`、`<netinet/in.h>`、`<arpa/inet.h>` | `socket`、`bind`、`sendto`、`recvfrom`、`sockaddr_in` 及 `htons`/`htonl`/`ntohs`/`ntohl`。用 `<unistd.h>` 的 `close` 释放 fd，可用 `ppoll` 等待 `POLLIN` |
+
+`<arpa/inet.h>` 提供字节序转换，命令行的数字 IPv4 地址由 `ping` 和 `udpcat` 自行解析。套接字封装覆盖数据报接口，支持范围见网络设计文档。 [网络支持范围](NET.md#范围与分层结构) · [文件工具与 libc 实现](FS.md#shell-管道与用户工具)
 
 ## 调度 tick 与睡眠截止时间
 
