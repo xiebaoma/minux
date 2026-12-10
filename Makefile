@@ -56,12 +56,13 @@ DISK ?= $(EXT2_DISK)
 COMMA := ,
 NET ?= 0
 PCAP ?=
+UDP_PORT ?=
 PCAP_FILE := $(strip $(PCAP))
-NET_ENABLED := $(or $(filter 1,$(NET)),$(if $(PCAP_FILE),1))
+NET_ENABLED := $(or $(filter 1,$(NET)),$(PCAP_FILE),$(strip $(UDP_PORT)))
 QEMU_PCAP_ARG = $(subst $(COMMA),$(COMMA)$(COMMA),$(PCAP_FILE))
 BOOT_DISK_PREREQ ?= $(DISK)
 QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) \
-             $(if $(NET_ENABLED),$(QEMU_NET_FLAGS)) \
+             $(if $(NET_ENABLED),$(call qemu_net,$(strip $(UDP_PORT)))) \
              $(if $(PCAP_FILE),$(call qemu_pcap,$(QEMU_PCAP_ARG)))
 ifneq ($(PCAP_FILE),)
 PREPARE_PCAP = @mkdir -p "$(dir $(PCAP_FILE))"
@@ -112,8 +113,8 @@ QUIET_TEST = $(if $(filter 1,$(V)),,@)
 SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net $(if $(filter 1,$(V)),,--quiet)
 NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter 1,$(V)),--verbose) \
 	$(if $(PCAP_FILE),--pcap "$(PCAP_FILE)") \
-	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,) \
-	-monitor none -serial stdio -append minux.test=network
+	--disk "$(TEST_BUILD)/disk.ext2" $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) \
+	-monitor none -serial stdio
 EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
 	$(if $(filter 1,$(V)),--verbose) "$(TEST_BUILD)/disk.ext2" \
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) -monitor none -serial stdio
@@ -130,7 +131,7 @@ test:
 	$(EXT2_PERSISTENCE_CHECK)
 
 test-network:
-	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf
+	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf $(TEST_BUILD)/disk.ext2
 	$(NETWORK_CHECK)
 
 test-ext2-persistence:
@@ -146,7 +147,7 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
-USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps ping
+USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps ping udpcat
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) disk/bin/child
 ROOT_DIRS := bin tmp dev disk disk/bin proc
 ifeq ($(TEST),1)

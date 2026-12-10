@@ -42,8 +42,9 @@ cat /disk/note | cksum
 | `make` / `make all` | 编译内核 `build/minux.elf` 并生成默认数据盘 `build/disk.ext2` |
 | `make run` | 构建并在 QEMU 中启动（`DISK=/path/to/data.ext2` 挂载已有镜像；`DISK=` 无盘使用内存文件系统启动） |
 | `make run NET=1` | 启用 QEMU 用户网络，`eth0` 使用静态地址 `10.0.2.15/24` 和网关 `10.0.2.2` |
+| `make run UDP_PORT=42001` | 启用 QEMU 用户网络，将宿主机 `127.0.0.1:42001` 的 UDP 数据报转发到 Minux `10.0.2.15:42001` |
 | `make run NET=1 PCAP=build/eth0.pcap` | 启用 QEMU 用户网络并将 `eth0` 原始以太网帧写入指定 `pcap` 文件（仅传 `PCAP=...` 也会自动启用网络） |
-| `make debug` | 启动 QEMU 并暂停（`-s -S`），等待 GDB 连接 `localhost:1234`（同样支持 `NET=1` 与 `PCAP=...`） |
+| `make debug` | 启动 QEMU 并暂停（`-s -S`），等待 GDB 连接 `localhost:1234`（同样支持 `NET=1`、`UDP_PORT=...` 与 `PCAP=...`） |
 | `make dump` | 将内核反汇编输出到 `build/minux.asm` |
 | `make test` | 在 `build/test/` 下运行双盘、串口、QEMU 用户网络和 ext2 重启回归，`V=1` 查看完整日志 |
 | `make test-network` | 单独运行 QEMU 用户网络验收（传入 `PCAP=build/test/network.pcap` 可保留本次 `eth0` 抓包） |
@@ -52,7 +53,38 @@ cat /disk/note | cksum
 
 `lo` 使用 `127.0.0.1`。在 Minux shell 中运行 `ping -c 1 127.0.0.1` 测回环，启用 `NET=1` 后可运行 `ping -c 2 -W 1 10.0.2.2` 测网关。`-c` 指定发包次数，省略时持续发送，按 Ctrl-C 返回 shell。`-W` 指定每包等待秒数，默认 1 秒。命令接受数字 IPv4 地址，以单调时钟计算 RTT。有限次数运行全部收到应答时返回 0，有超时返回 1，参数或系统错误返回 2。
 
-`make test-network` 检查内核 ICMP Echo、shell 中 `ping` 的收发、超时和 Ctrl-C，以及 UDP 双向收发、内存回收和 `eth0` `pcap` 抓包。宿主机脚本在 `127.0.0.1` 动态分配 UDP 端口，客体向网关地址 `10.0.2.2` 发起一组往返，宿主机经 `hostfwd=udp` 向客体 `10.0.2.15` 发起另一组往返。两条路径逐字节核对 17 字节和 1472 字节的负载。收发路径说明与冷启动抓包复现步骤见 [网络子系统与收发路径](NET.md)。
+`make test-network` 检查内核 ICMP Echo、shell 中 `ping` 和 `udpcat` 的收发、超时与 Ctrl-C，以及 UDP 双向收发、内存回收和 `eth0` 抓包。`udpcat` 测试还会把收到的数据经 `tee` 写入临时 ext2 镜像，重启后核对文件字节和 `cksum`。 [收发路径与抓包步骤](NET.md)
+
+### 用 `udpcat` 和宿主机交换数据报
+
+`udpcat IPv4 port` 从标准输入读到 EOF 后发送一个 UDP 数据报，负载可以是任意二进制数据，长度为 0 至 1472 字节。`udpcat -l [-W seconds] IPv4 port` 绑定本地地址和端口，收到一个数据报后原样写到标准输出并退出。端口范围为 1 至 65535，接收超时以正整数秒指定，省略 `-W` 会一直等待，可按 Ctrl-C 返回 shell。退出码 0 表示成功，1 表示接收超时，2 表示参数或 I/O 错误。
+
+在宿主机执行 `make run UDP_PORT=42001` 后，用下面的命令在 Minux 中接收并保存数据报。
+
+```sh
+udpcat -l -W 30 10.0.2.15 42001 | tee /disk/udp-note | cksum
+```
+
+另开一个宿主机终端，发送数据报并计算原始负载的校验值。
+
+```sh
+python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b"minux udp\n", ("127.0.0.1", 42001))'
+printf 'minux udp\n' | cksum
+```
+
+两端会得到相同的校验值和字节数。重启 Minux 后执行 `cat /disk/udp-note` 和 `cksum /disk/udp-note` 可检查持久化结果。
+
+反向发送时，先在宿主机运行监听程序，绑定 `127.0.0.1:42002`。
+
+```sh
+python3 -c 'import socket, sys; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 42002)); s.settimeout(30); sys.stdout.buffer.write(s.recvfrom(1472)[0])'
+```
+
+在 Minux 中将同一文件发到宿主机网关地址。
+
+```sh
+udpcat 10.0.2.2 42002 < /disk/udp-note
+```
 
 发布验收可使用空的 `ARCH_BUILD_DIR`。例如，`make test all ARCH_BUILD_DIR=build/release-check V=1` 在单独目录构建自测和正式镜像，磁盘回归使用测试镜像副本。 [v3.3 验收记录](ROADMAP.md#v33-发布验收)
 
