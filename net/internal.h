@@ -9,7 +9,10 @@
 #define ETH_P_ARP 0x0806U
 #define ETH_ADDR_LEN 6U
 
-extern struct net_device *net_lo, *net_eth0;
+struct ipv4_route {
+	struct net_device *dev;
+	u32 src, next_hop;
+};
 
 static inline u16 net_get_be16(const u8 *p)
 {
@@ -33,22 +36,26 @@ static inline void net_put_be32(u8 *p, u32 value)
 	net_put_be16(p + 2, value);
 }
 
-static inline bool ipv4_on_link(u32 addr)
+static inline bool ipv4_on_link(const struct ipv4_config *config, u32 addr)
 {
-	return (addr & IPV4_NETMASK) == (IPV4_ETH0 & IPV4_NETMASK);
+	return (addr & config->netmask) == (config->addr & config->netmask);
 }
 
 void net_rx_wake(void);
 bool net_rx_ready(void);
 void ethernet_input(struct sk_buff *skb);
-int ethernet_output(struct sk_buff *skb, const u8 *dst, u16 type);
-bool ipv4_unicast(u32 addr);
+int ethernet_output(struct net_device *dev, struct sk_buff *skb, const u8 *dst, u16 type);
+void ipv4_init(struct net_device *lo, struct net_device *eth);
+bool ipv4_ethernet_host(const struct ipv4_config *config, u32 addr);
 bool ipv4_local(u32 addr);
-int ipv4_source(u32 bound, u32 dst, u32 *src);
+int ipv4_route_lookup(u32 bound, u32 dst, struct ipv4_route *route);
+/* 接管 skb，使用此次发送选出的路由。 */
+int ipv4_output_route(struct sk_buff *skb, const struct ipv4_route *route,
+		      u32 dst, u8 protocol, u64 deadline);
 void ipv4_input(struct sk_buff *skb);
 void icmp_input(struct sk_buff *skb, u32 src, u32 dst);
 void udp_input(struct sk_buff *skb, u32 src, u32 dst);
-int arp_output(struct sk_buff *skb, u32 peer, u64 deadline);
+int arp_output(struct net_device *dev, struct sk_buff *skb, u32 peer, u64 deadline);
 void arp_input(struct sk_buff *skb, const u8 *ethernet_src);
 /* 在关本地中断的区间内调用。 */
 u64 arp_next_deadline(void);

@@ -6,7 +6,6 @@
 #include <minux/timer.h>
 #include "internal.h"
 
-struct net_device *net_lo, *net_eth0;
 static struct wait_queue net_wait = WAIT_QUEUE_INIT(net_wait);
 static bool work_pending;
 
@@ -40,9 +39,9 @@ static void net_worker(void *arg)
 
 			if (!skb)
 				break;
-			if (skb->dev == net_lo)
+			if (skb->dev->type == NETDEV_LOOPBACK)
 				ipv4_input(skb);
-			else if (skb->dev == net_eth0)
+			else if (skb->dev->type == NETDEV_ETHERNET)
 				ethernet_input(skb);
 			else
 				kfree_skb(skb);
@@ -52,10 +51,11 @@ static void net_worker(void *arg)
 
 int net_start(void)
 {
-	net_lo = netdev_get_by_name("lo");
-	net_eth0 = netdev_get_by_name("eth0");
-	if (!net_lo)
+	struct net_device *lo = netdev_get_by_name("lo");
+
+	if (!lo)
 		return -ENODEV;
+	ipv4_init(lo, netdev_get_by_name("eth0"));
 	return task_create(net_worker, NULL) ? 0 : -ENOMEM;
 }
 

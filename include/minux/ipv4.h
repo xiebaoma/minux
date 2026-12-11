@@ -7,9 +7,6 @@
 /* 内核地址以主机整数表示，报文中使用网络字节序。 */
 #define IPV4_ADDR(a, b, c, d) (((u32)(a) << 24) | ((u32)(b) << 16) | ((u32)(c) << 8) | (u32)(d))
 #define IPV4_LOOPBACK IPV4_ADDR(127, 0, 0, 1)
-#define IPV4_ETH0 IPV4_ADDR(10, 0, 2, 15)
-#define IPV4_NETMASK IPV4_ADDR(255, 255, 255, 0)
-#define IPV4_GATEWAY IPV4_ADDR(10, 0, 2, 2)
 
 #define IPV4_MTU 1500U
 #define IPV4_HEADER_LEN 20U

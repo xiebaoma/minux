@@ -6,7 +6,7 @@
 static const u8 broadcast[ETH_ADDR_LEN] = { 255, 255, 255, 255, 255, 255 };
 static const u8 zero_mac[ETH_ADDR_LEN];
 
-int ethernet_output(struct sk_buff *skb, const u8 *dst, u16 type)
+int ethernet_output(struct net_device *dev, struct sk_buff *skb, const u8 *dst, u16 type)
 {
 	u8 *eth = skb_push(skb, ETH_HEADER_LEN);
 
@@ -15,9 +15,9 @@ int ethernet_output(struct sk_buff *skb, const u8 *dst, u16 type)
 		return -EINVAL;
 	}
 	memcpy(eth, dst ? dst : broadcast, ETH_ADDR_LEN);
-	memcpy(eth + ETH_ADDR_LEN, net_eth0->mac, ETH_ADDR_LEN);
+	memcpy(eth + ETH_ADDR_LEN, dev->mac, ETH_ADDR_LEN);
 	net_put_be16(eth + 12, type);
-	return netdev_xmit(net_eth0, skb);
+	return netdev_xmit(dev, skb);
 }
 
 void ethernet_input(struct sk_buff *skb)
@@ -33,7 +33,7 @@ void ethernet_input(struct sk_buff *skb)
 	if ((src[0] & 1) || !memcmp(src, zero_mac, ETH_ADDR_LEN))
 		goto drop;
 	type = net_get_be16(eth + 12);
-	unicast = !memcmp(eth, net_eth0->mac, ETH_ADDR_LEN);
+	unicast = !memcmp(eth, skb->dev->mac, ETH_ADDR_LEN);
 	skb_pull(skb, ETH_HEADER_LEN);
 	if (type == ETH_P_IP && unicast)
 		ipv4_input(skb);

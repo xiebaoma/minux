@@ -8,6 +8,7 @@ static int loopback_xmit(struct net_device *dev, struct sk_buff *skb)
 
 static struct net_device loopback = {
 	.name = "lo",
+	.type = NETDEV_LOOPBACK,
 	.xmit = loopback_xmit,
 };
 

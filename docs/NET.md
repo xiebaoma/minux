@@ -8,8 +8,8 @@ Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网
 
 | 接口 | IPv4 地址 | 掩码 / 网关 | 链路层 | MTU |
 |---|---|---|---|---|
-| `lo` | `127.0.0.1` | 仅限本机地址（`127.0.0.1` 及启用后的 `10.0.2.15`） | 无以太网头，直接投递到全局接收队列 | 1500 |
-| `eth0` | `10.0.2.15` | `255.255.255.0`，默认网关 `10.0.2.2` | 以太网（14 字节头）+ 现代 `virtio-mmio` 网卡驱动 | 1500 |
+| `lo` | `127.0.0.1` | 投递到本机地址（`127.0.0.1` 和已配置的 `eth0` 地址） | 无以太网头，直接投递到全局接收队列 | 1500 |
+| `eth0` | RISC-V/QEMU 默认 `10.0.2.15/24` | 默认网关 `10.0.2.2`，启动时可覆盖 | 以太网（14 字节头）+ 现代 `virtio-mmio` 网卡驱动 | 1500 |
 
 数据报接口支持 UDP 和 ICMP Echo。UDP 单包负载上限为 1472 字节，接收队列上限为 16 个数据报。IPv4 处理无选项、未分片的单播报文。TCP、IPv6、DNS、DHCP、广播、多播、IP 分片与转发均超出当前支持范围。宿主机入站 UDP 转发绑定 `127.0.0.1`，跨机联调留待后续版本。 [系统调用与 libc 接口](TRAP.md#系统调用与用户异常) · [路线图](ROADMAP.md#40-网络范围与后续计划)
 
@@ -19,7 +19,7 @@ Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网
 |---|---|---|
 | 系统调用与套接字层 | `net/socket.c`、`net/socket.h` | `socket`/`bind`/`sendto`/`recvfrom`，通过 VFS `stream_operations` 接入 fd 表、`read`/`write`/`close`/`fstat` 和 `ppoll` |
 | 传输与控制协议 | `net/udp.c`、`net/icmp.c` | UDP 校验和与 64 桶端口表；ICMP Echo 套接字、内核 `icmp_echo()` 探测与自动回复 Echo Request |
-| 网络层 | `net/ipv4.c`、`include/minux/ipv4.h` | `ipv4_alloc()`、`ipv4_source()` 源地址选择、单播校验、IPv4 头部封装/校验、下一跳判定 |
+| 网络层 | `net/ipv4.c`、`include/minux/ipv4.h` | 启动配置、`ipv4_route_lookup()` 选择出接口、源地址和下一跳、IPv4 头部封装与校验 |
 | 邻居解析与以太网 | `net/arp.c`、`net/ethernet.c` | 8 槽 ARP 缓存、每目标 4 包等待队列、定时超时与重解析；以太网帧封装与按 EtherType 分发 |
 | 设备抽象与收包线程 | `net/skbuff.c`、`net/device.c`、`net/loopback.c`、`net/input.c` | `sk_buff` 缓冲区管理、`net_device` 注册与全局 RX 队列（上限 64）、内核收包线程 `net_worker` |
 | 网卡驱动与平台中断 | `drivers/virtio/net.c`、`drivers/virtio/mmio.c`、`arch/riscv/virt.c` | 现代 `virtio-net` 双队列（RX/TX 各 16 槽）、PLIC 中断注册与分发 |
@@ -28,7 +28,21 @@ Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网
 
 1. `loopback_init()` 在 buddy/slab 与任务系统就绪后注册 `lo`。
 2. `platform_init_irqs()` 扫描 DTB 探测 `virtio-net` 设备，完成特性协商（`VIRTIO_NET_F_MAC`）、读取设备 MAC、投递 16 个 RX 缓冲区、注册 `eth0`，并向 PLIC 打开该设备中断；若启动未启用网络设备，则不存在 `eth0`，仅 `lo` 可用。
-3. 开启中断后，`net_start()` 缓存 `net_lo` / `net_eth0` 指针并创建内核收包线程 `net_worker`。
+3. `net_start()` 选定 `lo` 和 `eth0`，从启动命令行读取 IPv4 配置，再创建内核收包线程 `net_worker`。
+
+### 静态 IPv4 配置
+
+启动参数采用 `minux.ip=地址/前缀[,网关]`。例如，直连网段用 `minux.ip=192.168.77.2/24`，需要默认路由时可指定 `minux.ip=192.168.77.2/24,192.168.77.1`。省略网关时，跨网段发送直接返回 `ENETUNREACH`，同网段流量继续通过 ARP 解析对端。
+
+前缀长度为 0 至 32，地址和网关须为有效的 IPv4 单播主机地址。网关须与本机地址同网段且不同。显式配置有误时，内核打印警告，`eth0` 保持无 IPv4 地址，`lo` 仍可用。
+
+在 macOS 或 Linux 上可通过 `BOOTARGS` 传给 RISC-V QEMU。例如，在 QEMU 默认网段内去掉客体的默认路由：
+
+```sh
+make run NET=1 BOOTARGS='minux.ip=10.0.2.15/24'
+```
+
+改用其他网段时，QEMU 网络后端或直连对端也需使用对应网段。`UDP_PORT` 快捷转发以默认客体地址 `10.0.2.15` 为目标。
 
 ## 核心数据结构
 
@@ -52,7 +66,7 @@ Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网
 
 - `net/device.c` 用自旋锁 `net_lock`（关本地中断）保护全局设备链表 `devices` 和全局接收队列 `rx_queue`（上限 `NET_RX_QUEUE_LIMIT = 64`）。
 - `netif_rx(dev, skb)` 可在中断上下文（`virtio-net` RX）或普通内核上下文（`lo` 的 `loopback_xmit`）调用：入队后调用 `net_rx_wake()` 置位 `work_pending` 并唤醒等待队列 `net_wait`。
-- `net_worker`（[net/input.c](../net/input.c)）在关本地中断区间内执行 `wait_event_interruptible_until(&net_wait, work_ready, NULL, arp_next_deadline())`：既能被新到报文或新发起的 ARP 解析唤醒，也会在最早的 `ARP_PENDING` 槽位到期时由定时器唤醒。每轮先执行 `arp_expire()`，再最多出队处理 64 个 `sk_buff`，按 `skb->dev` 分发给 `ipv4_input()`（`lo`）或 `ethernet_input()`（`eth0`）。
+- `net_worker`（[net/input.c](../net/input.c)）在关本地中断区间内执行 `wait_event_interruptible_until(&net_wait, work_ready, NULL, arp_next_deadline())`：既能被新到报文或新发起的 ARP 解析唤醒，也会在最早的 `ARP_PENDING` 槽位到期时由定时器唤醒。每轮先执行 `arp_expire()`，再最多出队处理 64 个 `sk_buff`，按入接口类型分发给 `ipv4_input()`（回环）或 `ethernet_input()`（以太网）。
 
 ### `virtio-net` 双队列与 PLIC 中断
 
@@ -62,7 +76,7 @@ Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网
 
 ### ARP 缓存与状态机
 
-`net/arp.c` 维护 8 槽静态缓存 `cache[8]`，在单 hart 下以关本地中断保护状态变更，并用 `waiters` 计数在阻塞期间固定槽位不被淘汰或覆写。每个 `struct arp_entry` 处于以下四种状态之一：
+`net/arp.c` 维护 8 槽静态缓存 `cache[8]`，按出接口和下一跳地址查找条目。在单 hart 下以关本地中断保护状态变更，并用 `waiters` 计数在阻塞期间固定槽位不被淘汰或覆写。条目有四种状态。
 
 | 状态 | 含义 | 超时与迁出条件 |
 |---|---|---|
@@ -127,8 +141,8 @@ recvfrom(MSG_DONTWAIT) ---> dgram_receive()
 
 补充说明：
 
-- **同网段与跨网段下一跳**：`ipv4_output()` 先判断 `ipv4_local(dst)`（`127.0.0.1` 或启用后的 `10.0.2.15`），命中则直接走 `netdev_xmit(net_lo, skb)`；否则对外部单播地址按 `ipv4_on_link(dst)` 选择下一跳——同属 `10.0.2.0/24` 时解析 `dst` 本身，跨网段时统一解析默认网关 `IPV4_GATEWAY`（`10.0.2.2`）。
-- **用户态 `ping` 与内核 `icmp_echo()` 的区别**：用户态 `ping_send()` 调用 `ipv4_output(..., deadline = 0)`，因此 `sendto()` 在 ARP 未命中时只负责将包挂入 ARP 等待队列并立即返回，随后由 `ping` 进程在 `ppoll()` 上统一等待回复和 `-W` 超时；内核自测使用的 `icmp_echo()` 则向 `ipv4_output()` 传入绝对截止时间 `deadline`，会在 `arp_output()` 中先可中断定时等待 ARP 解析完成，再在 `echo_waiters` 上等待匹配 `(peer, id, seq, payload)` 的 Echo Reply。
+- `ipv4_route_lookup()` 将本机地址选到 `lo`，将外部单播选到已配置的 `eth0`。同网段的下一跳是目的地址，跨网段的下一跳是默认网关。没有可用路由时返回 `ENETUNREACH`。
+- 用户态 `ping_send()` 以 `deadline = 0` 提交报文。ARP 未命中时，`sendto()` 将包挂入待发队列后立即返回，`ping` 用 `ppoll()` 等待应答及 `-W` 超时。内核 `icmp_echo()` 则向 `ipv4_output()` 传入绝对截止时间，先等待 ARP 解析，再等待匹配 `(peer, id, seq, payload)` 的 Echo Reply。
 - **远端发来的 Echo Request**：`icmp_input()` 收到 `ICMP_ECHO` 后直接在原 `sk_buff` 上将类型改为 `ICMP_ECHOREPLY`、重算校验和，并调用 `ipv4_output(skb, dst, src, IPPROTO_ICMP, 0)`。这里必须传 `deadline = 0`，因为 `icmp_input()` 运行在 `net_worker` 线程中；若 `net_worker` 自身阻塞等待 ARP，将无法继续接收 ARP Reply 导致死锁。
 
 ## 端到端路径二：一次 UDP 双向收发
@@ -142,10 +156,10 @@ UDP 套接字同时覆盖本机回环和 `eth0` 外部收发两条路径，以 `
    - 客体从 `ppoll()` 醒来，调用 `recvfrom(..., MSG_TRUNC, &peer, &peer_len)` 取出载荷与对端地址，再用 `sendto()` 回发给 `peer`。
 2. **客体主动发往宿主机（`10.0.2.15:<ephemeral> -> 10.0.2.2:<host_port>`）**：
    - 新建的未绑定 UDP 套接字调用 `sys_sendto()` 时，`sys_sendto()` 先用 `ipv4_alloc(8 + len)` 预留以太网（14B）+ IPv4（20B）+ UDP（8B）共 42 字节头部空间，把用户载荷拷入 `data + 8`，再调用 `udp_send()`。
-   - `udp_send()` 在关中断区间通过 `send_source()` 调用 `ipv4_source()` 选出源地址 `10.0.2.15`，见 `sock->local.port == 0` 便调用 `udp_bind()` 自动分配临时端口（`49152–65535`）并登记到端口表，确保宿主机回包能够匹配到该套接字。
+   - `udp_send()` 在关中断区间查询路由，使用该路由的源地址计算 UDP 校验和。未绑定的套接字通过 `udp_bind()` 自动分配临时端口（`49152–65535`）并登记到端口表，以便匹配回包。
    - `udp_send()` 写入源/目的端口、长度和校验和（计算结果为 0 时按 RFC 768 写成 `0xffff`），随后交由 `ipv4_output(..., deadline = 0)`。若网关 `10.0.2.2` 已在 ARP 缓存中且未超过 60 秒 TTL，`arp_output()` 直接复制 MAC 并调用 `ethernet_output()` → `virtio_net_xmit()` 发出，无需排队。
 3. **本机回环（`127.0.0.1` 或 `10.0.2.15`）**：
-   - `ipv4_output()` 判定 `ipv4_local(dst)` 为真，跳过 ARP 和以太网层，直接调用 `netdev_xmit(net_lo, skb)` → `loopback_xmit()` → `netif_rx(net_lo, skb)`。`net_worker` 取出 `skb->dev == net_lo` 的包后直接送入 `ipv4_input()`，从而在无 `eth0` 时也能完整走通 UDP 与 ICMP。
+   - 路由选中 `lo` 后，经 `netdev_xmit()` → `loopback_xmit()` → `netif_rx()` 投递。`net_worker` 将回环包直接交给 `ipv4_input()`。
 4. **套接字关闭**：
    - 当最后一个 fd 引用调用 `close()`（或进程退出回收 fd 表）时，`file_put()` 触发 `dgram_release()`：在关本地中断区间调用 `sock->ops->unbind(sock)` 从端口/ID 哈希表摘除，再遍历释放 `sock->rx` 中所有未读的 `inet_datagram` 与其持有的 `sk_buff`，最后 `kfree(sock)`。
 
@@ -193,7 +207,7 @@ UDP 套接字同时覆盖本机回环和 `eth0` 外部收发两条路径，以 `
 |---|---|---|
 | `sk_buff` 结构 | 头结构体与数据区分离，支持克隆、共享计数、非线性分片页（`skb_shared_info`）与 `gso` | 单次 `kmalloc` 的连续线性缓冲区，无克隆、无分片页，严格单一所有权，足以覆盖 MTU 1500 的单播数据报 |
 | RX 软中断与 NAPI | 中断顶半部关设备中断并调度 `NET_RX_SOFTIRQ`，NAPI 轮询按预算批处理 | 单核由 PLIC 中断中拷贝帧并入全局 `rx_queue`，由专用内核线程 `net_worker` 按 64 帧上限批量解包，避免在中断上下文跑整个协议栈 |
-| 路由与地址配置 | FIB 路由表、多网卡、Netlink 动态配置 | 静态 `lo`（`127.0.0.1`）与 `eth0`（`10.0.2.15/24`，网关 `10.0.2.2`），满足单机 QEMU `user` 网络验收 |
+| 路由与地址配置 | FIB 路由表、多网卡、Netlink 动态配置 | 静态 `lo` 和单个 `eth0`，启动参数指定以太网地址、直连前缀及可选的默认网关 |
 | 邻居子系统 | 完整 NUD 状态机（`INCOMPLETE`/`REACHABLE`/`STALE`/`DELAY`/`PROBE`）、多次重传与垃圾回收 | 固定 8 槽缓存、4 包待发队列、1 秒解析超时与 60 秒 TTL，超时后转 `ARP_FAILED` 并在下次发送时重新解析 |
 | IPv4 与 ICMP | 支持分片与重组、IP 选项、TTL 递减转发和 ICMP 差错报文回传 | 仅处理标准 20 字节无选项、未分片单播报文（发送置 DF），不转发，仅支持 ICMP Echo Request/Reply |
 | 套接字与 VFS | 独立的 `struct socket` / `struct sock` 层，支持 `connect`、套接字选项、TCP 流式状态机 | 复用 VFS `stream_operations` 直接挂载 `struct inet_dgram`，暂不支持 `connect`、TCP、DNS 与 DHCP（见 [路线图](ROADMAP.md#40-网络范围与后续计划)） |
@@ -273,3 +287,4 @@ tcpdump -nn -e -r build/test/network.pcap
 - 网卡中断与链路层：`test_virtio_net`（[tests/test_virtio_net.c](../tests/test_virtio_net.c)）配对 `tests/test_uart_irq.py` 的原始以太网套接字，完成 64 帧（60B / 1514B 交替）环绕收发与 TX 描述符回收。
 - IPv4、ICMP 与 ARP 完整生命周期：`test_ipv4` 与 `test_arp`（[tests/test_ipv4.c](../tests/test_ipv4.c)）验证校验和、回环 MTU 边界、同网段 ARP 排队上限与应答派发、畸形帧丢弃、跨网段网关 ARP 首次 1 秒超时（`-ETIMEDOUT`），以及**超时后再次发送重新发起 ARP 请求、收到网关应答后发出队列中所有待发包、缓存复用、队列与 TX 描述符排空及 buddy/slab 计数恢复**。
 - 套接字与 QEMU 用户网络：`test_udp_interrupt`（[tests/test_udp.c](../tests/test_udp.c)）、`user UDP`、`user ICMP`、`ICMP gateway` 与 `UDP user network`（[tests/test_user_wait.c](../tests/test_user_wait.c)、[tests/test_qemu_network.py](../tests/test_qemu_network.py)）验证阻塞信号中断、双向 UDP 负载、shell `ping` 交互及 `eth0` `pcap` 抓包完整性。
+- 静态地址与直连路由：同一网络脚本用原始以太网分别验证 `192.168.77.2/24` 和 `192.168.77.2/26`，核对 ARP、ICMP、双向 UDP 和无默认网关时的跨网段错误。

@@ -7,9 +7,21 @@
 
 struct sk_buff;
 
+enum net_device_type {
+	NETDEV_ETHERNET,
+	NETDEV_LOOPBACK,
+};
+
+struct ipv4_config {
+	u32 addr, netmask, gateway;
+};
+
 struct net_device {
 	const char *name;
+	enum net_device_type type;
 	u8 mac[6];
+	/* 启动时配置；启动收包线程后保持不变。addr 为 0 表示未配置。 */
+	struct ipv4_config ipv4;
 	/* 回调在所有返回路径上消费 skb，可以释放它或转交给队列。 */
 	int (*xmit)(struct net_device *dev, struct sk_buff *skb);
 	struct list_head node;
@@ -19,7 +31,7 @@ struct net_device {
 int netdev_register(struct net_device *dev);
 struct net_device *netdev_get_by_name(const char *name);
 int loopback_init(void);
-/* 建立静态 IPv4 接口并启动收包线程，调用者关闭本地中断。 */
+/* 读取静态 IPv4 配置并启动收包线程，调用者关闭本地中断。 */
 int net_start(void);
 
 /* 普通内核上下文调用。dev 为已注册设备，调用者无条件交出独占的 skb。 */

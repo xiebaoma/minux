@@ -1,7 +1,11 @@
 #include <minux/errno.h>
+#include <minux/hwinfo.h>
+#include <minux/printk.h>
 #include <minux/skbuff.h>
 #include <minux/string.h>
 #include "internal.h"
+
+static struct net_device *loopback, *ethernet;
 
 u16 inet_checksum(const void *data, size_t len)
 {
@@ -19,30 +23,117 @@ u16 inet_checksum(const void *data, size_t len)
 	return ~(sum + (sum >> 16));
 }
 
-//校验 IP 地址是否合法
-bool ipv4_unicast(u32 addr)
+bool ipv4_ethernet_host(const struct ipv4_config *config, u32 addr)
 {
 	u32 first = addr >> 24;
-	u32 host = addr & ~IPV4_NETMASK;
+	u32 hostmask = ~config->netmask;
+	u32 host = addr & hostmask;
 
-	return first && first < 224 && (first != 127 || addr == IPV4_LOOPBACK) &&
-	       (!ipv4_on_link(addr) || (host && host != ~IPV4_NETMASK));
+	/* /31 和 /32 没有独立的网络地址和定向广播地址。 */
+	return first && first != 127 && first < 224 &&
+	       (!ipv4_on_link(config, addr) || hostmask <= 1 || (host && host != hostmask));
+}
+
+static bool parse_decimal(const char **text, unsigned int max, unsigned int *out)
+{
+	const char *p = *text;
+	unsigned int value = 0;
+
+	if (*p < '0' || *p > '9')
+		return false;
+	do {
+		unsigned int digit = *p++ - '0';
+
+		if (value > (max - digit) / 10)
+			return false;
+		value = value * 10 + digit;
+	} while (*p >= '0' && *p <= '9');
+	*text = p;
+	*out = value;
+	return true;
+}
+
+static bool parse_address(const char **text, u32 *out)
+{
+	const char *p = *text;
+	u32 addr = 0;
+
+	for (unsigned int i = 0; i < 4; i++) {
+		unsigned int octet;
+
+		if (!parse_decimal(&p, 255, &octet))
+			return false;
+		addr = (addr << 8) | octet;
+		if (i < 3 && *p++ != '.')
+			return false;
+	}
+	*text = p;
+	*out = addr;
+	return true;
+}
+
+/* 地址/前缀[,网关]。完整校验后再替换设备的启动配置。 */
+static bool parse_config(const char *text, struct ipv4_config *config)
+{
+	unsigned int prefix;
+
+	if (!parse_address(&text, &config->addr) || *text++ != '/' ||
+	    !parse_decimal(&text, 32, &prefix))
+		return false;
+	config->netmask = prefix ? ~0U << (32 - prefix) : 0;
+	if (!ipv4_ethernet_host(config, config->addr))
+		return false;
+	if (*text == ',') {
+		text++;
+		if (!parse_address(&text, &config->gateway) || config->gateway == config->addr ||
+		    !ipv4_on_link(config, config->gateway) || !ipv4_ethernet_host(config, config->gateway))
+			return false;
+	}
+	return !*text;
+}
+
+void ipv4_init(struct net_device *lo, struct net_device *eth)
+{
+	char value[HW_CMDLINE_MAX];
+	struct ipv4_config config = { 0 };
+
+	lo->ipv4 = (struct ipv4_config){ .addr = IPV4_LOOPBACK, .netmask = ~0U };
+	loopback = lo;
+	ethernet = eth;
+	if (!eth || !hwinfo_cmdline_get(&boot_hwinfo, "minux.ip", value, sizeof(value)))
+		return;
+	if (!parse_config(value, &config)) {
+		pr_warn("IPv4: invalid minux.ip; %s has no IPv4 address\n", eth->name);
+		config = (struct ipv4_config){ 0 };
+	}
+	eth->ipv4 = config;
 }
 
 bool ipv4_local(u32 addr)
 {
-	return addr == IPV4_LOOPBACK || (net_eth0 && addr == IPV4_ETH0);
+	return addr && ((loopback && addr == loopback->ipv4.addr) ||
+			(ethernet && addr == ethernet->ipv4.addr));
 }
 
-int ipv4_source(u32 bound, u32 dst, u32 *src)
+int ipv4_route_lookup(u32 bound, u32 dst, struct ipv4_route *route)
 {
-	bool local = ipv4_local(dst);
-
-	if (!ipv4_unicast(dst) || (!local && (!net_eth0 || bound == IPV4_LOOPBACK)))
-		return -ENETUNREACH;
 	if (bound && !ipv4_local(bound))
 		return -EADDRNOTAVAIL;
-	*src = bound ? bound : (local ? dst : IPV4_ETH0);
+	if (ipv4_local(dst)) {
+		*route = (struct ipv4_route){ .dev = loopback, .src = bound ? bound : dst };
+		return 0;
+	}
+	if (!ethernet || bound == IPV4_LOOPBACK)
+		return -ENETUNREACH;
+
+	const struct ipv4_config *config = &ethernet->ipv4;
+	if (!config->addr || !ipv4_ethernet_host(config, dst))
+		return -ENETUNREACH;
+	//下一跳如果在直连网段内，下一跳就是dst本身，直接发起arp解析，不是的话，就必须发给网关
+	u32 next_hop = ipv4_on_link(config, dst) ? dst : config->gateway;
+	if (!next_hop)
+		return -ENETUNREACH;
+	*route = (struct ipv4_route){ .dev = ethernet, .src = config->addr, .next_hop = next_hop };
 	return 0;
 }
 
@@ -57,20 +148,30 @@ struct sk_buff *ipv4_alloc(size_t payload_len)
 
 int ipv4_output(struct sk_buff *skb, u32 src, u32 dst, u8 protocol, u64 deadline)
 {
-	bool local = ipv4_local(dst);
+	struct ipv4_route route;
+	int err = ipv4_route_lookup(src, dst, &route);
+
+	if (err) {
+		kfree_skb(skb);
+		return err;
+	}
+	return ipv4_output_route(skb, &route, dst, protocol, deadline);
+}
+
+int ipv4_output_route(struct sk_buff *skb, const struct ipv4_route *route,
+		      u32 dst, u8 protocol, u64 deadline)
+{
+	bool local = route->dev->type == NETDEV_LOOPBACK;
 	size_t len = skb_len(skb);
-	int err = ipv4_source(src, dst, &src);
 	u8 *ip;
 
-	if (err)
-		goto drop;
 	if (len > IPV4_MTU - IPV4_HEADER_LEN) {
-		err = -EMSGSIZE;
-		goto drop;
+		kfree_skb(skb);
+		return -EMSGSIZE;
 	}
 	if (skb_headroom(skb) < IPV4_HEADER_LEN + (local ? 0 : ETH_HEADER_LEN)) {
-		err = -EINVAL;
-		goto drop;
+		kfree_skb(skb);
+		return -EINVAL;
 	}
 	ip = skb_push(skb, IPV4_HEADER_LEN);
 	memset(ip, 0, IPV4_HEADER_LEN);
@@ -79,20 +180,17 @@ int ipv4_output(struct sk_buff *skb, u32 src, u32 dst, u8 protocol, u64 deadline
 	net_put_be16(ip + 6, 0x4000); /* DF，发送长度受接口 MTU 限制。 */
 	ip[8] = 64;
 	ip[9] = protocol;
-	net_put_be32(ip + 12, src);
+	net_put_be32(ip + 12, route->src);
 	net_put_be32(ip + 16, dst);
 	net_put_be16(ip + 10, inet_checksum(ip, IPV4_HEADER_LEN));
 	if (local)
-		return netdev_xmit(net_lo, skb);
-	return arp_output(skb, ipv4_on_link(dst) ? dst : IPV4_GATEWAY, deadline);
-
-drop:
-	kfree_skb(skb);
-	return err;
+		return netdev_xmit(route->dev, skb);
+	return arp_output(route->dev, skb, route->next_hop, deadline);
 }
 
 void ipv4_input(struct sk_buff *skb)
 {
+	const struct net_device *dev = skb->dev;
 	const u8 *ip = skb->data;
 	u32 src, dst;
 	u16 len;
@@ -106,10 +204,11 @@ void ipv4_input(struct sk_buff *skb)
 		goto drop;
 	src = net_get_be32(ip + 12);
 	dst = net_get_be32(ip + 16);
-	if (skb->dev == net_lo) {
+	if (dev->type == NETDEV_LOOPBACK) {
 		if (!ipv4_local(src) || !ipv4_local(dst))
 			goto drop;
-	} else if (dst != IPV4_ETH0 || !ipv4_unicast(src) || src == IPV4_LOOPBACK || src == IPV4_ETH0) {
+	} else if (!dev->ipv4.addr || dst != dev->ipv4.addr || src == dev->ipv4.addr ||
+		   !ipv4_ethernet_host(&dev->ipv4, src)) {
 		goto drop;
 	}
 	protocol = ip[9];

@@ -11,6 +11,8 @@
 #include <minux/virtio_net.h>
 #include "test.h"
 
+#define QEMU_GATEWAY IPV4_ADDR(10, 0, 2, 2)
+
 struct echo_probe {
 	u32 dst;
 	const void *data;
@@ -44,6 +46,7 @@ void test_ipv4(void)
 	/* RFC 1071 示例，以及相同未对齐字节序列截断为奇数长度。 */
 	static const u8 vector[] = { 0xff, 0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7 };
 	static const u8 max_data[IPV4_MTU - IPV4_HEADER_LEN - 8] = { 0, 1, 2, 3, 0xff };
+	struct net_device *eth = netdev_get_by_name("eth0");
 	u64 pages = buddy_free_pages();
 	size_t objects = slab_allocated_objects();
 
@@ -55,12 +58,12 @@ void test_ipv4(void)
 	      "ICMP: loopback handles an IPv4 packet at the MTU");
 	check(probe_echo(IPV4_LOOPBACK, max_data, sizeof(max_data) + 1) == -EMSGSIZE,
 	      "IPv4: reject payload above the MTU");
-	if (netdev_get_by_name("eth0"))
-		check(probe_echo(IPV4_ETH0, vector, sizeof(vector)) == 0,
+	if (eth && eth->ipv4.addr)
+		check(probe_echo(eth->ipv4.addr, vector, sizeof(vector)) == 0,
 		      "IPv4: route the local Ethernet address through loopback");
 	else
-		check(probe_echo(IPV4_GATEWAY, vector, sizeof(vector)) == -ENETUNREACH,
-		      "IPv4: reject external destination without a NIC");
+		check(probe_echo(QEMU_GATEWAY, vector, sizeof(vector)) == -ENETUNREACH,
+		      "IPv4: reject external destination without a configured NIC");
 	check(buddy_free_pages() == pages && slab_allocated_objects() == objects,
 	      "IPv4: probes reclaim pages and slab objects");
 }
@@ -72,7 +75,7 @@ void test_icmp_gateway(void)
 	size_t objects = slab_allocated_objects();
 
 	check(netdev_get_by_name("eth0") != NULL, "ICMP: QEMU user network supplied eth0");
-	check(probe_echo(IPV4_GATEWAY, payload, sizeof(payload)) == 0,
+	check(probe_echo(QEMU_GATEWAY, payload, sizeof(payload)) == 0,
 	      "ICMP: receive a matching Echo Reply from 10.0.2.2");
 	check(buddy_free_pages() == pages && slab_allocated_objects() == objects,
 	      "ICMP: gateway exchange reclaims pages and slab objects");

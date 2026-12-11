@@ -59,11 +59,13 @@ COMMA := ,
 NET ?= 0
 PCAP ?=
 UDP_PORT ?=
+BOOTARGS ?=
 PCAP_FILE := $(strip $(PCAP))
 NET_ENABLED := $(or $(filter 1,$(NET)),$(PCAP_FILE),$(strip $(UDP_PORT)))
 QEMU_PCAP_ARG = $(subst $(COMMA),$(COMMA)$(COMMA),$(PCAP_FILE))
 BOOT_DISK_PREREQ ?= $(DISK)
 QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) \
+             $(if $(strip $(BOOTARGS)),-append "$(BOOTARGS)") \
              $(if $(NET_ENABLED),$(call qemu_net,$(strip $(UDP_PORT)))) \
              $(if $(PCAP_FILE),$(call qemu_pcap,$(QEMU_PCAP_ARG)))
 ifneq ($(PCAP_FILE),)
