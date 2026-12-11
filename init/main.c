@@ -2,6 +2,7 @@
 #include <minux/block.h>
 #include <minux/fs.h>
 #include <minux/elf.h>
+#include <minux/hwinfo.h>
 #include <minux/init.h>
 #include <minux/irq.h>
 #include <minux/memblock.h>
@@ -31,6 +32,8 @@ void start_kernel(void)
 	u64 nr_free_pages;
 	int err;
 
+	selftest_parse_bootargs();
+	hwinfo_dump(&boot_hwinfo);
 	selftest_report_boot_reservations();
 	if (!buddy_init(&boot_memblock))
 		panic("cannot initialize buddy allocator");

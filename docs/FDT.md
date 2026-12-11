@@ -4,7 +4,7 @@
 
 OpenSBI 通过 `a0` 传入启动 hart 编号，通过 `a1` 传入 DTB 物理地址。`head.S` 建立启动栈、清零 BSS，并在 `a2`、`a3` 中传入内核镜像的物理起止地址，然后调用 `riscv_boot_kernel()`。
 
-RISC-V 入口先安装异常入口，检查 DTB 头部，把内核镜像、DTB、RAM 与固件保留区登记到 `boot_memblock`。随后探测 MMIO，用同一张内存表分配并保留 Sv39 启动页表。切换到高地址栈并撤销低地址映射后，通用入口 `start_kernel()` 使用这张表初始化 buddy。分页后使用的设备描述只保存物理区间、中断配置和时钟频率。[RISC-V 启动入口](../arch/riscv/boot.c) · [通用初始化](../init/main.c)
+RISC-V 入口先安装异常入口，检查 DTB 头部，把内核镜像、DTB、RAM 与固件保留区登记到 `boot_memblock`，同时将平台型号、命令行、CPU 拓扑、控制台、平台设备与 PCIe ECAM 主桥等跨架构硬件信息写入统一的 `boot_hwinfo`。随后收集早期 MMIO，用同一张内存表分配并保留 Sv39 启动页表。切换到高地址栈并撤销低地址映射后，通用入口 `start_kernel()` 仅消费 `boot_memblock` 与 `boot_hwinfo`，不直接依赖 FDT。[统一硬件信息抽象](HWINFO.md) · [RISC-V 启动入口](../arch/riscv/boot.c) · [通用初始化](../init/main.c)
 
 ## 数据如何读取
 
@@ -23,7 +23,7 @@ DTB 是一块连续的扁平字节数据，不是已经展开的 C 节点树。�
 
 ## v0.3 启动内存表
 
-`boot_memblock` 参照 Linux 的 `memblock`，分别记录 RAM 和保留区。两张表都按地址排序，合并相邻或重叠的区间，每张表最多容纳 32 个区间。表放在内核 BSS 中，属于内核镜像的保留范围。
+`boot_memblock` 参照 Linux 的 `memblock`，分别记录 RAM 和保留区。两张表都按地址排序，合并相邻或重叠的区间，每张表最多容纳 128 个区间（同时兼顾后续 x86-64 实机 UEFI 内存图）。表放在内核 BSS 中，属于内核镜像的保留范围。
 
 - **RAM** 来自根节点下启用的 `memory` / `memory@...` 节点的 `reg`。
 - **保留区** 来自启用的 `/reserved-memory` 子节点的静态 `reg`、FDT 头部指向的保留表、内核镜像和 DTB 自身。

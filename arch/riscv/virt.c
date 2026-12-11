@@ -1,51 +1,81 @@
+#include <asm/page.h>
 #include <asm/plic.h>
 #include <asm/selftest.h>
 #include <asm/timer.h>
 #include <asm/uart.h>
 #include <asm/virt.h>
 #include <minux/block.h>
-#include <minux/init.h>
-#include <minux/printk.h>
-#include <minux/fdt.h>
 #include <minux/errno.h>
-#include <minux/page.h>
-#include <minux/virtio_blk.h>
-#include <minux/virtio_net.h>
+#include <minux/fdt.h>
+#include <minux/hwinfo.h>
+#include <minux/init.h>
 #include <minux/limits.h>
 #include <minux/panic.h>
+#include <minux/printk.h>
 #include <minux/string.h>
+#include <minux/virtio_blk.h>
+#include <minux/virtio_net.h>
+
+#define STDOUT_PATH_MAX 64
+
+struct pending_dev_irq {
+	bool has_irq;
+	u32 irq;
+	u32 parent;
+};
+
+struct pending_uart_meta {
+	u32 dev_index;
+	u32 clock_hz;
+	u8 reg_shift;
+	u8 reg_width;
+};
+
+struct soc_node_scan {
+	const char *name;
+	const void *reg;
+	u32 reg_len;
+	bool enabled;
+	bool is_plic;
+	bool is_uart;
+	bool is_virtio_mmio;
+	bool is_rtc;
+	bool is_pci_ecam;
+	bool has_irq;
+	u32 irq;
+	u32 irq_parent;
+	u32 clock_hz;
+	u8 reg_shift;
+	u8 reg_width;
+	u32 bus_start;
+	u32 bus_end;
+	u32 pci_domain;
+	u32 plic_phandle;
+	u32 plic_ndev;
+	u32 plic_s_context;
+};
 
 /* fdt_walk 的回调没有私有参数；启动时只有一个 hart 顺序执行探测。 */
-static struct virt_devices *platform;
-static struct virt_irq_devices *probe;
-static const void *slot_reg;
-static u32 slot_reg_len;
-static u32 slot_irq, slot_irq_parent;
-static bool slot_compatible, slot_enabled;
-static bool in_soc, in_plic, in_uart;
-static bool soc_has_ranges, plic_compatible, uart_compatible;
+static struct hw_info *probe_hw;
+static struct riscv_plic_info *probe_plic;
+static bool in_soc, in_chosen, soc_has_ranges, plic_found;
 static u32 soc_address_cells, soc_size_cells;
-static u32 plic_phandle, uart_interrupt_parent;
+static char stdout_path[STDOUT_PATH_MAX];
+static struct soc_node_scan node_scan;
+static struct pending_dev_irq pending_irqs[HW_MAX_DEVICES];
+static struct pending_uart_meta pending_uarts[HW_MAX_DEVICES];
+static u32 nr_pending_uarts;
 static u32 virtio_net_irq;
 
 /*
- 这个函数是在设备树的 compatible 属性里，查找有没有某个指定的设备名称。
-
-compatible 不是单个普通字符串，而可能是一串以 \0 分隔的字符串，例如：
-"sifive,plic-1.0.0\0riscv,plic0\0"
-参数分别是：`value` 指向这串数据，`len` 是总字节数，`wanted` 是要找的名字。循环每次处理其中一个字符串：
-1. off 指向当前字符串开头；`end` 向后找它的 \0。
-2. 如果到 len 还没找到 \0，数据格式有问题，返回 false，也避免读出边界。
-3. 先比较长度，再用 memcmp 比较内容；完全相同就返回 true。
-4. 没匹配就把 off 移到 \0 后面，检查下一个字符串。
-全部找完仍没匹配，就返回 false。比如在上面的数据中查找 "riscv,plic0"，结果就是 true。
-*/
+ * compatible 属性是一个或多个以 '\0' 分隔的字符串，例如
+ * "sifive,plic-1.0.0\0riscv,plic0\0"。
+ */
 static bool compatible_has(const void *value, u32 len, const char *wanted)
 {
 	const char *strings = value;
 	size_t wanted_len = strlen(wanted);
 
-	/* compatible 是一个或多个以 NUL 结尾的字符串。 */
 	for (u32 off = 0; off < len;) {
 		u32 end = off;
 
@@ -61,46 +91,73 @@ static bool compatible_has(const void *value, u32 len, const char *wanted)
 	return false;
 }
 
-static void read_mmio_reg(const void *value, u32 len,
-			  uintptr_t *base, size_t *size)
+static bool fdt_status_enabled(const void *value, u32 len)
 {
-	u64 address, bytes;
+	return (len == sizeof("ok") && memcmp(value, "ok", len) == 0) ||
+	       (len == sizeof("okay") && memcmp(value, "okay", len) == 0);
+}
+
+static void read_soc_reg(const void *value, u32 len, u64 *base, u64 *size)
+{
 	u32 address_len = soc_address_cells * 4;
 	u32 size_len = soc_size_cells * 4;
 
-	/* 当前 QEMU virt 的设备各只有一组物理地址与长度。 */
 	if (soc_address_cells < 1 || soc_address_cells > 2 ||
 	    soc_size_cells < 1 || soc_size_cells > 2 ||
 	    len != address_len + size_len ||
-	    !fdt_read_cells(value, address_len, soc_address_cells, &address) ||
+	    !fdt_read_cells(value, address_len, soc_address_cells, base) ||
 	    !fdt_read_cells((const u8 *)value + address_len, size_len,
-			    soc_size_cells, &bytes) ||
-	    !bytes || address > ULONG_MAX || bytes > ULONG_MAX ||
-	    address > ULONG_MAX - bytes)
-		panic("invalid QEMU virt MMIO reg");
-	*base = (uintptr_t)address;
-	*size = (size_t)bytes;
+			    soc_size_cells, size) ||
+	    !*size || *base > ULLONG_MAX - *size)
+		panic("invalid QEMU virt /soc reg");
+}
+
+static void copy_stdout_path(const void *value, u32 len)
+{
+	const char *src = value;
+	size_t n = 0;
+
+	while (n + 1 < sizeof(stdout_path) && n < len &&
+	       src[n] != '\0' && src[n] != ':') {
+		stdout_path[n] = src[n];
+		n++;
+	}
+	stdout_path[n] = '\0';
+}
+
+static bool stdout_matches_soc_node(const char *path, const char *node_name)
+{
+	if (!path || strncmp(path, "/soc/", 5) != 0)
+		return false;
+	return strcmp(path + 5, node_name) == 0;
 }
 
 static void probe_node(const char *name, unsigned int depth)
 {
-	if (depth == 1)
+	if (depth == 1) {
 		in_soc = strcmp(name, "soc") == 0;
-	if (depth == 2) {
-		slot_reg = NULL;
-		slot_irq = 0;
-		slot_irq_parent = 0;
-		slot_compatible = false;
-		slot_enabled = true;
-		in_plic = in_soc &&
-			strncmp(name, "interrupt-controller@", 21) == 0;
-		in_uart = in_soc && strncmp(name, "serial@", 7) == 0;
+		in_chosen = strcmp(name, "chosen") == 0;
+	}
+	if (depth == 2 && in_soc) {
+		node_scan = (struct soc_node_scan){
+			.name = name,
+			.enabled = true,
+			.reg_width = 1,
+			.bus_start = 0,
+			.bus_end = 255,
+			.plic_s_context = ~0U,
+		};
 	}
 }
 
 static void probe_property(const char *name, const void *value,
 			   u32 len, unsigned int depth)
 {
+	if (depth == 1 && in_chosen) {
+		if (strcmp(name, "stdout-path") == 0)
+			copy_stdout_path(value, len);
+		return;
+	}
 	if (depth == 1 && in_soc) {
 		if (strcmp(name, "#address-cells") == 0) {
 			if (!fdt_read_u32(value, len, &soc_address_cells))
@@ -116,129 +173,256 @@ static void probe_property(const char *name, const void *value,
 		}
 		return;
 	}
-	if (depth != 2)
+	if (depth != 2 || !in_soc)
 		return;
-	if (in_plic) {
-		if (strcmp(name, "compatible") == 0)
-			plic_compatible = compatible_has(value, len,
-						     "sifive,plic-1.0.0");
-		else if (strcmp(name, "reg") == 0)
-			read_mmio_reg(value, len, &probe->plic_base,
-				      &probe->plic_size);
-		else if (strcmp(name, "phandle") == 0) {
-			if (!fdt_read_u32(value, len, &plic_phandle))
-				panic("invalid PLIC phandle");
-		} else if (strcmp(name, "riscv,ndev") == 0) {
-			if (!fdt_read_u32(value, len, &probe->plic_ndev))
-				panic("invalid PLIC ndev");
-		} else if (strcmp(name, "interrupts-extended") == 0) {
-			const u8 *p = value;
 
-			/* QEMU 的 cpu-intc 使用一个中断 cell：每项是 phandle、cause。 */
-			if (!len || len % 8)
-				panic("invalid PLIC interrupts-extended");
-			for (u32 off = 0; off < len; off += 8) {
-				u32 cause;
+	if (strcmp(name, "compatible") == 0) {
+		node_scan.is_plic = compatible_has(value, len, "sifive,plic-1.0.0");
+		node_scan.is_uart = compatible_has(value, len, "ns16550a");
+		node_scan.is_virtio_mmio = compatible_has(value, len, "virtio,mmio");
+		node_scan.is_rtc = compatible_has(value, len, "google,goldfish-rtc");
+		node_scan.is_pci_ecam = compatible_has(value, len, "pci-host-ecam-generic");
+	} else if (strcmp(name, "reg") == 0) {
+		node_scan.reg = value;
+		node_scan.reg_len = len;
+	} else if (strcmp(name, "status") == 0) {
+		node_scan.enabled = fdt_status_enabled(value, len);
+	} else if (strcmp(name, "interrupts") == 0) {
+		u32 irq;
 
-				if (!fdt_read_u32(p + off + 4, 4, &cause))
-					panic("invalid PLIC interrupt cause");
-				if (cause == 9) { /* S 模式外部中断 */
-					if (probe->plic_s_context != ~0U)
-						panic("multiple PLIC S contexts");
-					probe->plic_s_context = off / 8;
-				}
+		if (fdt_read_u32(value, len, &irq)) {
+			node_scan.has_irq = true;
+			node_scan.irq = irq;
+		}
+	} else if (strcmp(name, "interrupt-parent") == 0) {
+		if (!fdt_read_u32(value, len, &node_scan.irq_parent))
+			node_scan.irq_parent = 0;
+	} else if (strcmp(name, "clock-frequency") == 0) {
+		fdt_read_u32(value, len, &node_scan.clock_hz);
+	} else if (strcmp(name, "reg-shift") == 0) {
+		u32 shift;
+
+		if (fdt_read_u32(value, len, &shift) && shift <= 3)
+			node_scan.reg_shift = (u8)shift;
+	} else if (strcmp(name, "reg-io-width") == 0) {
+		u32 width;
+
+		if (fdt_read_u32(value, len, &width) &&
+		    (width == 1 || width == 2 || width == 4))
+			node_scan.reg_width = (u8)width;
+	} else if (strcmp(name, "bus-range") == 0) {
+		const u8 *p = value;
+
+		if (len != 8 ||
+		    !fdt_read_u32(p, 4, &node_scan.bus_start) ||
+		    !fdt_read_u32(p + 4, 4, &node_scan.bus_end))
+			panic("invalid PCI bus-range in FDT");
+	} else if (strcmp(name, "linux,pci-domain") == 0) {
+		if (!fdt_read_u32(value, len, &node_scan.pci_domain) ||
+		    node_scan.pci_domain > 0xffffU)
+			panic("invalid PCI domain in FDT");
+	} else if (strcmp(name, "phandle") == 0) {
+		fdt_read_u32(value, len, &node_scan.plic_phandle);
+	} else if (strcmp(name, "riscv,ndev") == 0) {
+		fdt_read_u32(value, len, &node_scan.plic_ndev);
+	} else if (strcmp(name, "interrupts-extended") == 0) {
+		const u8 *p = value;
+
+		/* QEMU 的 cpu-intc 使用一个中断 cell：每项是 phandle、cause。 */
+		if (!len || len % 8)
+			panic("invalid PLIC interrupts-extended");
+		for (u32 off = 0; off < len; off += 8) {
+			u32 cause;
+
+			if (!fdt_read_u32(p + off + 4, 4, &cause))
+				panic("invalid PLIC interrupt cause");
+			if (cause == 9) { /* S 模式外部中断 */
+				if (node_scan.plic_s_context != ~0U)
+					panic("multiple PLIC S contexts");
+				node_scan.plic_s_context = off / 8;
 			}
 		}
-	} else if (in_uart) {
-		if (strcmp(name, "compatible") == 0)
-			uart_compatible = compatible_has(value, len, "ns16550a");
-		else if (strcmp(name, "reg") == 0)
-			read_mmio_reg(value, len, &probe->uart_base,
-				      &probe->uart_size);
-		else if (strcmp(name, "interrupt-parent") == 0) {
-			if (!fdt_read_u32(value, len, &uart_interrupt_parent))
-				panic("invalid UART interrupt-parent");
-		} else if (strcmp(name, "interrupts") == 0) {
-			if (!fdt_read_u32(value, len, &probe->uart_irq))
-				panic("invalid UART interrupts");
-		}
-	} else if (in_soc) {
-		if (!strcmp(name, "compatible"))
-			slot_compatible = compatible_has(value, len, "virtio,mmio");
-		else if (!strcmp(name, "reg")) {
-			slot_reg = value;
-			slot_reg_len = len;
-		} else if (!strcmp(name, "interrupts")) {
-			if (!fdt_read_u32(value, len, &slot_irq))
-				slot_irq = 0;
-		} else if (!strcmp(name, "interrupt-parent")) {
-			if (!fdt_read_u32(value, len, &slot_irq_parent))
-				slot_irq_parent = 0;
-		} else if (!strcmp(name, "status")) {
-			slot_enabled = (len == 3 && !memcmp(value, "ok", 3)) ||
-				       (len == 5 && !memcmp(value, "okay", 5));
-		}
+	}
+}
+
+static void record_platform_device(enum hw_device_kind kind,
+				   const char *compatible, bool early_map,
+				   u64 base, u64 size)
+{
+	u32 index = probe_hw->nr_devices;
+	struct hw_device_info *dev =
+		hwinfo_add_device(probe_hw, kind, node_scan.name, compatible, early_map);
+
+	if (!dev)
+		panic("too many platform devices in FDT");
+	if (!hwinfo_device_add_resource(dev, HW_RES_MMIO, base, size, 0))
+		panic("cannot record MMIO resource for %s", node_scan.name);
+	pending_irqs[index] = (struct pending_dev_irq){
+		.has_irq = node_scan.has_irq,
+		.irq = node_scan.irq,
+		.parent = node_scan.irq_parent,
+	};
+	if (kind == HW_DEV_UART) {
+		pending_uarts[nr_pending_uarts++] = (struct pending_uart_meta){
+			.dev_index = index,
+			.clock_hz = node_scan.clock_hz,
+			.reg_shift = node_scan.reg_shift,
+			.reg_width = node_scan.reg_width,
+		};
 	}
 }
 
 static void finish_device(unsigned int depth)
 {
-	uintptr_t base;
-	size_t size;
-	size_t index;
+	u64 base, size;
 
-	if (depth != 2 || !in_soc || !slot_compatible || !slot_enabled)
+	if (depth != 2 || !in_soc || !node_scan.enabled)
 		return;
-	if (!slot_reg || platform->nr_mmio == sizeof(platform->mmio) / sizeof(platform->mmio[0]))
-		panic("missing reg or too many virtio-mmio slots");
-	read_mmio_reg(slot_reg, slot_reg_len, &base, &size);
-	index = platform->nr_mmio - VIRT_IRQ_MMIO_COUNT;
-	platform->virtio_irqs[index].number = slot_irq;
-	platform->virtio_irqs[index].parent = slot_irq_parent;
-	platform->mmio[platform->nr_mmio++] = (struct memblock_region){ base, base + size };
+	if (node_scan.is_plic) {
+		if (!node_scan.reg)
+			panic("missing PLIC reg in FDT");
+		read_soc_reg(node_scan.reg, node_scan.reg_len, &base, &size);
+		if (base > ULONG_MAX || size > ULONG_MAX || base > ULONG_MAX - size)
+			panic("PLIC MMIO outside addressable range");
+		probe_plic->base = (uintptr_t)base;
+		probe_plic->size = (size_t)size;
+		probe_plic->phandle = node_scan.plic_phandle;
+		probe_plic->ndev = node_scan.plic_ndev;
+		probe_plic->s_context = node_scan.plic_s_context;
+		plic_found = true;
+		return;
+	}
+	if (node_scan.is_uart) {
+		if (!node_scan.reg)
+			panic("missing UART reg in FDT");
+		read_soc_reg(node_scan.reg, node_scan.reg_len, &base, &size);
+		record_platform_device(HW_DEV_UART, "ns16550a", true, base, size);
+		return;
+	}
+	if (node_scan.is_virtio_mmio) {
+		if (!node_scan.reg)
+			panic("missing virtio-mmio reg in FDT");
+		read_soc_reg(node_scan.reg, node_scan.reg_len, &base, &size);
+		record_platform_device(HW_DEV_VIRTIO_MMIO, "virtio,mmio", true, base, size);
+		return;
+	}
+	if (node_scan.is_rtc) {
+		if (!node_scan.reg)
+			panic("missing RTC reg in FDT");
+		read_soc_reg(node_scan.reg, node_scan.reg_len, &base, &size);
+		record_platform_device(HW_DEV_RTC, "google,goldfish-rtc", false, base, size);
+		return;
+	}
+	if (node_scan.is_pci_ecam) {
+		struct hw_pci_host host;
+
+		if (!node_scan.reg || node_scan.bus_start > node_scan.bus_end ||
+		    node_scan.bus_end > 255)
+			panic("invalid PCIe ECAM host in FDT");
+		read_soc_reg(node_scan.reg, node_scan.reg_len, &base, &size);
+		host = (struct hw_pci_host){
+			.access = HW_PCI_ACCESS_ECAM,
+			.segment = (u16)node_scan.pci_domain,
+			.bus_start = (u8)node_scan.bus_start,
+			.bus_end = (u8)node_scan.bus_end,
+			.ecam_base = base,
+			.ecam_size = size,
+		};
+		if (!hwinfo_add_pci_host(probe_hw, &host))
+			panic("too many PCI host bridges in FDT");
+	}
 }
 
-void virt_probe_devices(const void *dtb, unsigned long hartid, struct virt_devices *devices)
+void virt_probe_devices(const void *dtb, unsigned long hartid,
+			struct hw_info *hw, struct riscv_plic_info *plic)
 {
-	if (hartid != 0 || !devices)
+	const struct pending_uart_meta *selected_uart = NULL;
+	const struct hw_resource *uart_mmio, *uart_irq;
+
+	if (hartid != 0 || !hw || !plic)
 		panic("only QEMU virt hart 0 is supported");
-	memset(devices, 0, sizeof(*devices));
-	platform = devices;
-	probe = &devices->irq;
-	devices->nr_mmio = VIRT_IRQ_MMIO_COUNT;
-	probe->plic_s_context = ~0U;
+	memset(plic, 0, sizeof(*plic));
+	memset(pending_irqs, 0, sizeof(pending_irqs));
+	nr_pending_uarts = 0;
+	stdout_path[0] = '\0';
+	probe_hw = hw;
+	probe_plic = plic;
+	in_soc = false;
+	in_chosen = false;
+	soc_has_ranges = false;
+	plic_found = false;
+	plic->s_context = ~0U;
 	/* DT 规范的默认值；QEMU /soc 会显式覆盖为 2、2。 */
 	soc_address_cells = 2;
 	soc_size_cells = 1;
+
 	if (!fdt_walk(dtb, probe_node, probe_property, finish_device))
 		panic("invalid FDT while probing QEMU virt devices");
-	if (!soc_has_ranges || !plic_compatible || !uart_compatible ||
-	    !plic_phandle || uart_interrupt_parent != plic_phandle ||
-	    !probe->plic_base || !probe->uart_base ||
-	    probe->plic_s_context == ~0U ||
-	    !probe->plic_ndev || !probe->uart_irq ||
-	    probe->uart_irq > probe->plic_ndev ||
-	    probe->uart_size < 8 || probe->plic_size < 0x200008UL +
-						probe->plic_s_context * 0x1000UL)
-		panic("missing or unsupported QEMU virt IRQ devices");
-	devices->mmio[0] = (struct memblock_region){ probe->plic_base, probe->plic_base + probe->plic_size };
-	devices->mmio[1] = (struct memblock_region){ probe->uart_base, probe->uart_base + probe->uart_size };
-	probe = NULL;
-	platform = NULL;
+
+	if (!soc_has_ranges || !plic_found || !plic->phandle ||
+	    !plic->base || plic->s_context == ~0U || !plic->ndev ||
+	    plic->size < 0x200008UL + plic->s_context * 0x1000UL)
+		panic("missing or unsupported QEMU virt PLIC");
+
+	/* PLIC 节点可能晚于外设出现，遍历结束后再统一校验并挂载中断资源。 */
+	for (u32 i = 0; i < hw->nr_devices; i++) {
+		if (!pending_irqs[i].has_irq ||
+		    pending_irqs[i].parent != plic->phandle ||
+		    !pending_irqs[i].irq ||
+		    pending_irqs[i].irq > plic->ndev)
+			continue;
+		if (!hwinfo_device_add_resource(&hw->devices[i], HW_RES_IRQ,
+						pending_irqs[i].irq, 1, 0))
+			panic("cannot record IRQ resource for %s", hw->devices[i].name);
+	}
+
+	/* 优先选用 /chosen/stdout-path 指向的串口，否则回退到首个 ns16550a。 */
+	for (u32 i = 0; i < nr_pending_uarts; i++) {
+		const struct hw_device_info *dev = &hw->devices[pending_uarts[i].dev_index];
+
+		if (!selected_uart || stdout_matches_soc_node(stdout_path, dev->name))
+			selected_uart = &pending_uarts[i];
+	}
+	if (!selected_uart)
+		panic("missing QEMU virt UART console");
+	uart_mmio = hwinfo_device_get_resource(&hw->devices[selected_uart->dev_index],
+					       HW_RES_MMIO, 0);
+	uart_irq = hwinfo_device_get_resource(&hw->devices[selected_uart->dev_index],
+					      HW_RES_IRQ, 0);
+	if (!uart_mmio || uart_mmio->size < 8 || !uart_irq)
+		panic("missing or unsupported QEMU virt UART resources");
+	hw->console = (struct hw_console_info){
+		.type = HW_CONSOLE_NS16550,
+		.regs = *uart_mmio,
+		.irq = *uart_irq,
+		.clock_hz = selected_uart->clock_hz,
+		.reg_shift = selected_uart->reg_shift,
+		.reg_width = selected_uart->reg_width,
+	};
+
+	probe_hw = NULL;
+	probe_plic = NULL;
 }
 
 static struct block_device *probe_virtio_disk(size_t index, int *probe_err)
 {
-	const struct virt_devices *devices = &virt_boot.devices;
+	const struct hw_device_info *dev;
 	size_t found = 0;
 
-	for (size_t i = VIRT_IRQ_MMIO_COUNT; i < devices->nr_mmio; i++) {
-		const struct memblock_region *slot = &devices->mmio[i];
-		uintptr_t regs = (uintptr_t)arch_phys_to_virt(slot->start);
+	for (unsigned int i = 0;
+	     (dev = hwinfo_find_device(&boot_hwinfo, HW_DEV_VIRTIO_MMIO, i)) != NULL;
+	     i++) {
+		const struct hw_resource *mmio =
+			hwinfo_device_get_resource(dev, HW_RES_MMIO, 0);
+		uintptr_t regs;
 		struct block_device *disk;
-		int err = virtio_blk_probe(regs, slot->end - slot->start,
-					   virt_boot.timebase_frequency, &disk);
+		int err;
 
+		if (!mmio)
+			continue;
+		regs = (uintptr_t)arch_phys_to_virt(mmio->start);
+		err = virtio_blk_probe(regs, (size_t)mmio->size,
+				       virt_boot.timebase_frequency, &disk);
 		if (err == -ENODEV)
 			continue;
 		if (err) {
@@ -277,29 +461,32 @@ struct block_device *arch_probe_test_disk(size_t index)
 
 static void probe_virtio_net(void)
 {
-	const struct virt_devices *devices = &virt_boot.devices;
+	const struct hw_device_info *dev;
 
-	for (size_t i = VIRT_IRQ_MMIO_COUNT; i < devices->nr_mmio; i++) {
-		const struct memblock_region *slot = &devices->mmio[i];
-		size_t index = i - VIRT_IRQ_MMIO_COUNT;
-		u32 irq = devices->virtio_irqs[index].number;
+	for (unsigned int i = 0;
+	     (dev = hwinfo_find_device(&boot_hwinfo, HW_DEV_VIRTIO_MMIO, i)) != NULL;
+	     i++) {
+		const struct hw_resource *mmio =
+			hwinfo_device_get_resource(dev, HW_RES_MMIO, 0);
+		const struct hw_resource *irq =
+			hwinfo_device_get_resource(dev, HW_RES_IRQ, 0);
 		uintptr_t regs;
 		int err;
 
-		if (!irq || irq > devices->irq.plic_ndev || irq == devices->irq.uart_irq ||
-		    devices->virtio_irqs[index].parent != plic_phandle)
+		if (!mmio || !irq || irq->start == boot_hwinfo.console.irq.start)
 			continue;
-		regs = (uintptr_t)arch_phys_to_virt(slot->start);
-		err = virtio_net_probe(regs, slot->end - slot->start, virt_boot.timebase_frequency);
+		regs = (uintptr_t)arch_phys_to_virt(mmio->start);
+		err = virtio_net_probe(regs, (size_t)mmio->size,
+				       virt_boot.timebase_frequency);
 		if (err == -ENODEV)
 			continue;
 		if (err) {
 			pr_err("virtio-net: probe failed: %d\n", err);
 			return;
 		}
-		virtio_net_irq = irq;
-		plic_enable_irq(irq);
-		pr_info("virtio-net: eth0, IRQ %u\n", irq);
+		virtio_net_irq = (u32)irq->start;
+		plic_enable_irq(virtio_net_irq);
+		pr_info("virtio-net: eth0, IRQ %u\n", virtio_net_irq);
 		return;
 	}
 }
@@ -317,12 +504,13 @@ bool virt_handle_irq(u32 irq)
 
 void platform_init_irqs(void)
 {
-	const struct virt_irq_devices *irq = &virt_boot.devices.irq;
+	const struct riscv_plic_info *plic = &virt_boot.plic;
+	const struct hw_console_info *console = &boot_hwinfo.console;
 
-	pr_info("PLIC: base=0x%lx, S context=%u; UART: base=0x%lx, IRQ=%u\n",
-		irq->plic_base, irq->plic_s_context, irq->uart_base, irq->uart_irq);
-	plic_init(irq);
-	uart_init(irq);
+	pr_info("PLIC: base=0x%lx, S context=%u; UART: base=0x%llx, IRQ=%llu\n",
+		plic->base, plic->s_context, console->regs.start, console->irq.start);
+	plic_init(plic);
+	uart_init(console);
 	probe_virtio_net();
 	timer_init(virt_boot.timebase_frequency);
 	pr_info("timer: %u Hz, timebase: %u Hz\n", TIMER_HZ, virt_boot.timebase_frequency);

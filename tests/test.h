@@ -31,6 +31,7 @@ void test_list(void);
 void test_spinlock(void);
 void test_printk(void);
 void test_fdt(void);
+void test_hwinfo(void);
 void test_memblock(void);
 void test_buddy(void);
 void test_slab(void);

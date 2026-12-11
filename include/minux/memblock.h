@@ -3,7 +3,7 @@
 
 #include <minux/types.h>
 
-#define MEMBLOCK_MAX_REGIONS 32
+#define MEMBLOCK_MAX_REGIONS 128
 
 /* 物理字节区间 [start, end)，按地址排序，重叠或相邻的区间已合并。 */
 struct memblock_region {

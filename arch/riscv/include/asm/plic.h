@@ -8,7 +8,7 @@
  * 记住 DTB 找到的 PLIC 地址、S 模式上下文和中断源数量，并把该上下文的
  * 优先级阈值设为 0。这里只准备中断控制器，还没有开启任何具体设备的 IRQ。
  */
-void plic_init(const struct virt_irq_devices *devices);
+void plic_init(const struct riscv_plic_info *plic);
 
 /*
  * 让编号为 irq 的设备中断可以送到当前 S 模式 hart：将其优先级设为 1，

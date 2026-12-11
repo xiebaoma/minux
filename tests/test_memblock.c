@@ -3,6 +3,7 @@
 #include <minux/page.h>
 #include <minux/printk.h>
 #include <minux/selftest.h>
+#include <minux/string.h>
 #include "test.h"
 
 void selftest_report_boot_reservations(void)
@@ -32,8 +33,10 @@ static bool capture_free_range(u64 start, u64 end, void *data)
 
 static void test_free_ranges(void)
 {
-	struct memblock map = { 0 };
+	static struct memblock map;
 	struct free_ranges free = { 0 };
+
+	memset(&map, 0, sizeof(map));
 
 	check(memblock_add(&map, 8 * PAGE_SIZE + 1, 5 * PAGE_SIZE + 1) &&
 	      memblock_add(&map, 3 * PAGE_SIZE + 1, 2 * PAGE_SIZE + 1) &&
@@ -70,10 +73,12 @@ static void test_free_ranges(void)
 
 static void test_range_limits(void)
 {
-	struct memblock map = { 0 };
+	static struct memblock map;
 	struct free_ranges free = { 0 };
 	u64 top = ULLONG_MAX;
 	bool filled = true;
+
+	memset(&map, 0, sizeof(map));
 
 	check(!memblock_add(&map, 0, 0) && !memblock_reserve(&map, top, 1),
 	      "memblock: reject empty or overflowing ranges");
@@ -98,9 +103,11 @@ static void test_range_limits(void)
 
 static void test_alloc_pages(void)
 {
-	struct memblock map = { 0 };
+	static struct memblock map;
 	struct free_ranges free = { 0 };
 	u64 phys = ULLONG_MAX;
+
+	memset(&map, 0, sizeof(map));
 
 	check(memblock_add(&map, 0, 6 * PAGE_SIZE) &&
 	      memblock_reserve(&map, 2 * PAGE_SIZE + 1, 1),

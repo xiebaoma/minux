@@ -10,7 +10,7 @@
 #ifdef CONFIG_SELFTEST
 #include <minux/types.h>
 
-void selftest_set_bootargs(const void *value, size_t len);
+void selftest_parse_bootargs(void);
 bool selftest_ext2_shell_mode(void);
 bool selftest_net_queues_empty(void);
 void selftest_report_boot_reservations(void);
@@ -21,6 +21,7 @@ void run_network_selftests(void);
 long selftest_user_copy(uintptr_t to, uintptr_t from, size_t size);
 long selftest_user_wait(unsigned long action);
 #else
+static inline void selftest_parse_bootargs(void) { }
 static inline void selftest_report_boot_reservations(void) { }
 static inline void run_selftests(void) { }
 static inline void run_rootfs_selftests(void) { }
