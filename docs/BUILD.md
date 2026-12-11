@@ -15,19 +15,59 @@ macOS 与 Linux 使用 RISC-V 交叉编译工具链和宿主机 `e2fsprogs` 构�
 | GNU Make | 3.81 及以上 |
 | Python 3（生成磁盘镜像、运行集成测试） | 3.9 及以上 |
 
-## macOS 交叉编译 x86-64 UEFI 探针
+## macOS 构建与启动 x86-64 UEFI 探针
 
-在 Apple Silicon Mac 上使用 Apple Clang 17.0.0 和 Zig 0.15.2 内置的 LLD 20.1.2 验证。将 `clang` 和 `zig` 加入 `PATH` 后，从仓库根目录构建探针并检查文件头。
+| 用途 | 工具与实测版本 |
+|---|---|
+| 编译 | Apple Clang 17.0.0 |
+| 链接 | Zig 0.15.2 的 `zig lld-link`，LLD 20.1.2 |
+| 制盘 | mtools 4.0.50 提供的 `mformat`、`mmd` 和 `mcopy` |
+| 启动 | `qemu-system-x86_64` 11.1.3 与附带的 OVMF |
+| 构建入口 | GNU Make 3.81 |
+
+这些命令需要在终端的 `PATH` 中。mtools 可用 `brew install mtools` 安装，`mdir` 也由它提供。使用独立的 LLD 时可传 `UEFI_LD=lld-link`，也可用 `UEFI_CC` 指定 Clang 路径。 [Zig 0.15.2 Apple Silicon 下载](https://ziglang.org/download/0.15.2/zig-aarch64-macos-0.15.2.tar.xz)
+
+### 制作启动镜像
 
 ```sh
 make ARCH=x86_64 all
-file build-x86_64/BOOTX64.EFI
-xcrun llvm-objdump -p build-x86_64/BOOTX64.EFI
+file build-x86_64/BOOTX64.EFI build-x86_64/boot-fat32.img
+mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
+make ARCH=x86_64 run
 ```
 
-文件类型应为 x86-64 PE32+，子系统为 `0x000a`（EFI application）。用 QEMU 11.1.3 的 `q35` 和配套 OVMF 从虚拟 USB 加载后，固件控制台输出 `Minux v4.1 UEFI probe`。
+`all` 构建 x86-64 PE32+ EFI 应用，并把它放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。OVMF 自动加载探针。探针显示 `Minux v4.1 UEFI probe` 后返回固件，随后 OVMF 的 `UiApp` 绘制设置菜单。按 Ctrl-A 再按 `x` 退出 QEMU。 [v4.1 验收记录](BASELINE-v4.1.md)
 
-可用 `UEFI_CC` 指定 Clang 路径，或用 `UEFI_LD=lld-link` 使用独立安装的 LLD。`make ARCH=x86_64 clean` 清除探针的对象文件和 EFI 文件。
+默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。`make ARCH=x86_64 clean` 清除默认探针和启动镜像。
+
+### 在镜像副本中替换 EFI 文件
+
+构建默认镜像并退出 QEMU 后，在仓库根目录执行以下命令。将 `./candidate.efi` 换成要验证的 x86-64 EFI 应用路径。
+
+```sh
+cp build-x86_64/boot-fat32.img build-x86_64/boot-dev-fat32.img
+mcopy -o -i build-x86_64/boot-dev-fat32.img \
+    ./candidate.efi ::/EFI/BOOT/BOOTX64.EFI
+mdir -i build-x86_64/boot-dev-fat32.img ::/EFI/BOOT
+make ARCH=x86_64 run UEFI_IMAGE=build-x86_64/boot-dev-fat32.img
+```
+
+### 调试 QEMU 启动
+
+如果设置菜单重绘后看不到版本行，可用 `tee` 记录控制台会话。退出 QEMU 后再搜索探针输出。
+
+```sh
+make ARCH=x86_64 run 2>&1 | tee build-x86_64/ovmf.log
+grep -aF 'Minux v4.1 UEFI probe' build-x86_64/ovmf.log
+```
+
+运行期间按 Ctrl-A 再按 `c` 切到 `(qemu)` 监控器。`info block` 查看镜像路径及只读状态，`info registers` 查看寄存器。再按 Ctrl-A、`c` 返回固件控制台。 [QEMU 终端快捷键](https://www.qemu.org/docs/master/system/mux-chardev.html) · [QEMU 监控器命令](https://www.qemu.org/docs/master/system/monitor.html)
+
+可用 `QEMU` 附加日志参数。`guest_errors` 日志只记录对应事件，固件控制台输出仍可用 `tee` 记录。 [QEMU 命令行选项](https://www.qemu.org/docs/master/system/invocation.html)
+
+```sh
+make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qemu.log'
+```
 
 ## macOS / Linux 构建与启动
 
