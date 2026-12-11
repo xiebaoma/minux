@@ -5,14 +5,14 @@ import subprocess
 import unittest
 
 
-def plan(*options, check=True):
+def plan(*options, goal="run", check=True):
     # Exercise the defaults even when the parent was invoked with ARCH or TEST.
     env = os.environ.copy()
     for name in ("ARCH", "TEST", "OS", "MINUX_WINDOWS_BUILD", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
                  "GNUMAKEFLAGS", "MAKEOVERRIDES"):
         env.pop(name, None)
     return subprocess.run(
-        [env.get("MAKE", "make"), "-Bn", "--no-print-directory", *options, "run"],
+        [env.get("MAKE", "make"), "-Bn", "--no-print-directory", *options, goal],
         env=env, capture_output=True, text=True, check=check,
     )
 
@@ -23,6 +23,15 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertEqual(default, plan("ARCH=riscv").stdout)
         self.assertIn("-kernel build/minux.elf", default)
         self.assertNotIn("-DCONFIG_SELFTEST", default)
+
+    def test_x86_64_builds_efi_probe(self):
+        build = plan("ARCH=x86_64", goal="all").stdout
+        self.assertIn("--target=x86_64-pc-windows-msvc", build)
+        self.assertIn("/subsystem:efi_application", build)
+        self.assertIn("build-x86_64/BOOTX64.EFI", build)
+        self.assertNotIn("arch/riscv/", build)
+        self.assertNotIn("minux.elf", build)
+        self.assertNotIn("disk.ext2", build)
 
     def test_arch_suites_and_probes_only_join_selftest_kernel(self):
         release = plan("ARCH=riscv").stdout

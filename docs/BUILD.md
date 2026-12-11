@@ -17,21 +17,17 @@ macOS 与 Linux 使用 RISC-V 交叉编译工具链和宿主机 `e2fsprogs` 构�
 
 ## macOS 交叉编译 x86-64 UEFI 探针
 
-在 Apple Silicon Mac 上使用 Apple Clang 17.0.0 和 Zig 0.15.2 内置的 LLD 20.1.2 验证。从仓库根目录执行以下命令生成 EFI 应用并检查文件头。
+在 Apple Silicon Mac 上使用 Apple Clang 17.0.0 和 Zig 0.15.2 内置的 LLD 20.1.2 验证。将 `clang` 和 `zig` 加入 `PATH` 后，从仓库根目录构建探针并检查文件头。
 
 ```sh
-mkdir -p build/x86_64-probe
-clang --target=x86_64-pc-windows-msvc -std=c11 -ffreestanding \
-    -fno-stack-protector -Wall -Wextra -Werror -pedantic -O2 \
-    -c arch/x86_64/uefi/probe.c -o build/x86_64-probe/probe.obj
-zig lld-link /machine:x64 /subsystem:efi_application /entry:efi_main \
-    /nodefaultlib /timestamp:0 /out:build/x86_64-probe/BOOTX64.EFI \
-    build/x86_64-probe/probe.obj
-file build/x86_64-probe/BOOTX64.EFI
-xcrun llvm-objdump -p build/x86_64-probe/BOOTX64.EFI
+make ARCH=x86_64 all
+file build-x86_64/BOOTX64.EFI
+xcrun llvm-objdump -p build-x86_64/BOOTX64.EFI
 ```
 
 文件类型应为 x86-64 PE32+，子系统为 `0x000a`（EFI application）。用 QEMU 11.1.3 的 `q35` 和配套 OVMF 从虚拟 USB 加载后，固件控制台输出 `Minux v4.1 UEFI probe`。
+
+可用 `UEFI_CC` 指定 Clang 路径，或用 `UEFI_LD=lld-link` 使用独立安装的 LLD。`make ARCH=x86_64 clean` 清除探针的对象文件和 EFI 文件。
 
 ## macOS / Linux 构建与启动
 
