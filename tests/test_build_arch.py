@@ -33,6 +33,17 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertNotIn("minux.elf", build)
         self.assertNotIn("disk.ext2", build)
 
+    def test_x86_64_runs_fat32_uefi_image(self):
+        launch = plan("ARCH=x86_64").stdout
+        self.assertIn("build-x86_64/boot-fat32.img", launch)
+        self.assertIn("-C -F", launch)
+        self.assertIn("::/EFI/BOOT/BOOTX64.EFI", launch)
+        self.assertIn("-machine q35 -accel tcg", launch)
+        self.assertIn("if=pflash,format=raw,readonly=on", launch)
+        self.assertIn("ovmf-vars.XXXXXX", launch)
+        self.assertIn("-device usb-storage,drive=boot,bootindex=1", launch)
+        self.assertNotIn("-kernel ", launch)
+
     def test_arch_suites_and_probes_only_join_selftest_kernel(self):
         release = plan("ARCH=riscv").stdout
         selftest = plan("ARCH=riscv", "TEST=1").stdout
