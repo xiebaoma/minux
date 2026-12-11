@@ -32,12 +32,14 @@ static u32 context_offset(void)
 	return PLIC_CONTEXT + plic_context * PLIC_CONTEXT_STRIDE;
 }
 
-void plic_init(const struct virt_irq_devices *devices)
+void plic_init(const struct riscv_plic_info *plic)
 {
-	plic_base = (uintptr_t)arch_phys_to_virt(devices->plic_base);
-	plic_size = devices->plic_size;
-	plic_context = devices->plic_s_context;
-	plic_ndev = devices->plic_ndev;
+	if (!plic || !plic->base || !plic->size)
+		panic("invalid PLIC configuration");
+	plic_base = (uintptr_t)arch_phys_to_virt(plic->base);
+	plic_size = plic->size;
+	plic_context = plic->s_context;
+	plic_ndev = plic->ndev;
 
 	/* 阈值 0 接受所有正优先级中断；具体来源由 enable 位控制。 */
 	plic_write(context_offset() + PLIC_THRESHOLD, 0);

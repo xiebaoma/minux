@@ -5,6 +5,7 @@
 #include <minux/selftest.h>
 #include <minux/console.h>
 #include <minux/fs.h>
+#include <minux/hwinfo.h>
 #include <minux/printk.h>
 #include <minux/reboot.h>
 #include <minux/string.h>
@@ -21,6 +22,7 @@ static const struct test_suite suites[] = {
 	{ "spinlock", test_spinlock },
 	{ "printk", test_printk },
 	{ "fdt",    test_fdt },
+	{ "hwinfo", test_hwinfo },
 	{ "memblock", test_memblock },
 	{ "buddy",  test_buddy },
 	{ "slab",   test_slab },
@@ -53,23 +55,21 @@ bool selftest_ext2_shell_mode(void)
 	return ext2_persistence == EXT2_PERSIST_SHELL;
 }
 
-void selftest_set_bootargs(const void *value, size_t len)
+void selftest_parse_bootargs(void)
 {
-	static const char write[] = "minux.test=ext2-write";
-	static const char verify[] = "minux.test=ext2-verify";
-	static const char shell[] = "minux.test=ext2-shell";
-	static const char net[] = "minux.test=virtio-net";
-	static const char network[] = "minux.test=network";
+	char mode[32];
 
-	if (len == sizeof(write) && !memcmp(value, write, len))
+	if (!hwinfo_cmdline_get(&boot_hwinfo, "minux.test", mode, sizeof(mode)))
+		return;
+	if (strcmp(mode, "ext2-write") == 0)
 		ext2_persistence = EXT2_PERSIST_WRITE;
-	else if (len == sizeof(verify) && !memcmp(value, verify, len))
+	else if (strcmp(mode, "ext2-verify") == 0)
 		ext2_persistence = EXT2_PERSIST_VERIFY;
-	else if (len == sizeof(shell) && !memcmp(value, shell, len))
+	else if (strcmp(mode, "ext2-shell") == 0)
 		ext2_persistence = EXT2_PERSIST_SHELL;
-	else if (len == sizeof(net) && !memcmp(value, net, len))
+	else if (strcmp(mode, "virtio-net") == 0)
 		test_net_irq = true;
-	else if (len == sizeof(network) && !memcmp(value, network, len))
+	else if (strcmp(mode, "network") == 0)
 		test_user_network = true;
 }
 

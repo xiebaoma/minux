@@ -90,9 +90,11 @@ void paging_init(struct memblock *map, const struct memblock_region *mmio,
 		 size_t nr_mmio, void (*next)(void))
 {
 	/* 快照保留页表分配前的空闲区间，使新页表也落在可访问的 RAM 内。 */
-	struct memblock usable_ram = *map;
+	static struct memblock usable_ram;
 	struct boot_paging paging = { .map = map };
 	u64 root_pa;
+
+	usable_ram = *map;
 
 	if (map->memory.count &&
 	    map->memory.regions[map->memory.count - 1].end > SV39_LOW_END)

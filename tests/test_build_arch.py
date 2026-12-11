@@ -49,7 +49,8 @@ class BuildSelectionTest(unittest.TestCase):
         selftest = plan("ARCH=riscv", "TEST=1").stdout
         self.assertIn("-kernel build/test/minux.elf", selftest)
         self.assertIn("-DCONFIG_SELFTEST", selftest)
-        for name in ("test_sv39", "sv39_probe", "user_probe", "user_fault_probe", "user_wait_probe"):
+        for name in ("test_hwinfo_riscv", "test_sv39", "sv39_probe", "user_probe",
+                     "user_fault_probe", "user_wait_probe"):
             obj = f"arch/riscv/tests/{name}.o"
             self.assertNotIn(obj, release)
             self.assertIn(f"build/test/{obj}", selftest)

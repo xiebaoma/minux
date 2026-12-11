@@ -2,6 +2,7 @@
 #include <asm/plic.h>
 #include <asm/uart.h>
 #include <minux/console.h>
+#include <minux/panic.h>
 
 #define UART_RBR 0 /* 读：接收字符；写：发送字符 THR。 */
 #define UART_IER 1
@@ -30,10 +31,14 @@ static void uart_write(u32 offset, u8 value)
 	*(volatile u8 *)(uart_base + offset) = value;
 }
 
-void uart_init(const struct virt_irq_devices *devices)
+void uart_init(const struct hw_console_info *console)
 {
-	uart_base = (uintptr_t)arch_phys_to_virt(devices->uart_base);
-	uart_irq = devices->uart_irq;
+	if (!console || console->type != HW_CONSOLE_NS16550 ||
+	    console->regs.type != HW_RES_MMIO ||
+	    console->irq.type != HW_RES_IRQ)
+		panic("missing or unsupported ns16550 MMIO console in hwinfo");
+	uart_base = (uintptr_t)arch_phys_to_virt(console->regs.start);
+	uart_irq = (u32)console->irq.start;
 
 	/* 保留 OpenSBI 设置的波特率，清 DLAB 后偏移 1 才是 IER。 */
 	uart_write(UART_LCR, uart_read(UART_LCR) & ~UART_LCR_DLAB);
