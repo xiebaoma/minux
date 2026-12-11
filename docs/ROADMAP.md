@@ -40,42 +40,6 @@
 
 TCP 与流式套接字、HTTP、DNS、DHCP 和跨机联调移到 4.0 发布之后，版本待定。恢复 TCP 开发时，先在 `lo` 上验证阻塞建连、短数据双向传输和正常关闭，再分步扩展重传、流控和宿主机互通。
 
-## v3.5 发布验收
-
-2026-12-10 在 macOS 15.7.4 上使用 GCC 16.2.0、binutils 2.47.20260726、QEMU 11.1.3 和 e2fsprogs 1.47.4，从空构建目录运行 `make test all`。两张测试盘各通过 42 组、1399 项内核检查及串口回归，磁盘子程序分别返回 42 和 73。ext2 重启回归通过，`e2fsck -fn` 返回 0。 [测试入口](../Makefile)
-
-- `udpcat` 通过回环与宿主机双向收发验收，逐字节核对 0、17 和 1472 字节负载。1473 字节输入报错且未发包，接收超时返回 1，Ctrl-C 后可在同一端口重新接收。 [网络回归](../tests/test_qemu_network.py)
-- 三种长度的宿主机负载经 `tee` 写入 ext2 并传给 `cksum`，只读重启后读回字节与校验值均匹配。正式镜像通过 `make run UDP_PORT=...` 完成双向收发，`/disk/udp-note` 重启前后的校验值及字节数均为 `1385520801 10`，宿主机 `e2fsck -fn` 返回 0。 [宿主机联调用法](BUILD.md#用-udpcat-和宿主机交换数据报)
-
-## v3.4 发布验收
-
-2026-12-10 在 macOS 15.7.4 arm64 上使用 GCC 16.2.0、binutils 2.47.20260726、QEMU 11.1.3 和 e2fsprogs 1.47.4 完成 `make test`、`make all` 与冷启动抓包复现，编译和链接均无告警。 [网络文档](NET.md) · [测试入口](../Makefile#L120)
-
-| 场景 | 内核自测 | 验收结果 |
-|---|---:|---|
-| `disk.ext2` | 42 组，1399/1399 通过 | 串口、ARP 超时重解析及扇区读回通过，磁盘子程序返回 42 |
-| `disk-alt.ext2` | 42 组，1399/1399 通过 | 串口、ARP 超时重解析及扇区读回通过，磁盘子程序返回 73 |
-| QEMU 用户网络 | 20 组，557/557 通过 | 网关 ICMP、shell `ping`、双向 UDP 与 `eth0` `pcap` 抓包校验通过 |
-
-- `ARP` 套件扩展至 14/14 项检查：验证跨网段目标 `203.0.113.7` 首次触发网关 `10.0.2.2` ARP 解析并在 1 秒后以 `-ETIMEDOUT` 超时后，再次发送会重新发出广播 ARP Request 并排队后续报文；收到网关 ARP Reply（`02:00:00:00:00:02`）后按序发出全部待发帧并复用缓存，随后确认接收队列、ARP 队列与 virtio-net TX 描述符排空，buddy 空闲页与 slab 活跃对象计数恢复。 [ARP 自测](../tests/test_ipv4.c) · [宿主机链路回归](../tests/test_uart_irq.py)
-- 正式镜像冷启动执行 `make run NET=1 PCAP=build/eth0.pcap` 并在 shell 运行 `ping -c 1 10.0.2.2`，`tcpdump -nn -e -r build/eth0.pcap` 按序记录到网关 ARP Request/Reply 与 ICMP Echo Request/Reply 共 4 帧。
-- 独立网络阶段执行 `make test-network PCAP=build/test/network.pcap`，`tests/test_qemu_network.py` 与 `tcpdump` 均确认抓包中包含冷启动网关 ARP Request/Reply、ICMP Echo Request/Reply，以及 `hostfwd` 与客体主动两个方向的 17B/1472B UDP 往返报文。
-- ext2 临时镜像持久化回归（写入 7/7、只读重启 4/4、shell 写入与只读重启校验及 `e2fsck -fn` 返回 0）全部通过。
-
-## v3.3 发布验收
-
-2026-12-09 在 macOS 15.7.4 arm64 上使用独立空构建目录执行 `make test V=1` 和 `make all`。GCC 16.2.0、binutils 2.47.20260726、QEMU 11.1.3 和 e2fsprogs 1.47.4 完成构建与验收，编译和链接均无告警。 [测试入口](../Makefile#L109)
-
-| 场景 | 内核自测 | 验收结果 |
-|---|---:|---|
-| `disk.ext2` | 42 组，1391/1391 通过 | 串口及扇区读回通过，磁盘子程序返回 42 |
-| `disk-alt.ext2` | 42 组，1391/1391 通过 | 串口及扇区读回通过，磁盘子程序返回 73 |
-| QEMU 用户网络 | 20 组，557/557 通过 | 网关 ICMP、shell 中的 `ping` 和双向 UDP 通过 |
-
-- 双盘均用宿主机逐字节核对 64 帧 virtio-net 往返，验证 ARP 排队、IPv4/ICMP 报文检查、回环及 UDP 和 ICMP 套接字。 [串口回归](../tests/test_uart_irq.py)
-- 独立网络阶段通过客体主动发送和宿主机经 `hostfwd=udp` 主动发送两条路径。每条路径各往返一份 17 字节和一份 1472 字节负载，两端逐字节核对。 `UDP user network` 通过 7/7 项检查，确认关闭套接字后接收队列和 ARP 队列排空、virtio TX 描述符回收、buddy 空闲页与 slab 活跃对象计数恢复。 [宿主机脚本](../tests/test_qemu_network.py) · [资源回收检查](../tests/test_user_wait.c)
-- ext2 临时镜像通过内核写入（7/7）、只读重启读回（4/4）及 shell 写入后只读重启，`e2fsck -fn` 返回 0。正式镜像使用 `NET=1` 启动并成功 Ping 网关，写入 `/disk/v33-release-note` 后复用同一数据盘重启，读回 `minux-v3.3`，两次 `cksum` 均为 `503772294 11 /disk/v33-release-note`，宿主机 `e2fsck -fn` 返回 0。 [持久化脚本](../tools/test_ext2_persistence.py)
-
 ## 文档约定
 
 各子系统的设计文档放在 `docs/` 下，内容包括数据结构、关键流程、与 Linux 实现的对照，以及取舍说明。
