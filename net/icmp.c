@@ -101,10 +101,10 @@ static void set_checksum(u8 *icmp, size_t len)
 
 static int ping_send(struct inet_dgram *sock, struct sk_buff *skb, struct inet_endpoint dest)
 {
+	struct ipv4_route route;
 	u8 *icmp = skb->data;
 	size_t len = skb_len(skb);
 	unsigned long flags;
-	u32 src;
 	u16 id;
 	int err;
 
@@ -113,7 +113,7 @@ static int ping_send(struct inet_dgram *sock, struct sk_buff *skb, struct inet_e
 		return -EINVAL;
 	}
 	flags = arch_local_irq_save();
-	err = ipv4_source(sock->local.addr, dest.addr, &src);
+	err = ipv4_route_lookup(sock->local.addr, dest.addr, &route);
 	if (!err && !sock->local.port && ping_bind(sock, (struct inet_endpoint){ 0 }))
 		err = -EAGAIN;
 	id = sock->local.port;
@@ -125,7 +125,7 @@ static int ping_send(struct inet_dgram *sock, struct sk_buff *skb, struct inet_e
 	/* 用户指定类型、序号和负载，内核写入套接字标识符和校验和。 */
 	net_put_be16(icmp + 4, id);
 	set_checksum(icmp, len);
-	return ipv4_output(skb, src, dest.addr, IPPROTO_ICMP, 0);
+	return ipv4_output_route(skb, &route, dest.addr, IPPROTO_ICMP, 0);
 }
 
 const struct inet_dgram_ops icmp_dgram_ops = {

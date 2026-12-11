@@ -3,8 +3,10 @@
 
 #include <minux/types.h>
 
+struct net_device;
+
 /* 当前平台只挂载一张使用现代 MMIO 接口的 virtio 网卡。 */
-int virtio_net_probe(uintptr_t regs, size_t size, u32 clock_hz);
+int virtio_net_probe(uintptr_t regs, size_t size, u32 clock_hz, struct net_device **out);
 void virtio_net_handle_interrupt(void);
 
 #ifdef CONFIG_SELFTEST

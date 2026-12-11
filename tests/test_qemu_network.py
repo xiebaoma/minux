@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+from test_uart_irq import NET_MAC, NET_PEER_MAC, arp_frame, internet_checksum, read_net_frame, send_net_frames
+
 
 PROMPT = rb"minux\$ "
 HOST = "127.0.0.1"
@@ -98,9 +100,9 @@ class Console:
         return bytes(self.output[start:prompt.start()]), prompt.end()
 
 
-def run_qemu(command, verbose, test):
+def run_qemu(command, verbose, test, *, pass_fds=()):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT) as qemu:
+                          stderr=subprocess.STDOUT, pass_fds=pass_fds) as qemu:
         console = Console(qemu, verbose)
         try:
             test(console)
@@ -358,6 +360,84 @@ def verify_pcap(path, listener_port):
         raise RuntimeError(f"pcap missing guest-initiated UDP lengths: out={sorted(udp_out)}, reply={sorted(udp_out_reply)}")
 
 
+def send_peer_ipv4(net, src, dst, protocol, payload):
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), 0, 0x4000, 64,
+                     protocol, 0, src, dst)
+    ip = ip[:10] + struct.pack("!H", internet_checksum(ip)) + ip[12:]
+    frame = NET_MAC + NET_PEER_MAC + b"\x08\x00" + ip + payload
+    send_net_frames(net, [frame.ljust(60, b"\0")])
+
+
+def receive_guest_ipv4(reply, src, dst, protocol):
+    frame = read_net_frame(reply)
+    ip = frame[14:34]
+    if (frame[:14] != NET_PEER_MAC + NET_MAC + b"\x08\x00" or len(ip) != 20 or
+            ip[0] != 0x45 or ip[9] != protocol or ip[12:20] != src + dst or internet_checksum(ip)):
+        raise RuntimeError(f"unexpected guest IPv4 frame: {frame.hex()}")
+    length = int.from_bytes(ip[2:4], "big")
+    if not 20 <= length <= len(frame) - 14:
+        raise RuntimeError("invalid guest IPv4 total length")
+    return frame[34:14 + length]
+
+
+def check_static_lan(console, net, reply, offlink):
+    guest = socket.inet_aton("192.168.77.2")
+    peer = socket.inet_aton("192.168.77.1")
+    prompt = console.wait_for(PROMPT).end()
+    output, prompt = console.command(b"ping -c 1 " + offlink.encode(), prompt)
+    require_exits(output, (b"ping",), 2)
+    if b"ping: Network is unreachable\r\n" not in output:
+        raise RuntimeError("off-link traffic should fail immediately without a default route")
+
+    output, prompt = console.command(b"ping -c 1 192.168.77.2", prompt)
+    require_exits(output, (b"ping",))
+    console.send(b"ping -c 1 -W 3 192.168.77.1\n")
+    if read_net_frame(reply) != arp_frame(NET_MAC, guest, None, peer):
+        raise RuntimeError("configured local address or directly connected next hop is wrong")
+    send_net_frames(net, [arp_frame(NET_PEER_MAC, peer, NET_MAC, guest)])
+    request = receive_guest_ipv4(reply, guest, peer, 1)
+    if len(request) < 8 or request[:2] != b"\x08\x00" or internet_checksum(request):
+        raise RuntimeError("invalid ICMP Echo Request on the configured subnet")
+    echo = b"\0" * 4 + request[4:]
+    echo = echo[:2] + struct.pack("!H", internet_checksum(echo)) + echo[4:]
+    send_peer_ipv4(net, peer, guest, 1, echo)
+    done = console.wait_for(PROMPT, prompt)
+    require_exits(console.output[prompt:done.start()], (b"ping",))
+    prompt = done.end()
+
+    console.send(b"udpcat -l -W 3 192.168.77.2 42001 | udpcat 192.168.77.1 42002\n")
+    exec_udp = rb"user task \d+: exec /bin/udpcat\r\n"
+    started = console.wait_for(exec_udp, prompt).end()
+    started = console.wait_for(exec_udp, started).end()
+    # Allow the receiving process to bind after the exec trace.
+    time.sleep(0.05)
+    payload = b"static\x00IPv4"
+    udp = struct.pack("!HHHH", 42002, 42001, 8 + len(payload), 0) + payload
+    send_peer_ipv4(net, peer, guest, 17, udp)
+    echo = receive_guest_ipv4(reply, guest, peer, 17)
+    if len(echo) != len(udp) or echo[8:] != payload:
+        raise RuntimeError("UDP round trip changed the payload")
+    source, dest, length, checksum = struct.unpack("!HHHH", echo[:8])
+    pseudo = guest + peer + struct.pack("!BBH", 0, 17, len(echo))
+    if not source or dest != 42002 or length != len(echo) or not checksum or internet_checksum(pseudo + echo):
+        raise RuntimeError("invalid UDP reply on the configured subnet")
+    done = console.wait_for(PROMPT, started)
+    require_exits(console.output[prompt:done.start()], (b"udpcat", b"udpcat"))
+
+
+def run_static_lan(qemu, verbose, prefix, offlink):
+    net, peer = socket.socketpair()
+    with net, peer, net.makefile("rb") as reply:
+        net.settimeout(4)
+        command = qemu + [
+            "-append", f"minux.test=ext2-shell minux.ip=192.168.77.2/{prefix}",
+            "-netdev", f"socket,id=static-net,fd={peer.fileno()}",
+            "-device", f"virtio-net-device,netdev=static-net,mac={NET_MAC.hex(':')}",
+        ]
+        run_qemu(command, verbose, lambda console: check_static_lan(console, net, reply, offlink),
+                 pass_fds=(peer.fileno(),))
+
+
 def main(args):
     print("[ QEMU user network ]", flush=True)
     with tempfile.TemporaryDirectory(prefix="minux-network-") as tmpdir, \
@@ -386,6 +466,8 @@ def main(args):
         verify_pcap(pcap_path, listener_port)
         reboot = [arg.replace("{image}", drive + ",readonly=on") for arg in args.qemu]
         run_qemu(reboot + ["-append", "minux.test=ext2-shell"], args.verbose, check_udpcat_disk)
+        run_static_lan(reboot, args.verbose, 24, "192.168.78.1")
+        run_static_lan(reboot, args.verbose, 26, "192.168.77.65")
     print("[       OK ] ICMP Echo Reply from the QEMU gateway (10.0.2.2)")
     print("[       OK ] UDP guest-initiated and hostfwd round trips (17 and 1472 bytes each)")
     print("[       OK ] UDP queues drained and page frames and slab objects restored")
@@ -393,6 +475,7 @@ def main(args):
     print("[       OK ] shell udpcat (loopback and host UDP, 0/17/1472 bytes, oversize, timeout and Ctrl-C rebind)")
     print("[       OK ] udpcat | tee | cksum (file bytes and cksum match after read-only reboot)")
     print("[       OK ] eth0 pcap capture recorded ARP, ICMP and UDP frames")
+    print("[       OK ] Static IPv4 /24 and /26 (ARP, ICMP, UDP and no off-link route)")
 
 
 if __name__ == "__main__":

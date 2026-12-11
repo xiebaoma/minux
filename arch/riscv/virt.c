@@ -9,7 +9,9 @@
 #include <minux/fdt.h>
 #include <minux/hwinfo.h>
 #include <minux/init.h>
+#include <minux/ipv4.h>
 #include <minux/limits.h>
+#include <minux/netdevice.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
 #include <minux/string.h>
@@ -470,6 +472,7 @@ static void probe_virtio_net(void)
 			hwinfo_device_get_resource(dev, HW_RES_MMIO, 0);
 		const struct hw_resource *irq =
 			hwinfo_device_get_resource(dev, HW_RES_IRQ, 0);
+		struct net_device *nic;
 		uintptr_t regs;
 		int err;
 
@@ -477,13 +480,18 @@ static void probe_virtio_net(void)
 			continue;
 		regs = (uintptr_t)arch_phys_to_virt(mmio->start);
 		err = virtio_net_probe(regs, (size_t)mmio->size,
-				       virt_boot.timebase_frequency);
+				       virt_boot.timebase_frequency, &nic);
 		if (err == -ENODEV)
 			continue;
 		if (err) {
 			pr_err("virtio-net: probe failed: %d\n", err);
 			return;
 		}
+		nic->ipv4 = (struct ipv4_config) {
+			.addr = IPV4_ADDR(10, 0, 2, 15),
+			.netmask = IPV4_ADDR(255, 255, 255, 0),
+			.gateway = IPV4_ADDR(10, 0, 2, 2),
+		};
 		virtio_net_irq = (u32)irq->start;
 		plic_enable_irq(virtio_net_irq);
 		pr_info("virtio-net: eth0, IRQ %u\n", virtio_net_irq);

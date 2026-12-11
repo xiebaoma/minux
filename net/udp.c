@@ -116,38 +116,38 @@ drop:
 	kfree_skb(skb);
 }
 
-static int send_source(struct inet_dgram *sock, u32 dst, struct inet_endpoint *src)
+static int udp_send_route(struct inet_dgram *sock, u32 dst, struct ipv4_route *route, u16 *port)
 {
 	unsigned long irq = arch_local_irq_save();
-	int err = ipv4_source(sock->local.addr, dst, &src->addr);
+	int err = ipv4_route_lookup(sock->local.addr, dst, route);
 
 	if (!err && !sock->local.port && udp_bind(sock, (struct inet_endpoint){ 0 }))
 		err = -EAGAIN;
-	src->port = sock->local.port;
+	*port = sock->local.port;
 	arch_local_irq_restore(irq);
 	return err;
 }
 
 static int udp_send(struct inet_dgram *sock, struct sk_buff *skb, struct inet_endpoint dst)
 {
-	struct inet_endpoint src;
+	struct ipv4_route route;
 	u8 *udp = skb->data;
 	u16 total = skb_len(skb);
-	u16 checksum;
-	int err = dst.port ? send_source(sock, dst.addr, &src) : -EINVAL;
+	u16 checksum, port;
+	int err = dst.port ? udp_send_route(sock, dst.addr, &route, &port) : -EINVAL;
 
 	if (err) {
 		kfree_skb(skb);
 		return err;
 	}
-	net_put_be16(udp, src.port);
+	net_put_be16(udp, port);
 	net_put_be16(udp + 2, dst.port);
 	net_put_be16(udp + 4, total);
 	net_put_be16(udp + 6, 0);
-	checksum = udp_checksum(udp, total, src.addr, dst.addr);
+	checksum = udp_checksum(udp, total, route.src, dst.addr);
 	/* IPv4 UDP 的零校验字段表示未提供校验和。 */
 	net_put_be16(udp + 6, checksum ? checksum : 0xffff);
-	return ipv4_output(skb, src.addr, dst.addr, IPPROTO_UDP, 0);
+	return ipv4_output_route(skb, &route, dst.addr, IPPROTO_UDP, 0);
 }
 
 const struct inet_dgram_ops udp_dgram_ops = {

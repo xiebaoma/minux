@@ -152,7 +152,7 @@ void virtio_net_handle_interrupt(void)
 }
 
 //探测并初始化网卡
-int virtio_net_probe(uintptr_t regs, size_t size, u32 clock_hz)
+int virtio_net_probe(uintptr_t regs, size_t size, u32 clock_hz, struct net_device **out)
 {
 	struct virtio_net *net = &nic;
 	struct virtio_mmio *transport = &net->transport;
@@ -185,6 +185,7 @@ int virtio_net_probe(uintptr_t regs, size_t size, u32 clock_hz)
 		virtq_add(&net->rx, id);
 	}
 	net->dev.name = "eth0";
+	net->dev.type = NETDEV_ETHERNET;
 	net->dev.xmit = virtio_net_xmit;
 	net->tx_free = VIRTIO_NET_FREE_SLOTS;
 	err = netdev_register(&net->dev);
@@ -192,6 +193,7 @@ int virtio_net_probe(uintptr_t regs, size_t size, u32 clock_hz)
 		return virtio_mmio_fail(transport, err);
 	virtio_mmio_ready(transport);
 	virtio_mmio_notify(transport, &net->rx);
+	*out = &net->dev;
 	return 0;
 }
 
