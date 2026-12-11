@@ -10,6 +10,8 @@ $(error Unsupported ARCH '$(ARCH)': missing $(ARCH_CONFIG))
 endif
 include $(ARCH_CONFIG)
 
+# The x86-64 EFI application has its own build rules in arch/x86_64/Makefile.
+ifneq ($(ARCH),x86_64)
 CC      := $(CROSS_COMPILE)gcc
 LD      := $(CROSS_COMPILE)ld
 AR      := $(CROSS_COMPILE)ar
@@ -269,3 +271,4 @@ clean:
 -include $(USER_OBJS:.o=.d) $(USER_CRT:.o=.d) $(LIBC_OBJS:.o=.d) $(USER_TEST_LIBC_OBJS:.o=.d)
 -include $(BUILD)/tests/user/sh_fork.d
 .SECONDARY: $(USER_INIT:.elf=.o) $(DISK_CHILD:.elf=.o)
+endif
