@@ -20,6 +20,22 @@
 #define PTE_PPN_MASK ((1ULL << SV39_PPN_BITS) - 1)
 #define PTE_LEAF (SV39_READ | SV39_WRITE | SV39_EXEC)
 
+/* minux 的 PTE 是一个 64 位整数，一个页表包括512个页表项
+位		字段			minux 中的含义
+0		V			有效位，0 表示这一项为空
+1		R			可读
+2		W			可写
+3		X			可执行
+4		U			用户态可访问；内核映射不置此位
+5		G			未使用
+6		A			已访问；建叶项时直接预置（make_leaf）
+7		D			脏页；可写叶项预置，COW 解引用时补置
+8		RSW			被借用为 PTE_COW 软件位，是 minux 唯一的自定义语义
+9		RSW			未使用
+10–53	PPN			物理页号（PA>>12），44 位 → 物理地址上限 2^56
+54–63	保留/PBMT/N	未使用
+ */
+
 struct sv39_table {
 	u64 entries[SV39_ENTRIES];
 };
