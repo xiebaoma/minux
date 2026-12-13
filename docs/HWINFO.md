@@ -6,7 +6,7 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 
 1. **架构早期发现层（`arch/*`）**：
    - RISC-V：由 [arch/riscv/boot.c](../arch/riscv/boot.c) 与 [arch/riscv/virt.c](../arch/riscv/virt.c) 在分页前解析 DTB。
-   - x86-64（后续）：`BOOTX64.EFI` 仅在 `ExitBootServices()` 前收集最小固件交接数据（UEFI 内存图、ACPI RSDP、内核加载区间、命令行），由 `arch/x86_64` 早期启动代码解析内存图与 ACPI 表（`MADT`、`MCFG` 等）。
+   - x86-64：`BOOTX64.EFI` 在 `ExitBootServices()` 前记录原始 UEFI 内存图、ACPI RSDP、内核和引导数据占用的物理区间，通过 [x86_boot_info](../arch/x86_64/boot.h) 传给早期内核。内核按固件给出的描述符步长读取内存图，校验 RSDP 签名与 ACPI 1.0 校验和，再经 COM1 输出。统一硬件信息、命令行和 ACPI 子表解析由后续里程碑接入。
 2. **统一硬件信息层（`boot_memblock` + `boot_hwinfo`）**：
    - 物理内存与保留区继续由 [memblock.h](../include/minux/memblock.h) 的 `boot_memblock` 承载（`MEMBLOCK_MAX_REGIONS` 已扩容至 128，适配实机 UEFI 内存图）。
    - 平台标识、命令行、CPU 拓扑、主控制台资源、平台设备资源与 PCIe 主桥窗口由 [hwinfo.h](../include/minux/hwinfo.h) 与 [hwinfo.c](../kernel/hwinfo.c) 中的 `boot_hwinfo` 承载。

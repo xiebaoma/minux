@@ -24,14 +24,22 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("-kernel build/minux.elf", default)
         self.assertNotIn("-DCONFIG_SELFTEST", default)
 
-    def test_x86_64_builds_efi_probe(self):
+    def test_x86_64_builds_loader_and_kernel(self):
         build = plan("ARCH=x86_64", goal="all").stdout
         self.assertIn("--target=x86_64-pc-windows-msvc", build)
         self.assertIn("/subsystem:efi_application", build)
         self.assertIn("build-x86_64/BOOTX64.EFI", build)
+        self.assertIn("--target=x86_64-unknown-none-elf", build)
+        self.assertIn("build-x86_64/minux.elf", build)
+        self.assertIn("::/EFI/BOOT/MINUX.ELF", build)
         self.assertNotIn("arch/riscv/", build)
-        self.assertNotIn("minux.elf", build)
         self.assertNotIn("disk.ext2", build)
+
+    def test_x86_64_can_still_build_the_standalone_probe(self):
+        build = plan("ARCH=x86_64", goal="probe").stdout
+        self.assertIn("arch/x86_64/uefi/probe.c", build)
+        self.assertIn("build-x86_64/probe/BOOTX64.EFI", build)
+        self.assertNotIn("minux.elf", build)
 
     def test_x86_64_runs_fat32_uefi_image(self):
         launch = plan("ARCH=x86_64").stdout

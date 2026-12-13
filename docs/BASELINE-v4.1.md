@@ -1,6 +1,6 @@
 # Minux v4.1 验收记录
 
-2026-12-11 在 macOS 15.7.4 arm64 上用 GNU Make 3.81 和 QEMU 11.1.3 验证 v4.1。x86-64 使用 Apple Clang 17.0.0、Zig 0.15.2 内置的 LLD 20.1.2 和 mtools 4.0.50。RISC-V 使用 GCC 16.2.0、binutils 2.47.20260726、Python 3.9.6、e2fsprogs 1.47.4 和 OpenSBI 1.8.1。 [工具依赖和启动说明](BUILD.md#macos-构建与启动-x86-64-uefi-探针)
+2026-12-11 在 macOS 15.7.4 arm64 上用 GNU Make 3.81 和 QEMU 11.1.3 验证 v4.1。x86-64 使用 Apple Clang 17.0.0、Zig 0.15.2 内置的 LLD 20.1.2 和 mtools 4.0.50。RISC-V 使用 GCC 16.2.0、binutils 2.47.20260726、Python 3.9.6、e2fsprogs 1.47.4 和 OpenSBI 1.8.1。 [工具依赖和启动说明](BUILD.md#macos-构建与启动-x86-64)
 
 ## x86-64 空目录构建与冷启动
 
@@ -32,9 +32,10 @@
 mkdir -p build
 check_dir=$(mktemp -d build/v4.1-check.XXXXXX)
 
-make ARCH=x86_64 ARCH_BUILD_DIR="$check_dir/x86_64" all
-mdir -i "$check_dir/x86_64/boot-fat32.img" ::/EFI/BOOT
-make ARCH=x86_64 ARCH_BUILD_DIR="$check_dir/x86_64" run
+make ARCH=x86_64 ARCH_BUILD_DIR="$check_dir/x86_64" probe
+mdir -i "$check_dir/x86_64/probe/boot-fat32.img" ::/EFI/BOOT
+make ARCH=x86_64 ARCH_BUILD_DIR="$check_dir/x86_64" run \
+    UEFI_IMAGE="$check_dir/x86_64/probe/boot-fat32.img"
 
 make -j4 test all ARCH_BUILD_DIR="$check_dir/riscv" PCAP="$check_dir/riscv/network.pcap" V=1
 make run ARCH_BUILD_DIR="$check_dir/riscv"
