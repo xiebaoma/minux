@@ -10,7 +10,7 @@ $(error Unsupported ARCH '$(ARCH)': missing $(ARCH_CONFIG))
 endif
 include $(ARCH_CONFIG)
 
-# The x86-64 EFI application has its own build rules in arch/x86_64/Makefile.
+# The x86-64 loader and early kernel have their own build rules.
 ifneq ($(ARCH),x86_64)
 CC      := $(CROSS_COMPILE)gcc
 LD      := $(CROSS_COMPILE)ld
