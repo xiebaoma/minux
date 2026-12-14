@@ -52,6 +52,18 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("-device usb-storage,drive=boot,bootindex=1", launch)
         self.assertNotIn("-kernel ", launch)
 
+    def test_x86_64_page_fault_probe_is_isolated(self):
+        normal = plan("ARCH=x86_64").stdout
+        fault = plan("ARCH=x86_64", goal="run-fault-test").stdout
+        self.assertIn("arch/x86_64/trap_entry.S", normal)
+        self.assertNotIn("CONFIG_X86_PAGE_FAULT_TEST", normal)
+        self.assertNotIn("page_fault.o", normal)
+        self.assertIn("CONFIG_X86_PAGE_FAULT_TEST", fault)
+        self.assertIn("build-x86_64/fault-test/minux.elf", fault)
+        self.assertIn("build-x86_64/fault-test/boot-fat32.img", fault)
+        self.assertNotIn('"build-x86_64/minux.elf"', fault)
+        self.assertNotIn('"build-x86_64/boot-fat32.img"', fault)
+
     def test_arch_suites_and_probes_only_join_selftest_kernel(self):
         release = plan("ARCH=riscv").stdout
         selftest = plan("ARCH=riscv", "TEST=1").stdout

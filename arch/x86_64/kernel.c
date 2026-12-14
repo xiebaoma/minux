@@ -1,6 +1,7 @@
 #include <minux/memblock.h>
 #include <minux/page.h>
 #include "boot.h"
+#include "trap.h"
 
 #define COM1 0x3f8
 #define UART_DATA 0
@@ -63,6 +64,46 @@ static void serial_hex(uint64_t value)
     }
     serial_write(number);
 }
+
+static _Noreturn void halt(void)
+{
+    for (;;)
+        __asm__ volatile("cli; hlt");
+}
+
+_Noreturn void x86_exception_handler(const struct x86_exception_frame *frame, uint64_t cr2)
+{
+    serial_write("Minux: x86 exception vector=");
+    serial_hex(frame->vector);
+    serial_write(" error=");
+    serial_hex(frame->error_code);
+    serial_write(" RIP=");
+    serial_hex(frame->rip);
+    if (frame->vector == X86_VECTOR_PAGE_FAULT) {
+        serial_write(" CR2=");
+        serial_hex(cr2);
+    }
+    serial_write("\r\n");
+    halt();
+}
+
+#ifdef CONFIG_X86_PAGE_FAULT_TEST
+void x86_page_fault_probe(uint64_t address) __attribute__((visibility("hidden")));
+
+static void run_page_fault_test(void)
+{
+    /* A canonical address outside the loader's low-half identity map. */
+    const uint64_t address = UINT64_C(0xffff800000001000);
+
+    serial_write("Minux: page fault selftest expected RIP=");
+    serial_hex((uintptr_t)x86_page_fault_probe);
+    serial_write(" CR2=");
+    serial_hex(address);
+    serial_write("\r\n");
+    x86_page_fault_probe(address);
+    serial_write("Minux: page fault selftest failed: write returned\r\n");
+}
+#endif
 
 static bool valid_rsdp(uint64_t address)
 {
@@ -190,6 +231,8 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
 {
     serial_init();
     serial_write("Minux v4.3 x86-64 kernel entered\r\n");
+    x86_trap_init();
+    serial_write("Minux: GDT and IDT loaded\r\n");
     const char *error = valid_boot_info(info) ? init_boot_memblock(info) : "invalid UEFI handoff";
     if (error) {
         serial_write("Minux: ");
@@ -197,7 +240,9 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
         serial_write("\r\n");
     } else {
         print_boot_memblock(info);
+#ifdef CONFIG_X86_PAGE_FAULT_TEST
+        run_page_fault_test();
+#endif
     }
-    for (;;)
-        __asm__ volatile("hlt");
+    halt();
 }
