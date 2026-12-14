@@ -110,13 +110,14 @@ static void test_large_allocations(void)
 	}
 }
 
-static void test_irq_restore(void)
+static void test_irq_restore(bool enabled_irq_cases)
 {
 	const size_t sizes[] = { 16, PAGE_SIZE };
 	unsigned long initial_flags = arch_local_irq_save();
 	u64 before = buddy_free_pages();
+	unsigned int irq_states = enabled_irq_cases ? 2 : 1;
 
-	for (unsigned int enabled = 0; enabled < 2; enabled++) {
+	for (unsigned int enabled = 0; enabled < irq_states; enabled++) {
 		unsigned long expected;
 
 		/* 此时设备中断尚未初始化，可临时打开总开关。 */
@@ -142,7 +143,7 @@ static void test_irq_restore(void)
 	arch_local_irq_restore(initial_flags);
 }
 
-void test_slab(void)
+void test_slab_cases(bool enabled_irq_cases)
 {
 	u64 blocks[BUDDY_MAX_ORDER + 1];
 	struct page *raw_page;
@@ -164,8 +165,13 @@ void test_slab(void)
 	test_small_classes();
 	test_reuse();
 	test_large_allocations();
-	test_irq_restore();
+	test_irq_restore(enabled_irq_cases);
 	for (unsigned int order = 0; order <= BUDDY_MAX_ORDER; order++)
 		restored &= blocks[order] == buddy_free_blocks(order);
 	check(restored, "slab: buddy free blocks return to their original counts at every order");
+}
+
+void test_slab(void)
+{
+	test_slab_cases(true);
 }

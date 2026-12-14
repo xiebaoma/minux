@@ -31,6 +31,8 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("build-x86_64/BOOTX64.EFI", build)
         self.assertIn("--target=x86_64-unknown-none-elf", build)
         self.assertIn("build-x86_64/minux.elf", build)
+        self.assertIn("mm/buddy.c", build)
+        self.assertIn("mm/slab.c", build)
         self.assertIn("::/EFI/BOOT/MINUX.ELF", build)
         self.assertNotIn("arch/riscv/", build)
         self.assertNotIn("disk.ext2", build)
@@ -63,6 +65,18 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("build-x86_64/fault-test/boot-fat32.img", fault)
         self.assertNotIn('"build-x86_64/minux.elf"', fault)
         self.assertNotIn('"build-x86_64/boot-fat32.img"', fault)
+
+    def test_x86_64_memory_test_uses_separate_image(self):
+        normal = plan("ARCH=x86_64").stdout
+        memory = plan("ARCH=x86_64", goal="run-memory-test").stdout
+        self.assertNotIn("CONFIG_X86_MEMORY_TEST", normal)
+        self.assertNotIn("tests/test_buddy.c", normal)
+        self.assertIn("CONFIG_X86_MEMORY_TEST", memory)
+        self.assertIn("tests/test_buddy.c", memory)
+        self.assertIn("tests/test_slab.c", memory)
+        self.assertIn("build-x86_64/memory-test/boot-fat32.img", memory)
+        self.assertNotIn("CONFIG_X86_PAGE_FAULT_TEST", memory)
+        self.assertNotIn('"build-x86_64/minux.elf"', memory)
 
     def test_arch_suites_and_probes_only_join_selftest_kernel(self):
         release = plan("ARCH=riscv").stdout

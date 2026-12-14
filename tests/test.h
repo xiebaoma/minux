@@ -35,6 +35,12 @@ void test_hwinfo(void);
 void test_memblock(void);
 void test_buddy(void);
 void test_slab(void);
+
+/* 由架构自测选择整机耗尽与开启中断场景。 */
+void test_buddy_cases(bool exhaust_memory, bool enabled_irq_cases);
+void test_slab_cases(bool enabled_irq_cases);
+bool test_buddy_span_is_usable(u64 phys, u64 pages);
+
 void test_skbuff(void);
 void test_loopback(void);
 void test_virtio_net(void);
