@@ -36,7 +36,7 @@ mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run
 ```
 
-`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核接管后经虚拟 COM1 输出 `Minux v4.2 x86-64 kernel entered`，然后打印 UEFI 内存描述符数量、常规内存页数和 ACPI RSDP 地址，最后停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
+`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核接管后经虚拟 COM1 输出 `Minux v4.3 x86-64 kernel entered`，打印 UEFI 内存统计、ACPI RSDP 及 `memblock` 区间，最后停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
 
 默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。
 
@@ -46,6 +46,8 @@ make ARCH=x86_64 run
 2. 在 Ubuntu 核对板载 COM1 的 I/O 地址和 IRQ，用 RS-232 接到 Mac 并验证 Ubuntu 能发出测试行。Minux 早期控制台使用 I/O `0x3f8`、115200 波特、8N1、无流控。
 3. 用 `build-x86_64/BOOTX64.EFI` 替换 U 盘的 `EFI/BOOT/BOOTX64.EFI`，把 `build-x86_64/minux.elf` 同时复制为 `EFI/BOOT/MINUX.ELF`。这些是放进 QEMU 镜像的同一对文件。当前 EFI 文件未签名，固件须允许加载才能启动。
 4. 打开 Mac 串口终端，再从 U 盘冷启动。保留显示器上的引导阶段和 Mac 收到的内核入口及内存图日志。验收结束后拔掉 U 盘并重启回 Ubuntu。
+
+验收 v4.2 时使用该版本固定的 EFI 和 ELF，并按验收基线核对 SHA-256。 [v4.2 验收基线](BASELINE-v4.2.md#启动文件)
 
 ### 在镜像副本中替换 EFI 文件
 
@@ -65,8 +67,10 @@ make ARCH=x86_64 run UEFI_IMAGE=build-x86_64/boot-dev-fat32.img
 
 ```sh
 make ARCH=x86_64 run 2>&1 | tee build-x86_64/ovmf.log
-grep -aF 'Minux v4.2 x86-64 kernel entered' build-x86_64/ovmf.log
+grep -aF 'Minux v4.3 x86-64 kernel entered' build-x86_64/ovmf.log
 ```
+
+`X86_QEMU_MEMORY` 默认为 `256M`。用 `make ARCH=x86_64 run X86_QEMU_MEMORY=5G` 验证 4 GiB 以上的内存区间。串口的 `memblock RAM` 显示未标为运行时的 UEFI 常规 RAM，`memblock reserved` 显示保留区，`memblock free` 显示扣除保留区后的完整页。各区间使用左闭右开的物理地址。EFI Loader、Boot Services、运行时、ACPI 和 MMIO 区在早期启动阶段保留，UEFI 内存图的空洞排除在可用 RAM 之外。 [UEFI 内存类型](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html#memory-type-usage-after-exitbootservices)
 
 运行期间按 Ctrl-A 再按 `c` 切到 `(qemu)` 监控器。`info block` 查看镜像路径及只读状态，`info registers` 查看寄存器。再按 Ctrl-A、`c` 返回固件控制台。 [QEMU 终端快捷键](https://www.qemu.org/docs/master/system/mux-chardev.html) · [QEMU 监控器命令](https://www.qemu.org/docs/master/system/monitor.html)
 
