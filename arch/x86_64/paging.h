@@ -1,0 +1,22 @@
+#ifndef MINUX_X86_64_PAGING_H
+#define MINUX_X86_64_PAGING_H
+
+#include <stdint.h>
+
+#define X86_DIRECT_MAP_BASE UINT64_C(0xffff800000000000)
+#define X86_DIRECT_MAP_SIZE (UINT64_C(1) << 46)
+
+struct x86_boot_info;
+
+/* Install the kernel page tables, or return a diagnostic on the loader's tables. */
+const char *x86_paging_init(const struct x86_boot_info *info);
+
+static inline uint64_t x86_read_cr3(void)
+{
+    uint64_t value;
+
+    __asm__ volatile("mov %%cr3, %0" : "=r"(value));
+    return value;
+}
+
+#endif
