@@ -68,7 +68,7 @@ v5.0 用现有 IPv4、ICMP 和 UDP 做实机互通验收。TCP 与流式套接�
 2. 将最小 EFI 程序扩展为引导器，约定传给内核的启动参数。加载 ELF 的可加载段，记录已占用区域与 ACPI RSDP，取得最终 UEFI 内存图并完成 `ExitBootServices()` 交接。处理内存图键值失效时重新获取内存图的情况。 [UEFI Boot Services](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html)
 3. 建立能够进入内核的过渡映射和启动栈，引导程序跳到 x86-64 内核入口。由内核直接初始化 COM1 并输出阶段标记。用同一份启动文件在 QEMU 和 G31XC-N100 上复现该日志。
 
-QEMU 已从 FAT32 镜像冷启动并经 COM1 打印内核入口、UEFI 描述符数量和 ACPI RSDP。工控机还需验证 Ubuntu 到 Mac 的串口链路，以及同一对 EFI 和 ELF 文件的冷启动。 [构建与实机步骤](BUILD.md#从工控机的-u-盘启动)
+QEMU 已从 FAT32 镜像冷启动并经 COM1 打印内核入口、UEFI 描述符数量和 ACPI RSDP。硬件齐备后，与 v4.3 一起验证 Ubuntu 到 Mac 的串口链路，以及各版本已在 QEMU 验证的 EFI 和 ELF 文件的实机冷启动。 [v4.2 验收基线](BASELINE-v4.2.md) · [实机步骤](BUILD.md#从工控机的-u-盘启动)
 
 ### v4.3 · 物理内存、页表与异常入口
 
