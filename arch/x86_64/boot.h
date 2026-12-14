@@ -6,6 +6,7 @@
 #define X86_BOOT_MAGIC UINT64_C(0x4d494e5558424f4f)
 #define X86_BOOT_VERSION 1
 #define X86_BOOT_PAGE_SIZE 4096
+#define X86_BOOT_RSDP_SIZE 20
 
 struct x86_boot_range {
     uint64_t base;

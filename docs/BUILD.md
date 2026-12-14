@@ -36,7 +36,7 @@ mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run
 ```
 
-`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核接管后经虚拟 COM1 输出 `Minux v4.3 x86-64 kernel entered`，打印 UEFI 内存统计、ACPI RSDP 及 `memblock` 区间，最后停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
+`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核接管后经虚拟 COM1 输出 `Minux v4.3 x86-64 kernel entered`，切到自己的四级页表并打印 UEFI 内存统计、ACPI RSDP 及 `memblock` 区间，最后停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
 
 默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。
 
@@ -80,6 +80,18 @@ grep -aF 'Minux v4.3 x86-64 kernel entered' build-x86_64/ovmf.log
 make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qemu.log'
 ```
 
+### 内核页表
+
+内核用 ELF `.bss` 中的 2 MiB 工作区建表，UEFI 引导器在交接时已映射这段内存。新页表保留内核装载地址、启动栈与交接数据、UEFI 内存图和 RSDP 所在页的恒等映射。RAM 线性映射从 `0xffff800000000000` 开始，覆盖 `memblock free` 区间和内核段别名。空闲 RAM 可读写且不可执行，使用对齐的 2 MiB 大页和边界处的 4 KiB 页。内存空洞保持未映射。
+
+| 内核段 | ELF 装载地址 | RAM 线性映射别名 |
+|---|---|---|
+| `.text` | 只读、可执行 | 只读、不可执行 |
+| `.rodata` | 只读、不可执行 | 只读、不可执行 |
+| `.data`、`.bss` | 可读写、不可执行 | 可读写、不可执行 |
+
+`Minux: kernel paging CR3=` 同时打印内核和引导器的页表根。该启动路径要求支持 NX 的 CPU 和四级分页的固件交接。 [Intel 分页与权限说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=109)
+
 ### 缺页诊断自测
 
 普通 x86-64 内核加载自己的 GDT 和 CPU 异常向量 0–31 的 IDT，使用当前启动栈输出异常现场后停机。以下命令构建并启动独立的 `build-x86_64/fault-test/boot-fat32.img`。
@@ -89,7 +101,7 @@ make ARCH=x86_64 fault-test
 make ARCH=x86_64 run-fault-test 2>&1 | tee build-x86_64/fault-test/com1.log
 ```
 
-自测先打印预期的 `RIP` 和 `CR2`，再从内核向未映射地址 `0xffff800000001000` 写入。COM1 应报告向量 `0x0e` 和错误码 `0x02`，表示内核态写入一个不在页表中的页。异常行的 `RIP` 应等于测试写指令的运行时地址，`CR2` 应等于预设的目标地址。按 Ctrl-A 再按 `x` 退出 QEMU。 [Intel 缺页错误码说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=244)
+自测在切换到内核页表后打印预期的 `RIP` 和 `CR2`，再向线性映射窗口之外的未映射地址 `0xffffc00000001000` 写入。COM1 应报告向量 `0x0e` 和错误码 `0x02`，表示内核态写入一个不在页表中的页。异常行的 `RIP` 应等于测试写指令的运行时地址，`CR2` 应等于预设的目标地址。按 Ctrl-A 再按 `x` 退出 QEMU。 [Intel 缺页错误码说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=244)
 
 ## macOS / Linux 构建与启动
 

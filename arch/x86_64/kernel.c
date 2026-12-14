@@ -1,6 +1,7 @@
 #include <minux/memblock.h>
 #include <minux/page.h>
 #include "boot.h"
+#include "paging.h"
 #include "trap.h"
 
 #define COM1 0x3f8
@@ -16,7 +17,6 @@
 #define EFI_MEMORY_DESCRIPTOR_VERSION 1
 #define EFI_CONVENTIONAL_MEMORY 7
 #define EFI_MEMORY_RUNTIME (UINT64_C(1) << 63)
-#define RSDP_V1_SIZE 20
 
 _Static_assert(PAGE_SIZE == X86_BOOT_PAGE_SIZE, "x86 boot page size");
 
@@ -92,8 +92,8 @@ void x86_page_fault_probe(uint64_t address) __attribute__((visibility("hidden"))
 
 static void run_page_fault_test(void)
 {
-    /* A canonical address outside the loader's low-half identity map. */
-    const uint64_t address = UINT64_C(0xffff800000001000);
+    /* A canonical address above the kernel's RAM direct map. */
+    const uint64_t address = X86_DIRECT_MAP_BASE + X86_DIRECT_MAP_SIZE + PAGE_SIZE;
 
     serial_write("Minux: page fault selftest expected RIP=");
     serial_hex((uintptr_t)x86_page_fault_probe);
@@ -107,7 +107,7 @@ static void run_page_fault_test(void)
 
 static bool valid_rsdp(uint64_t address)
 {
-    if (!address || address > UINT64_MAX - RSDP_V1_SIZE)
+    if (!address || address > UINT64_MAX - X86_BOOT_RSDP_SIZE)
         return false;
     const uint8_t *rsdp = (const uint8_t *)(uintptr_t)address;
     static const char signature[] = "RSD PTR ";
@@ -116,7 +116,7 @@ static bool valid_rsdp(uint64_t address)
     for (unsigned int i = 0; i < sizeof(signature) - 1; i++)
         if (rsdp[i] != (uint8_t)signature[i])
             return false;
-    for (unsigned int i = 0; i < RSDP_V1_SIZE; i++)
+    for (unsigned int i = 0; i < X86_BOOT_RSDP_SIZE; i++)
         checksum += rsdp[i];
     return checksum == 0;
 }
@@ -166,7 +166,7 @@ static const char *init_boot_memblock(const struct x86_boot_info *info)
         !memblock_reserve(&map, info->kernel.base, info->kernel.size) ||
         !memblock_reserve(&map, info->bootstrap.base, info->bootstrap.size) ||
         !memblock_reserve(&map, info->memory_map.base, info->memory_map.size) ||
-        !memblock_reserve(&map, info->rsdp, RSDP_V1_SIZE))
+        !memblock_reserve(&map, info->rsdp, X86_BOOT_RSDP_SIZE))
         return "memblock reserved region table full";
     if (!map.memory.count)
         return "no UEFI conventional memory";
@@ -215,7 +215,7 @@ static void print_boot_memblock(const struct x86_boot_info *info)
     print_range("boot kernel", info->kernel.base, info->kernel.base + info->kernel.size);
     print_range("boot storage", info->bootstrap.base, info->bootstrap.base + info->bootstrap.size);
     print_range("boot memory map", info->memory_map.base, info->memory_map.base + info->memory_map.size);
-    print_range("boot RSDP", info->rsdp, info->rsdp + RSDP_V1_SIZE);
+    print_range("boot RSDP", info->rsdp, info->rsdp + X86_BOOT_RSDP_SIZE);
 
     for (unsigned int i = 0; i < memory->count; i++)
         print_range("memblock RAM", memory->regions[i].start, memory->regions[i].end);
@@ -234,15 +234,27 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
     x86_trap_init();
     serial_write("Minux: GDT and IDT loaded\r\n");
     const char *error = valid_boot_info(info) ? init_boot_memblock(info) : "invalid UEFI handoff";
+    uint64_t loader_cr3 = x86_read_cr3();
+
+    if (!error)
+        error = x86_paging_init(info);
     if (error) {
         serial_write("Minux: ");
         serial_write(error);
         serial_write("\r\n");
-    } else {
-        print_boot_memblock(info);
-#ifdef CONFIG_X86_PAGE_FAULT_TEST
-        run_page_fault_test();
-#endif
+        halt();
     }
+
+    serial_write("Minux: kernel paging CR3=");
+    serial_hex(x86_read_cr3());
+    serial_write(" loader CR3=");
+    serial_hex(loader_cr3);
+    serial_write(" direct map=");
+    serial_hex(X86_DIRECT_MAP_BASE);
+    serial_write("\r\n");
+    print_boot_memblock(info);
+#ifdef CONFIG_X86_PAGE_FAULT_TEST
+    run_page_fault_test();
+#endif
     halt();
 }

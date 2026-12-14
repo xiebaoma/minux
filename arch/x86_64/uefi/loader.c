@@ -246,7 +246,7 @@ efi_status EFIAPI efi_main(void *image, struct efi_system_table *st)
     struct boot_mapping mapping = {storage, 1, cr4 & (1 << 12) ? 48 : 39};
     uint64_t start = (uintptr_t)x86_enter_kernel;
     struct x86_boot_range transition = {start, (uintptr_t)x86_enter_kernel_end - start};
-    struct x86_boot_range rsdp = {info->rsdp, 20};
+    struct x86_boot_range rsdp = {info->rsdp, X86_BOOT_RSDP_SIZE};
     if (!info->rsdp) {
         status = EFI_NOT_FOUND;
         message(st, u"Minux: no ACPI RSDP in UEFI configuration table\r\n");
