@@ -80,6 +80,17 @@ grep -aF 'Minux v4.3 x86-64 kernel entered' build-x86_64/ovmf.log
 make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qemu.log'
 ```
 
+### 缺页诊断自测
+
+普通 x86-64 内核加载自己的 GDT 和 CPU 异常向量 0–31 的 IDT，使用当前启动栈输出异常现场后停机。以下命令构建并启动独立的 `build-x86_64/fault-test/boot-fat32.img`。
+
+```sh
+make ARCH=x86_64 fault-test
+make ARCH=x86_64 run-fault-test 2>&1 | tee build-x86_64/fault-test/com1.log
+```
+
+自测先打印预期的 `RIP` 和 `CR2`，再从内核向未映射地址 `0xffff800000001000` 写入。COM1 应报告向量 `0x0e` 和错误码 `0x02`，表示内核态写入一个不在页表中的页。异常行的 `RIP` 应等于测试写指令的运行时地址，`CR2` 应等于预设的目标地址。按 Ctrl-A 再按 `x` 退出 QEMU。 [Intel 缺页错误码说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=244)
+
 ## macOS / Linux 构建与启动
 
 ```bash

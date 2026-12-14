@@ -12,8 +12,11 @@ UEFI_LOADER := $(ARCH_BUILD_DIR)/BOOTX64.EFI
 UEFI_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,loader.obj elf.obj enter.obj)
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
 X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o lib/string.o)
-X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o) $(X86_COMMON_OBJECTS)
+X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o trap.o trap_entry.o) $(X86_COMMON_OBJECTS)
 UEFI_IMAGE := $(ARCH_BUILD_DIR)/boot-fat32.img
+X86_FAULT_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/fault-test/,kernel.o page_fault.o)
+X86_FAULT_KERNEL := $(ARCH_BUILD_DIR)/fault-test/minux.elf
+X86_FAULT_IMAGE := $(ARCH_BUILD_DIR)/fault-test/boot-fat32.img
 UEFI_PROBE_OBJ := $(ARCH_BUILD_DIR)/probe/probe.obj
 UEFI_PROBE := $(ARCH_BUILD_DIR)/probe/BOOTX64.EFI
 UEFI_PROBE_IMAGE := $(ARCH_BUILD_DIR)/probe/boot-fat32.img
@@ -28,11 +31,12 @@ X86_BOOT_CFLAGS := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
 X86_KERNEL_CFLAGS := $(X86_BOOT_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
     -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -MMD -MP
 
-.PHONY: all probe run clean
+.PHONY: all probe fault-test run run-fault-test clean
 .DELETE_ON_ERROR:
 
 all: $(UEFI_IMAGE)
 probe: $(UEFI_PROBE_IMAGE)
+fault-test: $(X86_FAULT_IMAGE)
 
 $(ARCH_BUILD_DIR)/%.obj: $(ARCH_DIR)/uefi/%.c $(ARCH_DIR)/uefi/efi.h \
                         $(ARCH_DIR)/uefi/elf.h $(ARCH_DIR)/boot.h $(ARCH_CONFIG)
@@ -53,11 +57,11 @@ $(UEFI_LOADER) $(UEFI_PROBE):
 	$(UEFI_LD) /machine:x64 /subsystem:efi_application /entry:efi_main \
 	    /nodefaultlib /timestamp:0 /out:"$@" $(foreach obj,$^,"$(obj)")
 
-$(ARCH_BUILD_DIR)/entry.o: $(ARCH_DIR)/entry.S $(ARCH_CONFIG)
+$(ARCH_BUILD_DIR)/%.o: $(ARCH_DIR)/%.S $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
-	$(X86_CC) $(X86_TARGET) -c "$<" -o "$@"
+	$(X86_CC) $(X86_TARGET) -MMD -MP -c "$<" -o "$@"
 
-$(ARCH_BUILD_DIR)/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_CONFIG)
+$(ARCH_BUILD_DIR)/%.o: $(ARCH_DIR)/%.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
 
@@ -65,23 +69,36 @@ $(X86_COMMON_OBJECTS): $(ARCH_BUILD_DIR)/%.o: %.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
 
-$(X86_KERNEL): $(X86_OBJECTS) $(ARCH_DIR)/kernel.ld
+$(ARCH_BUILD_DIR)/fault-test/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -DCONFIG_X86_PAGE_FAULT_TEST -c "$<" -o "$@"
+
+$(ARCH_BUILD_DIR)/fault-test/page_fault.o: $(ARCH_DIR)/tests/page_fault.S $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) -MMD -MP -c "$<" -o "$@"
+
+$(X86_KERNEL): $(X86_OBJECTS)
+$(X86_FAULT_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_FAULT_OBJECTS)
+$(X86_KERNEL) $(X86_FAULT_KERNEL): $(ARCH_DIR)/kernel.ld
 	$(X86_LD) -pie --no-dynamic-linker -z max-page-size=4096 -T "$(ARCH_DIR)/kernel.ld" \
-	    -o "$@" $(foreach obj,$(X86_OBJECTS),"$(obj)")
+	    -o "$@" $(foreach obj,$(filter %.o,$^),"$(obj)")
 
 $(UEFI_IMAGE): $(UEFI_LOADER) $(X86_KERNEL) $(ARCH_CONFIG)
+$(X86_FAULT_IMAGE): $(UEFI_LOADER) $(X86_FAULT_KERNEL) $(ARCH_CONFIG)
 $(UEFI_PROBE_IMAGE): $(UEFI_PROBE) $(ARCH_CONFIG)
-$(UEFI_IMAGE) $(UEFI_PROBE_IMAGE):
+$(UEFI_IMAGE) $(X86_FAULT_IMAGE) $(UEFI_PROBE_IMAGE):
 	@set -e; \
 	    image=$$(mktemp "$@.XXXXXX"); \
 	    trap 'rm -f -- "$$image"' EXIT; \
 	    mformat -i "$$image" -C -F -T 131072 -c 1 ::; \
 	    mmd -i "$$image" ::/EFI ::/EFI/BOOT; \
 	    mcopy -i "$$image" "$<" ::/EFI/BOOT/BOOTX64.EFI; \
-	    $(if $(filter $(X86_KERNEL),$^),mcopy -i "$$image" "$(X86_KERNEL)" ::/EFI/BOOT/MINUX.ELF;) \
+	    $(foreach kernel,$(filter %.elf,$^),mcopy -i "$$image" "$(kernel)" ::/EFI/BOOT/MINUX.ELF;) \
 	    mv "$$image" "$@"
 
 run: $(UEFI_IMAGE)
+run-fault-test: $(X86_FAULT_IMAGE)
+run run-fault-test:
 	@set -e; \
 	    vars=$$(mktemp "$(ARCH_BUILD_DIR)/ovmf-vars.XXXXXX"); \
 	    trap 'rm -f -- "$$vars"' EXIT; \
@@ -94,6 +111,7 @@ run: $(UEFI_IMAGE)
 
 clean:
 	rm -f -- $(foreach file,$(UEFI_OBJECTS) $(X86_OBJECTS) $(X86_OBJECTS:.o=.d) $(UEFI_LOADER) $(X86_KERNEL) \
-	    $(UEFI_IMAGE) $(UEFI_PROBE_OBJ) $(UEFI_PROBE) $(UEFI_PROBE_IMAGE),"$(file)")
+	    $(UEFI_IMAGE) $(UEFI_PROBE_OBJ) $(UEFI_PROBE) $(UEFI_PROBE_IMAGE) \
+	    $(X86_FAULT_OBJECTS) $(X86_FAULT_OBJECTS:.o=.d) $(X86_FAULT_KERNEL) $(X86_FAULT_IMAGE),"$(file)")
 
--include $(X86_OBJECTS:.o=.d)
+-include $(X86_OBJECTS:.o=.d) $(X86_FAULT_OBJECTS:.o=.d)
