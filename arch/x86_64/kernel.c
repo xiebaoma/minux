@@ -1,3 +1,5 @@
+#include <minux/memblock.h>
+#include <minux/page.h>
 #include "boot.h"
 
 #define COM1 0x3f8
@@ -10,7 +12,12 @@
 #define UART_DLAB 0x80
 #define UART_8N1 0x03
 #define UART_TX_EMPTY 0x20
+#define EFI_MEMORY_DESCRIPTOR_VERSION 1
 #define EFI_CONVENTIONAL_MEMORY 7
+#define EFI_MEMORY_RUNTIME (UINT64_C(1) << 63)
+#define RSDP_V1_SIZE 20
+
+_Static_assert(PAGE_SIZE == X86_BOOT_PAGE_SIZE, "x86 boot page size");
 
 static void outb(uint16_t port, uint8_t value)
 {
@@ -57,55 +64,140 @@ static void serial_hex(uint64_t value)
     serial_write(number);
 }
 
-static int valid_rsdp(uint64_t address)
+static bool valid_rsdp(uint64_t address)
 {
-    if (!address)
-        return 0;
+    if (!address || address > UINT64_MAX - RSDP_V1_SIZE)
+        return false;
     const uint8_t *rsdp = (const uint8_t *)(uintptr_t)address;
     static const char signature[] = "RSD PTR ";
     uint8_t checksum = 0;
 
     for (unsigned int i = 0; i < sizeof(signature) - 1; i++)
         if (rsdp[i] != (uint8_t)signature[i])
-            return 0;
-    for (unsigned int i = 0; i < 20; i++)
+            return false;
+    for (unsigned int i = 0; i < RSDP_V1_SIZE; i++)
         checksum += rsdp[i];
     return checksum == 0;
 }
 
-static void print_boot_info(const struct x86_boot_info *info)
+static bool valid_boot_range(struct x86_boot_range range)
 {
-    if (info->magic != X86_BOOT_MAGIC || info->version != X86_BOOT_VERSION ||
-        info->size != sizeof(*info) || info->descriptor_version != 1 ||
-        info->descriptor_size < sizeof(struct x86_efi_memory_descriptor) ||
-        info->descriptor_size % 8 || !info->memory_map_size ||
-        info->memory_map_size > info->memory_map.size ||
-        info->memory_map_size % info->descriptor_size || !valid_rsdp(info->rsdp)) {
-        serial_write("Minux: invalid UEFI handoff\r\n");
-        return;
-    }
+    return range.size && range.base <= UINT64_MAX - range.size &&
+           range.base % PAGE_SIZE == 0 && range.size % PAGE_SIZE == 0;
+}
 
-    uint64_t conventional_pages = 0;
+static bool valid_boot_info(const struct x86_boot_info *info)
+{
+    return info && info->magic == X86_BOOT_MAGIC && info->version == X86_BOOT_VERSION &&
+           info->size == sizeof(*info) && valid_boot_range(info->kernel) &&
+           valid_boot_range(info->bootstrap) && valid_boot_range(info->memory_map) &&
+           info->memory_map.base && info->memory_map_size &&
+           info->memory_map_size <= info->memory_map.size &&
+           info->descriptor_version == EFI_MEMORY_DESCRIPTOR_VERSION &&
+           info->descriptor_size >= sizeof(struct x86_efi_memory_descriptor) &&
+           info->descriptor_size % _Alignof(struct x86_efi_memory_descriptor) == 0 &&
+           info->memory_map_size % info->descriptor_size == 0 && valid_rsdp(info->rsdp);
+}
+
+static const char *init_boot_memblock(const struct x86_boot_info *info)
+{
+    struct memblock map = {0};
+
     for (uint64_t offset = 0; offset < info->memory_map_size; offset += info->descriptor_size) {
         const struct x86_efi_memory_descriptor *entry =
             (const void *)(uintptr_t)(info->memory_map.base + offset);
-        if (entry->type == EFI_CONVENTIONAL_MEMORY)
-            conventional_pages += entry->pages;
+        uint64_t start = entry->physical_start;
+
+        if (start % PAGE_SIZE || !entry->pages || entry->pages > (UINT64_MAX - start) / PAGE_SIZE)
+            return "invalid UEFI memory descriptor";
+
+        uint64_t size = entry->pages * PAGE_SIZE;
+        /* Keep Loader, Boot Services and other firmware ranges reserved for now. */
+        if (entry->type == EFI_CONVENTIONAL_MEMORY && !(entry->attributes & EFI_MEMORY_RUNTIME)) {
+            if (!memblock_add(&map, start, size))
+                return "memblock RAM region table full";
+        } else if (!memblock_reserve(&map, start, size)) {
+            return "memblock reserved region table full";
+        }
     }
+    /* Keep physical page zero out of the allocator. */
+    if (!memblock_reserve(&map, 0, PAGE_SIZE) ||
+        !memblock_reserve(&map, info->kernel.base, info->kernel.size) ||
+        !memblock_reserve(&map, info->bootstrap.base, info->bootstrap.size) ||
+        !memblock_reserve(&map, info->memory_map.base, info->memory_map.size) ||
+        !memblock_reserve(&map, info->rsdp, RSDP_V1_SIZE))
+        return "memblock reserved region table full";
+    if (!map.memory.count)
+        return "no UEFI conventional memory";
+
+    /* The new map is complete. Its free pages need not be mapped by the loader. */
+    boot_memblock = map;
+    return NULL;
+}
+
+static void print_range(const char *name, u64 start, u64 end)
+{
+    serial_write("Minux: ");
+    serial_write(name);
+    serial_write(" [");
+    serial_hex(start);
+    serial_write(", ");
+    serial_hex(end);
+    serial_write(")\r\n");
+}
+
+static bool print_free_range(u64 start_pfn, u64 end_pfn, void *data)
+{
+    u64 *pages = data;
+
+    *pages += end_pfn - start_pfn;
+    print_range("memblock free", start_pfn * PAGE_SIZE, end_pfn * PAGE_SIZE);
+    return true;
+}
+
+static void print_boot_memblock(const struct x86_boot_info *info)
+{
+    const struct memblock_type *memory = &boot_memblock.memory;
+    const struct memblock_type *reserved = &boot_memblock.reserved;
+    u64 free_pages = 0;
+
     serial_write("Minux: UEFI descriptors=");
     serial_hex(info->memory_map_size / info->descriptor_size);
+    serial_write(" stride=");
+    serial_hex(info->descriptor_size);
     serial_write(" conventional pages=");
-    serial_hex(conventional_pages);
+    serial_hex(memblock_memory_pages(&boot_memblock));
     serial_write(" ACPI RSDP=");
     serial_hex(info->rsdp);
+    serial_write("\r\n");
+
+    print_range("boot kernel", info->kernel.base, info->kernel.base + info->kernel.size);
+    print_range("boot storage", info->bootstrap.base, info->bootstrap.base + info->bootstrap.size);
+    print_range("boot memory map", info->memory_map.base, info->memory_map.base + info->memory_map.size);
+    print_range("boot RSDP", info->rsdp, info->rsdp + RSDP_V1_SIZE);
+
+    for (unsigned int i = 0; i < memory->count; i++)
+        print_range("memblock RAM", memory->regions[i].start, memory->regions[i].end);
+    for (unsigned int i = 0; i < reserved->count; i++)
+        print_range("memblock reserved", reserved->regions[i].start, reserved->regions[i].end);
+    memblock_for_each_free_range(&boot_memblock, print_free_range, &free_pages);
+    serial_write("Minux: memblock free pages=");
+    serial_hex(free_pages);
     serial_write("\r\n");
 }
 
 _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
 {
     serial_init();
-    serial_write("Minux v4.2 x86-64 kernel entered\r\n");
-    print_boot_info(info);
+    serial_write("Minux v4.3 x86-64 kernel entered\r\n");
+    const char *error = valid_boot_info(info) ? init_boot_memblock(info) : "invalid UEFI handoff";
+    if (error) {
+        serial_write("Minux: ");
+        serial_write(error);
+        serial_write("\r\n");
+    } else {
+        print_boot_memblock(info);
+    }
     for (;;)
         __asm__ volatile("hlt");
 }

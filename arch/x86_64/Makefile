@@ -11,17 +11,22 @@ OVMF_VARS ?= $(OVMF_DIR)/edk2-i386-vars.fd
 UEFI_LOADER := $(ARCH_BUILD_DIR)/BOOTX64.EFI
 UEFI_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,loader.obj elf.obj enter.obj)
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
-X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o)
+X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o lib/string.o)
+X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o) $(X86_COMMON_OBJECTS)
 UEFI_IMAGE := $(ARCH_BUILD_DIR)/boot-fat32.img
 UEFI_PROBE_OBJ := $(ARCH_BUILD_DIR)/probe/probe.obj
 UEFI_PROBE := $(ARCH_BUILD_DIR)/probe/BOOTX64.EFI
 UEFI_PROBE_IMAGE := $(ARCH_BUILD_DIR)/probe/boot-fat32.img
 X86_QEMU_CONSOLE ?= -nographic
+X86_QEMU_MEMORY ?= 256M
 
 UEFI_TARGET := --target=x86_64-pc-windows-msvc
 X86_TARGET := --target=x86_64-unknown-none-elf
 X86_BOOT_CFLAGS := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
     -mgeneral-regs-only -Wall -Wextra -Werror -pedantic -O2
+# The EFI loader loads the PIE without applying dynamic relocations.
+X86_KERNEL_CFLAGS := $(X86_BOOT_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
+    -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -MMD -MP
 
 .PHONY: all probe run clean
 .DELETE_ON_ERROR:
@@ -52,10 +57,13 @@ $(ARCH_BUILD_DIR)/entry.o: $(ARCH_DIR)/entry.S $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) -c "$<" -o "$@"
 
-$(ARCH_BUILD_DIR)/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_DIR)/boot.h $(ARCH_CONFIG)
+$(ARCH_BUILD_DIR)/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
-	$(X86_CC) $(X86_TARGET) $(X86_BOOT_CFLAGS) -fpie -mno-red-zone \
-	    -fno-asynchronous-unwind-tables -c "$<" -o "$@"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
+
+$(X86_COMMON_OBJECTS): $(ARCH_BUILD_DIR)/%.o: %.c $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
 
 $(X86_KERNEL): $(X86_OBJECTS) $(ARCH_DIR)/kernel.ld
 	$(X86_LD) -pie --no-dynamic-linker -z max-page-size=4096 -T "$(ARCH_DIR)/kernel.ld" \
@@ -78,12 +86,14 @@ run: $(UEFI_IMAGE)
 	    vars=$$(mktemp "$(ARCH_BUILD_DIR)/ovmf-vars.XXXXXX"); \
 	    trap 'rm -f -- "$$vars"' EXIT; \
 	    cp "$(OVMF_VARS)" "$$vars"; \
-	    $(QEMU) -machine q35 -accel tcg -m 256M $(X86_QEMU_CONSOLE) -nic none \
+	    $(QEMU) -machine q35 -accel tcg -m "$(X86_QEMU_MEMORY)" $(X86_QEMU_CONSOLE) -nic none \
 	        -drive if=pflash,format=raw,readonly=on,file="$(OVMF_CODE)" \
 	        -drive if=pflash,format=raw,file="$$vars" \
 	        -drive if=none,id=boot,format=raw,readonly=on,file="$<" \
 	        -device qemu-xhci -device usb-storage,drive=boot,bootindex=1
 
 clean:
-	rm -f -- $(foreach file,$(UEFI_OBJECTS) $(X86_OBJECTS) $(UEFI_LOADER) $(X86_KERNEL) \
+	rm -f -- $(foreach file,$(UEFI_OBJECTS) $(X86_OBJECTS) $(X86_OBJECTS:.o=.d) $(UEFI_LOADER) $(X86_KERNEL) \
 	    $(UEFI_IMAGE) $(UEFI_PROBE_OBJ) $(UEFI_PROBE) $(UEFI_PROBE_IMAGE),"$(file)")
+
+-include $(X86_OBJECTS:.o=.d)
