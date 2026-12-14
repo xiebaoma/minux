@@ -28,6 +28,23 @@
 
 extern char _kernel_start[], _kernel_rodata[], _kernel_data[], _kernel_end[];
 
+void *arch_phys_to_virt(u64 phys)
+{
+    if (phys >= X86_DIRECT_MAP_SIZE)
+        return NULL;
+    return (void *)(uintptr_t)(X86_DIRECT_MAP_BASE + phys);
+}
+
+bool arch_virt_to_phys(const void *addr, u64 *phys)
+{
+    u64 offset = (uintptr_t)addr - X86_DIRECT_MAP_BASE;
+
+    if (offset >= X86_DIRECT_MAP_SIZE)
+        return false;
+    *phys = offset;
+    return true;
+}
+
 struct x86_page_table {
     uint64_t entries[PT_ENTRIES];
 };

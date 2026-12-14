@@ -1,5 +1,11 @@
+#include <minux/buddy.h>
+#include <minux/console.h>
 #include <minux/memblock.h>
 #include <minux/page.h>
+#include <minux/panic.h>
+#include <minux/printk.h>
+#include <minux/reboot.h>
+#include <minux/slab.h>
 #include "boot.h"
 #include "paging.h"
 #include "trap.h"
@@ -44,12 +50,25 @@ static void serial_init(void)
     outb(COM1 + UART_MODEM_CONTROL, 0x03); /* DTR and RTS, no UART IRQ. */
 }
 
+static void serial_putc(char byte)
+{
+    while (!(inb(COM1 + UART_LINE_STATUS) & UART_TX_EMPTY))
+        __asm__ volatile("pause");
+    outb(COM1 + UART_DATA, (uint8_t)byte);
+}
+
 static void serial_write(const char *message)
 {
-    while (*message) {
-        while (!(inb(COM1 + UART_LINE_STATUS) & UART_TX_EMPTY))
-            __asm__ volatile("pause");
-        outb(COM1 + UART_DATA, (uint8_t)*message++);
+    while (*message)
+        serial_putc(*message++);
+}
+
+void early_console_write(const char *message, size_t size)
+{
+    while (size--) {
+        if (*message == '\n')
+            serial_putc('\r');
+        serial_putc(*message++);
     }
 }
 
@@ -65,10 +84,16 @@ static void serial_hex(uint64_t value)
     serial_write(number);
 }
 
-static _Noreturn void halt(void)
+void machine_halt(void)
 {
     for (;;)
         __asm__ volatile("cli; hlt");
+}
+
+void machine_power_off(void)
+{
+    /* Halt during early boot, before ACPI power-off is available. */
+    machine_halt();
 }
 
 _Noreturn void x86_exception_handler(const struct x86_exception_frame *frame, uint64_t cr2)
@@ -84,8 +109,12 @@ _Noreturn void x86_exception_handler(const struct x86_exception_frame *frame, ui
         serial_hex(cr2);
     }
     serial_write("\r\n");
-    halt();
+    machine_halt();
 }
+
+#ifdef CONFIG_X86_MEMORY_TEST
+void x86_run_memory_tests(void);
+#endif
 
 #ifdef CONFIG_X86_PAGE_FAULT_TEST
 void x86_page_fault_probe(uint64_t address) __attribute__((visibility("hidden")));
@@ -242,7 +271,7 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
         serial_write("Minux: ");
         serial_write(error);
         serial_write("\r\n");
-        halt();
+        machine_halt();
     }
 
     serial_write("Minux: kernel paging CR3=");
@@ -253,8 +282,18 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
     serial_hex(X86_DIRECT_MAP_BASE);
     serial_write("\r\n");
     print_boot_memblock(info);
+
+    if (!buddy_init(&boot_memblock))
+        panic("cannot initialize buddy allocator");
+    slab_init();
+    pr_info("Minux: buddy managed=%llu free=%llu slab ready\n",
+            buddy_managed_pages(), buddy_free_pages());
+
+#ifdef CONFIG_X86_MEMORY_TEST
+    x86_run_memory_tests();
+#endif
 #ifdef CONFIG_X86_PAGE_FAULT_TEST
     run_page_fault_test();
 #endif
-    halt();
+    machine_halt();
 }

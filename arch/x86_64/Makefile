@@ -11,12 +11,17 @@ OVMF_VARS ?= $(OVMF_DIR)/edk2-i386-vars.fd
 UEFI_LOADER := $(ARCH_BUILD_DIR)/BOOTX64.EFI
 UEFI_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,loader.obj elf.obj enter.obj)
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
-X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o lib/string.o)
-X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o trap.o trap_entry.o) $(X86_COMMON_OBJECTS)
+X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o \
+    kernel/panic.o kernel/printk.o lib/string.o lib/vsprintf.o)
+X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o irq.o trap.o trap_entry.o) $(X86_COMMON_OBJECTS)
 UEFI_IMAGE := $(ARCH_BUILD_DIR)/boot-fat32.img
 X86_FAULT_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/fault-test/,kernel.o page_fault.o)
 X86_FAULT_KERNEL := $(ARCH_BUILD_DIR)/fault-test/minux.elf
 X86_FAULT_IMAGE := $(ARCH_BUILD_DIR)/fault-test/boot-fat32.img
+X86_MEMORY_SUITES := $(addprefix $(ARCH_BUILD_DIR)/memory-test/tests/,test_memblock.o test_buddy.o test_slab.o)
+X86_MEMORY_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/memory-test/,kernel.o allocator.o) $(X86_MEMORY_SUITES)
+X86_MEMORY_KERNEL := $(ARCH_BUILD_DIR)/memory-test/minux.elf
+X86_MEMORY_IMAGE := $(ARCH_BUILD_DIR)/memory-test/boot-fat32.img
 UEFI_PROBE_OBJ := $(ARCH_BUILD_DIR)/probe/probe.obj
 UEFI_PROBE := $(ARCH_BUILD_DIR)/probe/BOOTX64.EFI
 UEFI_PROBE_IMAGE := $(ARCH_BUILD_DIR)/probe/boot-fat32.img
@@ -25,18 +30,20 @@ X86_QEMU_MEMORY ?= 256M
 
 UEFI_TARGET := --target=x86_64-pc-windows-msvc
 X86_TARGET := --target=x86_64-unknown-none-elf
-X86_BOOT_CFLAGS := -std=c11 -ffreestanding -fno-builtin -fno-stack-protector \
-    -mgeneral-regs-only -Wall -Wextra -Werror -pedantic -O2
+X86_FREESTANDING_CFLAGS := -ffreestanding -fno-builtin -fno-stack-protector \
+    -mgeneral-regs-only -Wall -Wextra -Werror -O2
+X86_BOOT_CFLAGS := -std=c11 -pedantic $(X86_FREESTANDING_CFLAGS)
 # The EFI loader loads the PIE without applying dynamic relocations.
-X86_KERNEL_CFLAGS := $(X86_BOOT_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
+X86_KERNEL_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
     -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -MMD -MP
 
-.PHONY: all probe fault-test run run-fault-test clean
+.PHONY: all probe fault-test memory-test run run-fault-test run-memory-test clean
 .DELETE_ON_ERROR:
 
 all: $(UEFI_IMAGE)
 probe: $(UEFI_PROBE_IMAGE)
 fault-test: $(X86_FAULT_IMAGE)
+memory-test: $(X86_MEMORY_IMAGE)
 
 $(ARCH_BUILD_DIR)/%.obj: $(ARCH_DIR)/uefi/%.c $(ARCH_DIR)/uefi/efi.h \
                         $(ARCH_DIR)/uefi/elf.h $(ARCH_DIR)/boot.h $(ARCH_CONFIG)
@@ -69,24 +76,36 @@ $(X86_COMMON_OBJECTS): $(ARCH_BUILD_DIR)/%.o: %.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
 
-$(ARCH_BUILD_DIR)/fault-test/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_CONFIG)
+$(ARCH_BUILD_DIR)/fault-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_PAGE_FAULT_TEST
+$(ARCH_BUILD_DIR)/memory-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_MEMORY_TEST
+$(ARCH_BUILD_DIR)/fault-test/kernel.o $(ARCH_BUILD_DIR)/memory-test/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
-	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -DCONFIG_X86_PAGE_FAULT_TEST -c "$<" -o "$@"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -D$(X86_TEST_CONFIG) -c "$<" -o "$@"
 
 $(ARCH_BUILD_DIR)/fault-test/page_fault.o: $(ARCH_DIR)/tests/page_fault.S $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) -MMD -MP -c "$<" -o "$@"
 
+$(ARCH_BUILD_DIR)/memory-test/allocator.o: $(ARCH_DIR)/tests/allocator.c $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -Itests -c "$<" -o "$@"
+
+$(X86_MEMORY_SUITES): $(ARCH_BUILD_DIR)/memory-test/%.o: %.c $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -DCONFIG_SELFTEST -c "$<" -o "$@"
+
 $(X86_KERNEL): $(X86_OBJECTS)
 $(X86_FAULT_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_FAULT_OBJECTS)
-$(X86_KERNEL) $(X86_FAULT_KERNEL): $(ARCH_DIR)/kernel.ld
+$(X86_MEMORY_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_MEMORY_OBJECTS)
+$(X86_KERNEL) $(X86_FAULT_KERNEL) $(X86_MEMORY_KERNEL): $(ARCH_DIR)/kernel.ld
 	$(X86_LD) -pie --no-dynamic-linker -z max-page-size=4096 -T "$(ARCH_DIR)/kernel.ld" \
 	    -o "$@" $(foreach obj,$(filter %.o,$^),"$(obj)")
 
 $(UEFI_IMAGE): $(UEFI_LOADER) $(X86_KERNEL) $(ARCH_CONFIG)
 $(X86_FAULT_IMAGE): $(UEFI_LOADER) $(X86_FAULT_KERNEL) $(ARCH_CONFIG)
+$(X86_MEMORY_IMAGE): $(UEFI_LOADER) $(X86_MEMORY_KERNEL) $(ARCH_CONFIG)
 $(UEFI_PROBE_IMAGE): $(UEFI_PROBE) $(ARCH_CONFIG)
-$(UEFI_IMAGE) $(X86_FAULT_IMAGE) $(UEFI_PROBE_IMAGE):
+$(UEFI_IMAGE) $(X86_FAULT_IMAGE) $(X86_MEMORY_IMAGE) $(UEFI_PROBE_IMAGE):
 	@set -e; \
 	    image=$$(mktemp "$@.XXXXXX"); \
 	    trap 'rm -f -- "$$image"' EXIT; \
@@ -98,7 +117,8 @@ $(UEFI_IMAGE) $(X86_FAULT_IMAGE) $(UEFI_PROBE_IMAGE):
 
 run: $(UEFI_IMAGE)
 run-fault-test: $(X86_FAULT_IMAGE)
-run run-fault-test:
+run-memory-test: $(X86_MEMORY_IMAGE)
+run run-fault-test run-memory-test:
 	@set -e; \
 	    vars=$$(mktemp "$(ARCH_BUILD_DIR)/ovmf-vars.XXXXXX"); \
 	    trap 'rm -f -- "$$vars"' EXIT; \
@@ -112,6 +132,7 @@ run run-fault-test:
 clean:
 	rm -f -- $(foreach file,$(UEFI_OBJECTS) $(X86_OBJECTS) $(X86_OBJECTS:.o=.d) $(UEFI_LOADER) $(X86_KERNEL) \
 	    $(UEFI_IMAGE) $(UEFI_PROBE_OBJ) $(UEFI_PROBE) $(UEFI_PROBE_IMAGE) \
-	    $(X86_FAULT_OBJECTS) $(X86_FAULT_OBJECTS:.o=.d) $(X86_FAULT_KERNEL) $(X86_FAULT_IMAGE),"$(file)")
+	    $(X86_FAULT_OBJECTS) $(X86_FAULT_OBJECTS:.o=.d) $(X86_FAULT_KERNEL) $(X86_FAULT_IMAGE) \
+	    $(X86_MEMORY_OBJECTS) $(X86_MEMORY_OBJECTS:.o=.d) $(X86_MEMORY_KERNEL) $(X86_MEMORY_IMAGE),"$(file)")
 
--include $(X86_OBJECTS:.o=.d) $(X86_FAULT_OBJECTS:.o=.d)
+-include $(X86_OBJECTS:.o=.d) $(X86_FAULT_OBJECTS:.o=.d) $(X86_MEMORY_OBJECTS:.o=.d)

@@ -36,7 +36,7 @@ mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run
 ```
 
-`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核接管后经虚拟 COM1 输出 `Minux v4.3 x86-64 kernel entered`，切到自己的四级页表并打印 UEFI 内存统计、ACPI RSDP 及 `memblock` 区间，最后停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
+`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表、UEFI 内存图和 ACPI RSDP，初始化 buddy 和 slab 后打印 `slab ready` 并停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
 
 默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。
 
@@ -91,6 +91,19 @@ make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qe
 | `.data`、`.bss` | 可读写、不可执行 | 可读写、不可执行 |
 
 `Minux: kernel paging CR3=` 同时打印内核和引导器的页表根。该启动路径要求支持 NX 的 CPU 和四级分页的固件交接。 [Intel 分页与权限说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=109)
+
+### 内存分配器自测
+
+在仓库根目录运行。独立自测镜像位于 `build-x86_64/memory-test/boot-fat32.img`。
+
+```sh
+make ARCH=x86_64 run-memory-test
+make ARCH=x86_64 run-memory-test X86_QEMU_MEMORY=5G
+```
+
+内核切换页表后，buddy 先从 `memblock` 保留页描述符，再接管其余空闲页。自测复用 `memblock`、buddy 和 slab 套件，检查可用区间、页地址转换、各阶空闲块以及 `kmalloc/kfree` 的回收。默认 256 MiB 档通过耗尽并归还所有可用页验证拆分与合并。5 GiB 档从 buddy 取得 4 GiB 以上的块，写入并读回，再核对归还后的计数。自测期间本地中断保持关闭。
+
+看到 `Minux: x86 memory selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。5 GiB 档还应打印 `Minux: buddy high RAM read/write phys=...`。
 
 ### 缺页诊断自测
 

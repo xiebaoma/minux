@@ -58,7 +58,7 @@ static bool check_span(u64 start, u64 end, void *data)
 	return false;
 }
 
-static bool span_is_usable(u64 phys, u64 pages)
+bool test_buddy_span_is_usable(u64 phys, u64 pages)
 {
 	struct pfn_span span = { .start = phys / PAGE_SIZE };
 
@@ -84,7 +84,7 @@ static void test_block(const struct free_layout *layout)
 
 	pages = 1ULL << order;
 	phys = page_to_phys(page);
-	check(phys % (pages * PAGE_SIZE) == 0 && span_is_usable(phys, pages),
+	check(phys % (pages * PAGE_SIZE) == 0 && test_buddy_span_is_usable(phys, pages),
 	      "buddy: the whole block is aligned and inside one usable range");
 	check(virt_to_page((char *)page_address(page) + PAGE_SIZE - 1) == page,
 	      "buddy: mapped addresses resolve to their page, including interior bytes");
@@ -119,11 +119,12 @@ static void test_exhaustion(const struct free_layout *layout)
 		if (!page)
 			break;
 		phys = page_to_phys(page);
-		if (phys % PAGE_SIZE || !span_is_usable(phys, 1)) {
+		if (phys % PAGE_SIZE || !test_buddy_span_is_usable(phys, 1)) {
 			free_pages(page, 0);
 			break;
 		}
-		if (!tail_page && (phys & PAGE_SIZE) && span_is_usable(phys - PAGE_SIZE, 2))
+		if (!tail_page && (phys & PAGE_SIZE) &&
+		    test_buddy_span_is_usable(phys - PAGE_SIZE, 2))
 			tail_page = page;
 		node = page_address(page);
 		*node = (struct held_page){ head, page, ++allocated };
@@ -158,11 +159,12 @@ static bool irq_state_preserved(unsigned long expected)
 	return flags == expected;
 }
 
-static void test_irq_restore(const struct free_layout *layout)
+static void test_irq_restore(const struct free_layout *layout, bool enabled_irq_cases)
 {
 	unsigned long initial_flags = arch_local_irq_save();
+	unsigned int irq_states = enabled_irq_cases ? 2 : 1;
 
-	for (unsigned int enabled = 0; enabled < 2; enabled++) {
+	for (unsigned int enabled = 0; enabled < irq_states; enabled++) {
 		struct page *page;
 		unsigned long flags;
 		bool rejected, freed;
@@ -189,7 +191,7 @@ static void test_irq_restore(const struct free_layout *layout)
 	arch_local_irq_restore(initial_flags);
 }
 
-void test_buddy(void)
+void test_buddy_cases(bool exhaust_memory, bool enabled_irq_cases)
 {
 	struct free_layout layout = { 0 };
 
@@ -197,6 +199,12 @@ void test_buddy(void)
 	check(layout.pages && matches_layout(&layout),
 	      "buddy: initial blocks cover exactly the post-reservation free ranges");
 	test_block(&layout);
-	test_exhaustion(&layout);
-	test_irq_restore(&layout);
+	if (exhaust_memory)
+		test_exhaustion(&layout);
+	test_irq_restore(&layout, enabled_irq_cases);
+}
+
+void test_buddy(void)
+{
+	test_buddy_cases(true, true);
 }
