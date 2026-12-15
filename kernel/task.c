@@ -1,13 +1,15 @@
 #include <minux/buddy.h>
 #include <minux/bug.h>
+#ifdef CONFIG_USER_TASKS
 #include <minux/console.h>
 #include <minux/errno.h>
-#include <minux/irq.h>
-#include <minux/limits.h>
 #include <minux/mm.h>
-#include <minux/page.h>
 #include <minux/procfs.h>
 #include <minux/signal.h>
+#endif
+#include <minux/irq.h>
+#include <minux/limits.h>
+#include <minux/page.h>
 #include <minux/slab.h>
 #include <minux/string.h>
 #include <minux/switch_to.h>
@@ -15,9 +17,11 @@
 #include <minux/wait.h>
 #include "task_internal.h"
 
-LIST_HEAD(all_tasks);
-static size_t user_task_count;
+struct list_head all_tasks;
 static unsigned int next_pid = 1;
+
+#ifdef CONFIG_USER_TASKS
+static size_t user_task_count;
 
 bool task_has_user_tasks(void)
 {
@@ -27,6 +31,7 @@ bool task_has_user_tasks(void)
 	arch_local_irq_restore(flags);
 	return has_user;
 }
+#endif
 
 void init_task_lists(struct task_struct *task)
 {
@@ -46,33 +51,40 @@ static void *task_stack_top(const struct task_struct *task)
 
 static void task_release_resources(struct task_struct *task)
 {
+#ifdef CONFIG_USER_TASKS
 	tty_task_exit(task);
 	fdtable_release(&task->files);
 	vfs_fs_release(&task->fs);
 	mm_destroy(task->mm);
+#endif
 	BUG_ON(!free_pages(task->stack_page, TASK_STACK_ORDER));
 	task->mm = NULL;
 	task->stack_page = NULL;
 	task->context = NULL;
 }
 
-static void detach_child(struct task_struct *child)
-{
-	list_del_init(&child->sibling);
-	child->parent = NULL;
-}
-
 static void task_unpublish(struct task_struct *task)
 {
 	if (!list_empty(&task->task_node)) {
 		list_del_init(&task->task_node);
+#ifdef CONFIG_USER_TASKS
 		if (task_is_user(task)) {
 			BUG_ON(!user_task_count);
 			user_task_count--;
 		}
+#endif
 	}
+#ifdef CONFIG_USER_TASKS
 	if (task->pid > 0)
 		procfs_forget_pid(task->pid);
+#endif
+}
+
+#ifdef CONFIG_USER_TASKS
+static void detach_child(struct task_struct *child)
+{
+	list_del_init(&child->sibling);
+	child->parent = NULL;
 }
 
 static void detach_children(struct task_struct *parent)
@@ -87,18 +99,23 @@ static void detach_children(struct task_struct *parent)
 		}
 	}
 }
+#endif
 
 void task_reap_dead(struct task_struct *task)
 {
+#ifdef CONFIG_USER_TASKS
 	detach_children(task);
+#endif
 	task_release_resources(task);
+#ifdef CONFIG_USER_TASKS
 	if (task->parent) {
 		task->state = TASK_ZOMBIE;
 		wake_up_all(&task->parent->child_wait);
-	} else {
-		task_unpublish(task);
-		kfree(task);
+		return;
 	}
+#endif
+	task_unpublish(task);
+	kfree(task);
 }
 
 void task_exit_current(int status)
@@ -122,10 +139,12 @@ static void task_start(void)
 
 	/* 新线程直接进入这里，没有挂起的 task_switch() 可以返回。 */
 	finish_task_switch();
+#ifdef CONFIG_USER_TASKS
 	if (task->mm) {
 		signal_deliver_pending();
 		arch_enter_user(task_stack_top(task));
 	}
+#endif
 
 	arch_local_irq_enable();
 	task->entry(task->arg);
@@ -161,10 +180,12 @@ static void task_publish(struct task_struct *task)
 	unsigned long flags = arch_local_irq_save();
 
 	list_add_tail(&task->task_node, &all_tasks);
+#ifdef CONFIG_USER_TASKS
 	if (task_is_user(task))
 		user_task_count++;
 	if (task->parent)
 		list_add_tail(&task->sibling, &task->parent->children);
+#endif
 	task_enqueue_runnable_locked(task);
 	arch_local_irq_restore(flags);
 }
@@ -203,6 +224,7 @@ struct task_struct *task_create(void (*entry)(void *), void *arg)
 	return task_create_named(NULL, entry, arg);
 }
 
+#ifdef CONFIG_USER_TASKS
 struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 				     uintptr_t user_sp)
 {
@@ -278,6 +300,7 @@ out:
 	arch_local_irq_restore(flags);
 	return pid;
 }
+#endif
 
 bool task_destroy(struct task_struct *task)
 {
@@ -293,6 +316,7 @@ bool task_destroy(struct task_struct *task)
 	list_del_init(&task->run_list);
 	task_unpublish(task);
 	task->state = TASK_DEAD;
+#ifdef CONFIG_USER_TASKS
 	detach_children(task);
 	if (task->parent) {
 		struct task_struct *parent = task->parent;
@@ -300,6 +324,7 @@ bool task_destroy(struct task_struct *task)
 		detach_child(task);
 		wake_up_all(&parent->child_wait);
 	}
+#endif
 	arch_local_irq_restore(flags);
 	task_release_resources(task);
 	kfree(task);
@@ -321,6 +346,7 @@ static struct task_struct *task_find_any_by_pid_locked(int pid)
 	return NULL;
 }
 
+#ifdef CONFIG_USER_TASKS
 struct task_struct *task_find_by_pid_locked(int pid)
 {
 	struct task_struct *task;
@@ -330,6 +356,7 @@ struct task_struct *task_find_by_pid_locked(int pid)
 	task = task_find_any_by_pid_locked(pid);
 	return (task && task_is_user(task)) ? task : NULL;
 }
+#endif
 
 bool task_get_info(int pid, struct task_info *out)
 {
@@ -359,6 +386,7 @@ void task_for_each_pid(int first, bool (*visit)(int pid, void *arg), void *arg)
 	arch_local_irq_restore(flags);
 }
 
+#ifdef CONFIG_USER_TASKS
 bool task_pgid_exists_locked(int pgid)
 {
 	struct task_struct *task;
@@ -507,3 +535,4 @@ int task_wait_child(int pid, bool nohang, int *status)
 	arch_local_irq_restore(flags);
 	return result;
 }
+#endif

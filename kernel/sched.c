@@ -1,13 +1,17 @@
 #include <minux/bug.h>
-#include <minux/errno.h>
 #include <minux/irq.h>
+#ifdef CONFIG_USER_TASKS
 #include <minux/mm.h>
 #include <minux/paging.h>
 #include <minux/signal.h>
+#endif
+#ifdef CONFIG_TIMED_WAITS
+#include <minux/errno.h>
+#include <minux/timer.h>
+#endif
 #include <minux/string.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
-#include <minux/timer.h>
 #include <minux/wait.h>
 #include "task_internal.h"
 
@@ -16,20 +20,27 @@ static struct task_struct *current_task;
 /* 启动任务进入 idle 循环后，仅在没有其他任务可运行时接手。 */
 static struct task_struct *idle_task;
 /* 本地中断关闭时访问，按 FIFO 排列等待运行的普通任务。 */
-static LIST_HEAD(run_queue);
+static struct list_head run_queue;
+#ifdef CONFIG_TIMED_WAITS
 /* 独立于 run_list，任务可以同时等待 I/O 和定时器。 */
-static LIST_HEAD(timed_waits);
+static struct list_head timed_waits;
 struct timed_wait {
 	struct list_head node;
 	struct task_struct *task;
 	u64 deadline;
 };
+#endif
 
 /* 单 hart 上，接手的任务会在再次调度前回收这个已退出的任务。 */
 static struct task_struct *dead_task;
 
 void task_init(void)
 {
+	INIT_LIST_HEAD(&all_tasks);
+	INIT_LIST_HEAD(&run_queue);
+#ifdef CONFIG_TIMED_WAITS
+	INIT_LIST_HEAD(&timed_waits);
+#endif
 	boot_task.state = TASK_RUNNING;
 	memcpy(boot_task.comm, "idle", sizeof("idle"));
 	init_task_lists(&boot_task);
@@ -95,9 +106,10 @@ void task_switch(struct task_struct *next)
 	next->state = TASK_RUNNING;
 	current_task = next;
 
-	//切换页表
+#ifdef CONFIG_USER_TASKS
 	if (prev->mm != next->mm)
 		arch_pgd_activate(next->mm ? next->mm->pgd : NULL);
+#endif
 	arch_switch_to(&prev->context, next->context);
 	finish_task_switch();
 }
@@ -126,7 +138,7 @@ void task_idle_once(void)
 
 	BUG_ON(current_task != &boot_task);
 	idle_task = &boot_task;
-	/* 关中断检查队列，待处理中断可以唤醒 CPU，恢复总开关后再处理。 */
+	/* 关中断检查队列，由架构等待入口接收随后到达的中断。 */
 	if (list_empty(&run_queue))
 		arch_wait_for_interrupt();
 	else
@@ -148,6 +160,7 @@ void wait_event(struct wait_queue *queue, bool (*ready)(void *), void *arg)
 	arch_local_irq_restore(flags);
 }
 
+#ifdef CONFIG_TIMED_WAITS
 static u64 next_wait_deadline(void)
 {
 	if (list_empty(&timed_waits))
@@ -192,10 +205,12 @@ int wait_event_interruptible_until(struct wait_queue *queue, bool (*ready)(void 
 
 	INIT_LIST_HEAD(&wait.node);
 	for (;;) {
+#ifdef CONFIG_USER_TASKS
 		if (signal_has_pending(task)) {
 			err = -EINTR;
 			break;
 		}
+#endif
 		if (ready && ready(arg))
 			break;
 		if (timed && monotonic_time_ns() >= deadline) {
@@ -225,6 +240,7 @@ int wait_event_interruptible(struct wait_queue *queue, bool (*ready)(void *), vo
 {
 	return wait_event_interruptible_until(queue, ready, arg, TIMER_NO_DEADLINE);
 }
+#endif
 
 void wake_up_all(struct wait_queue *queue)
 {

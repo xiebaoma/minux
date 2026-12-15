@@ -12,8 +12,9 @@ UEFI_LOADER := $(ARCH_BUILD_DIR)/BOOTX64.EFI
 UEFI_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,loader.obj elf.obj enter.obj)
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
 X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o \
-    kernel/panic.o kernel/printk.o lib/string.o lib/vsprintf.o)
-X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o acpi.o irq.o trap.o trap_entry.o timer.o) $(X86_COMMON_OBJECTS)
+    kernel/panic.o kernel/printk.o kernel/task.o kernel/sched.o lib/string.o lib/vsprintf.o)
+X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o acpi.o irq.o \
+    trap.o trap_entry.o timer.o switch_to.o) $(X86_COMMON_OBJECTS)
 UEFI_IMAGE := $(ARCH_BUILD_DIR)/boot-fat32.img
 X86_FAULT_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/fault-test/,kernel.o page_fault.o)
 X86_FAULT_KERNEL := $(ARCH_BUILD_DIR)/fault-test/minux.elf
@@ -25,6 +26,10 @@ X86_MEMORY_IMAGE := $(ARCH_BUILD_DIR)/memory-test/boot-fat32.img
 X86_TIMER_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/timer-test/,kernel.o selftest.o)
 X86_TIMER_TEST_KERNEL := $(ARCH_BUILD_DIR)/timer-test/minux.elf
 X86_TIMER_TEST_IMAGE := $(ARCH_BUILD_DIR)/timer-test/boot-fat32.img
+X86_SCHED_SUITES := $(addprefix $(ARCH_BUILD_DIR)/sched-test/tests/,test_task.o test_sched.o)
+X86_SCHED_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/sched-test/,kernel.o selftest.o) $(X86_SCHED_SUITES)
+X86_SCHED_TEST_KERNEL := $(ARCH_BUILD_DIR)/sched-test/minux.elf
+X86_SCHED_TEST_IMAGE := $(ARCH_BUILD_DIR)/sched-test/boot-fat32.img
 UEFI_PROBE_OBJ := $(ARCH_BUILD_DIR)/probe/probe.obj
 UEFI_PROBE := $(ARCH_BUILD_DIR)/probe/BOOTX64.EFI
 UEFI_PROBE_IMAGE := $(ARCH_BUILD_DIR)/probe/boot-fat32.img
@@ -40,7 +45,8 @@ X86_BOOT_CFLAGS := -std=c11 -pedantic $(X86_FREESTANDING_CFLAGS)
 X86_KERNEL_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
     -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -MMD -MP
 
-.PHONY: all probe fault-test memory-test timer-test run run-fault-test run-memory-test run-timer-test clean
+.PHONY: all probe fault-test memory-test timer-test sched-test clean
+.PHONY: run run-fault-test run-memory-test run-timer-test run-sched-test
 .DELETE_ON_ERROR:
 
 all: $(UEFI_IMAGE)
@@ -48,6 +54,7 @@ probe: $(UEFI_PROBE_IMAGE)
 fault-test: $(X86_FAULT_IMAGE)
 memory-test: $(X86_MEMORY_IMAGE)
 timer-test: $(X86_TIMER_TEST_IMAGE)
+sched-test: $(X86_SCHED_TEST_IMAGE)
 
 $(ARCH_BUILD_DIR)/%.obj: $(ARCH_DIR)/uefi/%.c $(ARCH_DIR)/uefi/efi.h \
                         $(ARCH_DIR)/uefi/elf.h $(ARCH_DIR)/boot.h $(ARCH_CONFIG)
@@ -83,8 +90,9 @@ $(X86_COMMON_OBJECTS): $(ARCH_BUILD_DIR)/%.o: %.c $(ARCH_CONFIG)
 $(ARCH_BUILD_DIR)/fault-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_PAGE_FAULT_TEST
 $(ARCH_BUILD_DIR)/memory-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_MEMORY_TEST
 $(ARCH_BUILD_DIR)/timer-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_TIMER_TEST
+$(ARCH_BUILD_DIR)/sched-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_SCHED_TEST
 $(ARCH_BUILD_DIR)/fault-test/kernel.o $(ARCH_BUILD_DIR)/memory-test/kernel.o \
-    $(ARCH_BUILD_DIR)/timer-test/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_CONFIG)
+    $(ARCH_BUILD_DIR)/timer-test/kernel.o $(ARCH_BUILD_DIR)/sched-test/kernel.o: $(ARCH_DIR)/kernel.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -D$(X86_TEST_CONFIG) -c "$<" -o "$@"
 
@@ -104,11 +112,20 @@ $(ARCH_BUILD_DIR)/timer-test/selftest.o: $(ARCH_DIR)/tests/timer.c $(ARCH_CONFIG
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
 
+$(ARCH_BUILD_DIR)/sched-test/selftest.o: $(ARCH_DIR)/tests/sched.c $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -Itests -c "$<" -o "$@"
+
+$(X86_SCHED_SUITES): $(ARCH_BUILD_DIR)/sched-test/%.o: %.c $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
+
 $(X86_KERNEL): $(X86_OBJECTS)
 $(X86_FAULT_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_FAULT_OBJECTS)
 $(X86_MEMORY_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_MEMORY_OBJECTS)
 $(X86_TIMER_TEST_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_TIMER_TEST_OBJECTS)
-$(X86_KERNEL) $(X86_FAULT_KERNEL) $(X86_MEMORY_KERNEL) $(X86_TIMER_TEST_KERNEL): $(ARCH_DIR)/kernel.ld
+$(X86_SCHED_TEST_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_SCHED_TEST_OBJECTS)
+$(X86_KERNEL) $(X86_FAULT_KERNEL) $(X86_MEMORY_KERNEL) $(X86_TIMER_TEST_KERNEL) $(X86_SCHED_TEST_KERNEL): $(ARCH_DIR)/kernel.ld
 	$(X86_LD) -pie --no-dynamic-linker -z max-page-size=4096 -T "$(ARCH_DIR)/kernel.ld" \
 	    -o "$@" $(foreach obj,$(filter %.o,$^),"$(obj)")
 
@@ -116,8 +133,9 @@ $(UEFI_IMAGE): $(UEFI_LOADER) $(X86_KERNEL) $(ARCH_CONFIG)
 $(X86_FAULT_IMAGE): $(UEFI_LOADER) $(X86_FAULT_KERNEL) $(ARCH_CONFIG)
 $(X86_MEMORY_IMAGE): $(UEFI_LOADER) $(X86_MEMORY_KERNEL) $(ARCH_CONFIG)
 $(X86_TIMER_TEST_IMAGE): $(UEFI_LOADER) $(X86_TIMER_TEST_KERNEL) $(ARCH_CONFIG)
+$(X86_SCHED_TEST_IMAGE): $(UEFI_LOADER) $(X86_SCHED_TEST_KERNEL) $(ARCH_CONFIG)
 $(UEFI_PROBE_IMAGE): $(UEFI_PROBE) $(ARCH_CONFIG)
-$(UEFI_IMAGE) $(X86_FAULT_IMAGE) $(X86_MEMORY_IMAGE) $(X86_TIMER_TEST_IMAGE) $(UEFI_PROBE_IMAGE):
+$(UEFI_IMAGE) $(X86_FAULT_IMAGE) $(X86_MEMORY_IMAGE) $(X86_TIMER_TEST_IMAGE) $(X86_SCHED_TEST_IMAGE) $(UEFI_PROBE_IMAGE):
 	@set -e; \
 	    image=$$(mktemp "$@.XXXXXX"); \
 	    trap 'rm -f -- "$$image"' EXIT; \
@@ -131,7 +149,8 @@ run: $(UEFI_IMAGE)
 run-fault-test: $(X86_FAULT_IMAGE)
 run-memory-test: $(X86_MEMORY_IMAGE)
 run-timer-test: $(X86_TIMER_TEST_IMAGE)
-run run-fault-test run-memory-test run-timer-test:
+run-sched-test: $(X86_SCHED_TEST_IMAGE)
+run run-fault-test run-memory-test run-timer-test run-sched-test:
 	@set -e; \
 	    vars=$$(mktemp "$(ARCH_BUILD_DIR)/ovmf-vars.XXXXXX"); \
 	    trap 'rm -f -- "$$vars"' EXIT; \
@@ -147,6 +166,8 @@ clean:
 	    $(UEFI_IMAGE) $(UEFI_PROBE_OBJ) $(UEFI_PROBE) $(UEFI_PROBE_IMAGE) \
 	    $(X86_FAULT_OBJECTS) $(X86_FAULT_OBJECTS:.o=.d) $(X86_FAULT_KERNEL) $(X86_FAULT_IMAGE) \
 	    $(X86_MEMORY_OBJECTS) $(X86_MEMORY_OBJECTS:.o=.d) $(X86_MEMORY_KERNEL) $(X86_MEMORY_IMAGE) \
-	    $(X86_TIMER_TEST_OBJECTS) $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_TIMER_TEST_KERNEL) $(X86_TIMER_TEST_IMAGE),"$(file)")
+	    $(X86_TIMER_TEST_OBJECTS) $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_TIMER_TEST_KERNEL) $(X86_TIMER_TEST_IMAGE) \
+	    $(X86_SCHED_TEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_KERNEL) $(X86_SCHED_TEST_IMAGE),"$(file)")
 
--include $(X86_OBJECTS:.o=.d) $(X86_FAULT_OBJECTS:.o=.d) $(X86_MEMORY_OBJECTS:.o=.d) $(X86_TIMER_TEST_OBJECTS:.o=.d)
+-include $(X86_OBJECTS:.o=.d) $(X86_FAULT_OBJECTS:.o=.d) $(X86_MEMORY_OBJECTS:.o=.d) \
+    $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_OBJECTS:.o=.d)
