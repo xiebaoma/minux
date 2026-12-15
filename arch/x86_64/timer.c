@@ -1,6 +1,7 @@
 #include <minux/irq.h>
 #include <minux/page.h>
 #include <minux/printk.h>
+#include <minux/task.h>
 #include <minux/timer.h>
 #include <minux/wait.h>
 #include "acpi.h"
@@ -49,6 +50,7 @@ static volatile uint32_t *lapic;
 static uint32_t hpet_period_fs;
 static uint64_t hpet_mask, hpet_previous, hpet_elapsed;
 static u64 lapic_hz, tick_boundary_ns;
+static u64 wakeup_deadline_ns = TIMER_NO_DEADLINE;
 static volatile unsigned long ticks;
 
 static uint32_t lapic_read(unsigned int offset)
@@ -168,6 +170,7 @@ void timer_set_wakeup(u64 deadline)
     /* Round up. An already-due event needs one count because zero stops the timer. */
     u64 count = (remaining_ns * lapic_hz + NSEC_PER_SEC - 1) / NSEC_PER_SEC;
 
+    wakeup_deadline_ns = deadline;
     lapic_write(LAPIC_TIMER_INITIAL, count ? (uint32_t)count : 1);
 }
 
@@ -184,24 +187,33 @@ const char *x86_timer_init(const struct x86_acpi_platform *platform)
         return "cannot calibrate LAPIC timer against HPET";
 
     pr_info("Minux: LAPIC timer calibrated=%llu Hz divide=16 tick=%u Hz\n", lapic_hz, TIMER_HZ);
+    return NULL;
+}
+
+void x86_timer_start(void)
+{
     tick_boundary_ns = monotonic_time_ns();
     lapic_write(LAPIC_LVT_TIMER, X86_VECTOR_LAPIC_TIMER);
     timer_set_wakeup(TIMER_NO_DEADLINE);
-    return NULL;
 }
 
 void x86_timer_interrupt(void)
 {
     u64 now = monotonic_time_ns();
     u64 elapsed = now - tick_boundary_ns;
+    bool tick_due = elapsed >= TICK_NS;
+    bool reschedule = tick_due || now >= wakeup_deadline_ns;
 
-    if (elapsed >= TICK_NS) {
+    if (tick_due) {
         /* Keep the original 10 Hz phase after a late interrupt. */
         tick_boundary_ns = now - elapsed % TICK_NS;
         ticks++;
     }
     timer_set_wakeup(expire_timed_waits(now));
+    /* Acknowledge the interrupt before possibly suspending its stack frame. */
     lapic_write(LAPIC_EOI, 0);
+    if (reschedule)
+        schedule();
 }
 
 unsigned long timer_ticks(void)
