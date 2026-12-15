@@ -20,4 +20,17 @@ static inline uint64_t x86_read_msr(uint32_t msr)
     return (uint64_t)high << 32 | low;
 }
 
+static inline void x86_outb(uint16_t port, uint8_t value)
+{
+    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
+}
+
+static inline uint8_t x86_inb(uint16_t port)
+{
+    uint8_t value;
+
+    __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
+    return value;
+}
+
 #endif

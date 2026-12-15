@@ -4,7 +4,10 @@
 #define X86_KERNEL_CS 0x08
 #define X86_KERNEL_DS 0x10
 #define X86_EXCEPTION_COUNT 32
+#define X86_IDT_COUNT 256
 #define X86_VECTOR_PAGE_FAULT 14
+#define X86_VECTOR_LAPIC_TIMER 0x20
+#define X86_VECTOR_LAPIC_SPURIOUS 0xff
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>

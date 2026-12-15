@@ -87,4 +87,56 @@ exception 31
 .endif
 .popsection
 
+.text
+.globl x86_timer_irq_entry
+.hidden x86_timer_irq_entry
+.type x86_timer_irq_entry,@function
+x86_timer_irq_entry:
+    /* The CPU saved RIP, CS, RFLAGS, RSP and SS. Preserve the integer registers. */
+    pushq %rax
+    pushq %rbx
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rbp
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, %r12
+    andq $-16, %rsp
+    cld
+    call x86_timer_interrupt
+    movq %r12, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rbp
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rbx
+    popq %rax
+    iretq
+.size x86_timer_irq_entry, . - x86_timer_irq_entry
+
+.globl x86_spurious_irq_entry
+.hidden x86_spurious_irq_entry
+.type x86_spurious_irq_entry,@function
+x86_spurious_irq_entry:
+    /* A spurious vector has no in-service bit to acknowledge. */
+    iretq
+.size x86_spurious_irq_entry, . - x86_spurious_irq_entry
+
 .section .note.GNU-stack,"",@progbits
