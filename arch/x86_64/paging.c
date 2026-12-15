@@ -2,6 +2,7 @@
 #include <minux/page.h>
 #include <minux/string.h>
 #include "boot.h"
+#include "cpu.h"
 #include "paging.h"
 
 #define PT_ENTRIES 512
@@ -13,16 +14,24 @@
 
 #define PTE_PRESENT UINT64_C(1)
 #define PTE_WRITABLE (UINT64_C(1) << 1)
+#define PTE_PWT (UINT64_C(1) << 3)
+#define PTE_PCD (UINT64_C(1) << 4)
+#define PTE_ACCESSED (UINT64_C(1) << 5)
+#define PTE_DIRTY (UINT64_C(1) << 6)
 #define PTE_LARGE (UINT64_C(1) << 7)
+#define PTE_PAT_4K (UINT64_C(1) << 7)
 #define PTE_NX (UINT64_C(1) << 63)
 #define PTE_ADDRESS_MASK UINT64_C(0x000ffffffffff000)
 
+#define CPUID_PAT (1U << 16)
 #define CPUID_EXT_MAX 0x80000000U
 #define CPUID_EXT_FEATURES 0x80000001U
 #define CPUID_ADDRESS_WIDTH 0x80000008U
 #define CPUID_NX (1U << 20)
+#define MSR_PAT 0x277U
+#define PAT_UC 0U
 #define MSR_EFER 0xc0000080U
-#define EFER_NXE (1U << 11)
+#define EFER_NXE (UINT64_C(1) << 11)
 #define CR0_WP (UINT64_C(1) << 16)
 #define CR4_LA57 (UINT64_C(1) << 12)
 
@@ -61,14 +70,7 @@ struct boot_paging {
     bool ram_mapped;
 };
 
-static uint32_t cpuid(uint32_t leaf, uint32_t *edx)
-{
-    uint32_t eax, ebx, ecx;
-
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(*edx)
-                     : "a"(leaf), "c"(0));
-    return eax;
-}
+static struct boot_paging kernel_paging;
 
 static struct x86_page_table *allocate_table(struct boot_paging *paging)
 {
@@ -96,7 +98,7 @@ static bool map_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
                 return false;
             *entry = (uintptr_t)table | PTE_PRESENT | PTE_WRITABLE;
         } else {
-            /* New tables still have identity addresses while they are built. */
+            /* Boot tables live in the identity-mapped kernel image. */
             table = (void *)(uintptr_t)(*entry & PTE_ADDRESS_MASK);
         }
     }
@@ -106,8 +108,8 @@ static bool map_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
 
     if (shift == LARGE_PAGE_SHIFT)
         value |= PTE_LARGE;
-    if (*entry && *entry != value)
-        return false;
+    if (*entry)
+        return (*entry & ~(PTE_ACCESSED | PTE_DIRTY)) == value;
     *entry = value;
     return true;
 }
@@ -140,6 +142,69 @@ static bool map_identity(struct boot_paging *paging, struct x86_boot_range range
            map_range(paging, range.base, range.base, range.size, flags);
 }
 
+static void *map_boot_range(uint64_t phys, uint64_t size, uint64_t flags)
+{
+    uint64_t limit = kernel_paging.physical_limit;
+
+    if (limit > X86_DIRECT_MAP_SIZE)
+        limit = X86_DIRECT_MAP_SIZE;
+    if (!size || phys >= limit || size > limit - phys)
+        return NULL;
+
+    /* Use 4 KiB leaves so a table header can be mapped before its full table. */
+    for (uint64_t page = phys & ~(PAGE_SIZE - 1); page < phys + size; page += PAGE_SIZE) {
+        if (!map_leaf(&kernel_paging, X86_DIRECT_MAP_BASE + page, page, PAGE_SHIFT, flags))
+            return NULL;
+    }
+    return arch_phys_to_virt(phys);
+}
+
+const void *x86_map_boot_firmware(uint64_t phys, uint64_t size)
+{
+    return map_boot_range(phys, size, PTE_NX);
+}
+
+volatile void *x86_map_boot_mmio(const struct x86_boot_info *info, uint64_t phys, uint64_t size)
+{
+    uint32_t features;
+
+    if (!size || phys < PAGE_SIZE || phys >= X86_DIRECT_MAP_SIZE || size > X86_DIRECT_MAP_SIZE - phys)
+        return NULL;
+    uint64_t start = phys & ~(PAGE_SIZE - 1);
+    uint64_t end = pfn_up(phys + size) * PAGE_SIZE;
+
+    /* Device windows may be absent from the EFI map. Reject any overlap with RAM. */
+    for (uint64_t offset = 0; offset < info->memory_map_size; offset += info->descriptor_size) {
+        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(info, offset);
+
+        if (entry->type == X86_EFI_MEMORY_MAPPED_IO || entry->type == X86_EFI_RESERVED_MEMORY)
+            continue;
+        if (entry->physical_start < end && start < entry->physical_start + entry->pages * PAGE_SIZE)
+            return NULL;
+    }
+
+    x86_cpuid(1, &features);
+    if (!(features & CPUID_PAT))
+        return NULL;
+
+    /* Select a UC entry from the active PAT without changing other mappings. */
+    uint64_t pat = x86_read_msr(MSR_PAT);
+    for (unsigned int index = 0; index < 8; index++) {
+        if ((uint8_t)(pat >> (index * 8)) != PAT_UC)
+            continue;
+        uint64_t flags = PTE_WRITABLE | PTE_NX;
+
+        if (index & 1)
+            flags |= PTE_PWT;
+        if (index & 2)
+            flags |= PTE_PCD;
+        if (index & 4)
+            flags |= PTE_PAT_4K;
+        return map_boot_range(phys, size, flags);
+    }
+    return NULL;
+}
+
 static bool map_kernel_segment(struct boot_paging *paging, uint64_t start, uint64_t end,
                                uint64_t flags)
 {
@@ -162,11 +227,10 @@ static bool map_ram(u64 start_pfn, u64 end_pfn, void *data)
 
 static void activate_tables(uint64_t root)
 {
-    uint32_t efer_low, efer_high;
+    uint64_t efer = x86_read_msr(MSR_EFER) | EFER_NXE;
     uint64_t cr0;
 
-    __asm__ volatile("rdmsr" : "=a"(efer_low), "=d"(efer_high) : "c"(MSR_EFER));
-    __asm__ volatile("wrmsr" : : "a"(efer_low | EFER_NXE), "d"(efer_high), "c"(MSR_EFER) : "memory");
+    __asm__ volatile("wrmsr" : : "a"((uint32_t)efer), "d"((uint32_t)(efer >> 32)), "c"(MSR_EFER) : "memory");
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | CR0_WP) : "memory");
     __asm__ volatile("mov %0, %%cr3" : : "r"(root) : "memory");
@@ -185,14 +249,14 @@ const char *x86_paging_init(const struct x86_boot_info *info)
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
     if (cr4 & CR4_LA57)
         return "firmware handoff is using five-level paging";
-    max_leaf = cpuid(CPUID_EXT_MAX, &edx);
+    max_leaf = x86_cpuid(CPUID_EXT_MAX, &edx);
     if (max_leaf < CPUID_EXT_FEATURES)
         return "CPU does not support execute-disable paging";
-    cpuid(CPUID_EXT_FEATURES, &edx);
+    x86_cpuid(CPUID_EXT_FEATURES, &edx);
     if (!(edx & CPUID_NX))
         return "CPU does not support execute-disable paging";
     if (max_leaf >= CPUID_ADDRESS_WIDTH)
-        physical_bits = cpuid(CPUID_ADDRESS_WIDTH, &edx) & 0xff;
+        physical_bits = x86_cpuid(CPUID_ADDRESS_WIDTH, &edx) & 0xff;
     if (physical_bits < 32 || physical_bits > 52)
         return "invalid CPU physical address width";
 
@@ -211,15 +275,9 @@ const char *x86_paging_init(const struct x86_boot_info *info)
         !map_kernel_segment(&paging, data, end, PTE_WRITABLE | PTE_NX))
         return "cannot map kernel segments";
 
-    struct x86_boot_range rsdp = {
-        .base = info->rsdp & ~(PAGE_SIZE - 1),
-        .size = pfn_up(info->rsdp % PAGE_SIZE + X86_BOOT_RSDP_SIZE) * PAGE_SIZE,
-    };
-
     //恒等映射早期启动数据
     if (!map_identity(&paging, info->bootstrap, PTE_WRITABLE | PTE_NX) ||
-        !map_identity(&paging, info->memory_map, PTE_NX) ||
-        !map_identity(&paging, rsdp, PTE_NX))
+        !map_identity(&paging, info->memory_map, PTE_NX))
         return "cannot map early boot data";
 
     //把空闲 RAM 映射到直接映射区
@@ -229,5 +287,6 @@ const char *x86_paging_init(const struct x86_boot_info *info)
 
     //激活新页表
     activate_tables((uintptr_t)paging.root);
+    kernel_paging = paging;
     return NULL;
 }

@@ -41,4 +41,18 @@ struct x86_efi_memory_descriptor {
 _Static_assert(sizeof(struct x86_boot_info) == 96, "x86 boot ABI");
 _Static_assert(sizeof(struct x86_efi_memory_descriptor) == 40, "UEFI memory descriptor");
 
+enum x86_efi_memory_type {
+    X86_EFI_RESERVED_MEMORY = 0,
+    X86_EFI_CONVENTIONAL_MEMORY = 7,
+    X86_EFI_ACPI_RECLAIM_MEMORY = 9,
+    X86_EFI_ACPI_MEMORY_NVS = 10,
+    X86_EFI_MEMORY_MAPPED_IO = 11,
+};
+
+static inline const struct x86_efi_memory_descriptor *
+x86_efi_descriptor(const struct x86_boot_info *info, uint64_t offset)
+{
+    return (const void *)(uintptr_t)(info->memory_map.base + offset);
+}
+
 #endif

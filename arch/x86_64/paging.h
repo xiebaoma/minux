@@ -11,6 +11,10 @@ struct x86_boot_info;
 /* Install the kernel page tables, or return a diagnostic on the loader's tables. */
 const char *x86_paging_init(const struct x86_boot_info *info);
 
+/* Add read-only firmware and uncached device mappings to the active boot tables. */
+const void *x86_map_boot_firmware(uint64_t phys, uint64_t size);
+volatile void *x86_map_boot_mmio(const struct x86_boot_info *info, uint64_t phys, uint64_t size);
+
 static inline uint64_t x86_read_cr3(void)
 {
     uint64_t value;

@@ -36,7 +36,7 @@ mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run
 ```
 
-`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表、UEFI 内存图和 ACPI RSDP，初始化 buddy 和 slab 后打印 `slab ready` 并停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
+`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表和 UEFI 内存图。ACPI 探测通过时，`Minux: ACPI APIC ID=` 一行会显示 APIC ID、LAPIC 和 HPET 的物理地址，以及从 HPET 读出的计数周期。初始化 buddy 和 slab 后打印 `slab ready` 并停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
 
 默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。
 
@@ -82,7 +82,7 @@ make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qe
 
 ### 内核页表
 
-内核用 ELF `.bss` 中的 2 MiB 工作区建表，UEFI 引导器在交接时已映射这段内存。新页表保留内核装载地址、启动栈与交接数据、UEFI 内存图和 RSDP 所在页的恒等映射。RAM 线性映射从 `0xffff800000000000` 开始，覆盖 `memblock free` 区间和内核段别名。空闲 RAM 可读写且不可执行，使用对齐的 2 MiB 大页和边界处的 4 KiB 页。内存空洞保持未映射。
+内核用 ELF `.bss` 中的 2 MiB 工作区建表，UEFI 引导器在交接时已映射这段内存。新页表保留内核装载地址、启动栈与交接数据、UEFI 内存图的恒等映射。物理内存线性映射从 `0xffff800000000000` 开始，覆盖 `memblock free` 区间和内核段别名。空闲 RAM 可读写且不可执行，使用对齐的 2 MiB 大页和边界处的 4 KiB 页。切换页表后，内核按需以 4 KiB 页只读映射 RSDP 和用到的 ACPI 表，再用不可缓存、可读写的 4 KiB 页映射 LAPIC 和 HPET。表页和设备页均不可执行。
 
 | 内核段 | ELF 装载地址 | RAM 线性映射别名 |
 |---|---|---|
