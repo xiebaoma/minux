@@ -26,7 +26,7 @@ X86_MEMORY_IMAGE := $(ARCH_BUILD_DIR)/memory-test/boot-fat32.img
 X86_TIMER_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/timer-test/,kernel.o selftest.o)
 X86_TIMER_TEST_KERNEL := $(ARCH_BUILD_DIR)/timer-test/minux.elf
 X86_TIMER_TEST_IMAGE := $(ARCH_BUILD_DIR)/timer-test/boot-fat32.img
-X86_SCHED_SUITES := $(addprefix $(ARCH_BUILD_DIR)/sched-test/tests/,test_task.o test_sched.o)
+X86_SCHED_SUITES := $(addprefix $(ARCH_BUILD_DIR)/sched-test/tests/,test_task.o test_sched.o test_time.o)
 X86_SCHED_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/sched-test/,kernel.o selftest.o) $(X86_SCHED_SUITES)
 X86_SCHED_TEST_KERNEL := $(ARCH_BUILD_DIR)/sched-test/minux.elf
 X86_SCHED_TEST_IMAGE := $(ARCH_BUILD_DIR)/sched-test/boot-fat32.img
@@ -43,7 +43,7 @@ X86_FREESTANDING_CFLAGS := -ffreestanding -fno-builtin -fno-stack-protector \
 X86_BOOT_CFLAGS := -std=c11 -pedantic $(X86_FREESTANDING_CFLAGS)
 # The EFI loader loads the PIE without applying dynamic relocations.
 X86_KERNEL_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
-    -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -MMD -MP
+    -fdirect-access-external-data -DCONFIG_TIMED_WAITS -Iinclude -I$(ARCH_DIR)/include -MMD -MP
 
 .PHONY: all probe fault-test memory-test timer-test sched-test clean
 .PHONY: run run-fault-test run-memory-test run-timer-test run-sched-test
