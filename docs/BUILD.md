@@ -135,6 +135,8 @@ make ARCH=x86_64 run-sched-test X86_QEMU_MEMORY=5G
 
 截止时间用例先让 40 ms 线程入队，再让 10 ms 线程入队。两者均阻塞后，由 LAPIC 中断唤醒 idle。自测检查 10 ms 线程先恢复、两个线程均达到各自截止时间，以及下一次调度 tick 仍按原来的节拍到达。COM1 的 `timer: idle wake elapsed_ns` 行记录实测时间。
 
+抢占自测检查两个忙跑线程仅靠定时器 IRQ 轮流执行。另一组让忙跑线程和 40 ms 睡眠线程并存，检查睡眠线程能在下一个周期 tick 前获得 CPU。COM1 的 `preempt:` 行记录经过的 tick 数和睡眠线程恢复的时间。
+
 ## macOS / Linux 构建与启动
 
 ```bash

@@ -295,15 +295,18 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
             pr_warn("Minux: timer setup failed: %s\n", timer_error);
         } else {
             task_init();
+#ifdef CONFIG_X86_SCHED_TEST
+            x86_run_sched_tests();
+#else
+            x86_timer_start();
             arch_local_irq_enable();
 #ifdef CONFIG_X86_TIMER_TEST
             x86_run_timer_tests();
-#elif defined(CONFIG_X86_SCHED_TEST)
-            x86_run_sched_tests();
 #else
             pr_info("Minux: x86 scheduler entering idle\n");
             for (;;)
                 task_idle_once();
+#endif
 #endif
         }
     }
