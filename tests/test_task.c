@@ -1,3 +1,4 @@
+#include <asm/selftest.h>
 #include <minux/buddy.h>
 #include <minux/irq.h>
 #include <minux/page.h>
@@ -18,8 +19,8 @@ static void probe_entry(void *arg)
 	unsigned long expected = 0x5a5a + probe->turn;
 	volatile unsigned long on_stack = expected;
 	uintptr_t base = (uintptr_t)page_address(probe->task->stack_page);
-	register unsigned long saved_low asm("s1") = expected;
-	register unsigned long saved_high asm("s11") = ~expected;
+	register unsigned long saved_low asm(ARCH_TEST_SWITCH_LOW_REG) = expected;
+	register unsigned long saved_high asm(ARCH_TEST_SWITCH_HIGH_REG) = ~expected;
 
 	arch_local_irq_save();
 	check(task_current() == probe->task && probe->task->state == TASK_RUNNING &&
@@ -33,7 +34,7 @@ static void probe_entry(void *arg)
 	      "task: first entry receives its argument and runs in switch order");
 	(*probe->progress)++;
 
-	/* 强制 GCC 在切换两侧使用指定的 RISC-V 被调用者保存寄存器。 */
+	/* 在切换前后用指定的被调用者保存寄存器保存测试值。 */
 	asm volatile("" : "+r"(saved_low), "+r"(saved_high));
 	task_switch(probe->next);
 	asm volatile("" : "+r"(saved_low), "+r"(saved_high));

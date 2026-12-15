@@ -6,7 +6,7 @@ unsigned long arch_local_irq_save(void);
 void arch_local_irq_restore(unsigned long flags);
 void arch_local_irq_enable(void);
 
-/* 总中断关闭时仍可等待已启用的中断源，返回后由调用者恢复总开关。 */
+/* 关中断时进入 idle 等待，返回时仍关中断，由调用者恢复原状态。 */
 void arch_wait_for_interrupt(void);
 
 #endif /* _MINUX_IRQ_H */

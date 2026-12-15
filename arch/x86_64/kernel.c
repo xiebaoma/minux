@@ -7,6 +7,7 @@
 #include <minux/printk.h>
 #include <minux/reboot.h>
 #include <minux/slab.h>
+#include <minux/task.h>
 #include "acpi.h"
 #include "boot.h"
 #include "cpu.h"
@@ -109,6 +110,10 @@ void x86_run_memory_tests(void);
 
 #ifdef CONFIG_X86_TIMER_TEST
 void x86_run_timer_tests(void);
+#endif
+
+#ifdef CONFIG_X86_SCHED_TEST
+void x86_run_sched_tests(void);
 #endif
 
 #ifdef CONFIG_X86_PAGE_FAULT_TEST
@@ -289,12 +294,16 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
         if (timer_error) {
             pr_warn("Minux: timer setup failed: %s\n", timer_error);
         } else {
+            task_init();
             arch_local_irq_enable();
 #ifdef CONFIG_X86_TIMER_TEST
             x86_run_timer_tests();
+#elif defined(CONFIG_X86_SCHED_TEST)
+            x86_run_sched_tests();
 #else
+            pr_info("Minux: x86 scheduler entering idle\n");
             for (;;)
-                __asm__ volatile("hlt" ::: "memory");
+                task_idle_once();
 #endif
         }
     }

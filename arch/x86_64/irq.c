@@ -22,3 +22,9 @@ void arch_local_irq_restore(unsigned long flags)
     else
         __asm__ volatile("cli" : : : "memory");
 }
+
+void arch_wait_for_interrupt(void)
+{
+    /* STI delays maskable interrupts until after HLT. Return with IF clear. */
+    __asm__ volatile("sti; hlt; cli" : : : "memory");
+}
