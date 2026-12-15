@@ -6,6 +6,7 @@
 #include <minux/printk.h>
 #include <minux/reboot.h>
 #include <minux/slab.h>
+#include "acpi.h"
 #include "boot.h"
 #include "paging.h"
 #include "trap.h"
@@ -21,7 +22,6 @@
 #define UART_8N1 0x03
 #define UART_TX_EMPTY 0x20
 #define EFI_MEMORY_DESCRIPTOR_VERSION 1
-#define EFI_CONVENTIONAL_MEMORY 7
 #define EFI_MEMORY_RUNTIME (UINT64_C(1) << 63)
 
 _Static_assert(PAGE_SIZE == X86_BOOT_PAGE_SIZE, "x86 boot page size");
@@ -134,22 +134,6 @@ static void run_page_fault_test(void)
 }
 #endif
 
-static bool valid_rsdp(uint64_t address)
-{
-    if (!address || address > UINT64_MAX - X86_BOOT_RSDP_SIZE)
-        return false;
-    const uint8_t *rsdp = (const uint8_t *)(uintptr_t)address;
-    static const char signature[] = "RSD PTR ";
-    uint8_t checksum = 0;
-
-    for (unsigned int i = 0; i < sizeof(signature) - 1; i++)
-        if (rsdp[i] != (uint8_t)signature[i])
-            return false;
-    for (unsigned int i = 0; i < X86_BOOT_RSDP_SIZE; i++)
-        checksum += rsdp[i];
-    return checksum == 0;
-}
-
 static bool valid_boot_range(struct x86_boot_range range)
 {
     return range.size && range.base <= UINT64_MAX - range.size &&
@@ -166,7 +150,8 @@ static bool valid_boot_info(const struct x86_boot_info *info)
            info->descriptor_version == EFI_MEMORY_DESCRIPTOR_VERSION &&
            info->descriptor_size >= sizeof(struct x86_efi_memory_descriptor) &&
            info->descriptor_size % _Alignof(struct x86_efi_memory_descriptor) == 0 &&
-           info->memory_map_size % info->descriptor_size == 0 && valid_rsdp(info->rsdp);
+           info->memory_map_size % info->descriptor_size == 0 &&
+           info->rsdp && info->rsdp <= UINT64_MAX - X86_BOOT_RSDP_SIZE;
 }
 
 static const char *init_boot_memblock(const struct x86_boot_info *info)
@@ -174,8 +159,7 @@ static const char *init_boot_memblock(const struct x86_boot_info *info)
     struct memblock map = {0};
 
     for (uint64_t offset = 0; offset < info->memory_map_size; offset += info->descriptor_size) {
-        const struct x86_efi_memory_descriptor *entry =
-            (const void *)(uintptr_t)(info->memory_map.base + offset);
+        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(info, offset);
         uint64_t start = entry->physical_start;
 
         if (start % PAGE_SIZE || !entry->pages || entry->pages > (UINT64_MAX - start) / PAGE_SIZE)
@@ -183,7 +167,7 @@ static const char *init_boot_memblock(const struct x86_boot_info *info)
 
         uint64_t size = entry->pages * PAGE_SIZE;
         /* Keep Loader, Boot Services and other firmware ranges reserved for now. */
-        if (entry->type == EFI_CONVENTIONAL_MEMORY && !(entry->attributes & EFI_MEMORY_RUNTIME)) {
+        if (entry->type == X86_EFI_CONVENTIONAL_MEMORY && !(entry->attributes & EFI_MEMORY_RUNTIME)) {
             if (!memblock_add(&map, start, size))
                 return "memblock RAM region table full";
         } else if (!memblock_reserve(&map, start, size)) {
@@ -281,6 +265,16 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
     serial_write(" direct map=");
     serial_hex(X86_DIRECT_MAP_BASE);
     serial_write("\r\n");
+
+    struct x86_acpi_platform platform;
+
+    error = x86_acpi_init(info, &platform);
+    if (error)
+        pr_warn("Minux: ACPI discovery failed: %s\n", error);
+    else
+        pr_info("Minux: ACPI APIC ID=%u LAPIC=0x%016llx HPET=0x%016llx HPET period=%u fs\n",
+                platform.apic_id, (unsigned long long)platform.lapic_base,
+                (unsigned long long)platform.hpet_base, platform.hpet_period_fs);
     print_boot_memblock(info);
 
     if (!buddy_init(&boot_memblock))

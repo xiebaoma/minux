@@ -13,7 +13,7 @@ UEFI_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,loader.obj elf.obj enter.obj)
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
 X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o \
     kernel/panic.o kernel/printk.o lib/string.o lib/vsprintf.o)
-X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o irq.o trap.o trap_entry.o) $(X86_COMMON_OBJECTS)
+X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o acpi.o irq.o trap.o trap_entry.o) $(X86_COMMON_OBJECTS)
 UEFI_IMAGE := $(ARCH_BUILD_DIR)/boot-fat32.img
 X86_FAULT_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/fault-test/,kernel.o page_fault.o)
 X86_FAULT_KERNEL := $(ARCH_BUILD_DIR)/fault-test/minux.elf

@@ -1,0 +1,18 @@
+#ifndef MINUX_X86_64_ACPI_H
+#define MINUX_X86_64_ACPI_H
+
+#include <stdint.h>
+
+struct x86_boot_info;
+
+struct x86_acpi_platform {
+    uint64_t lapic_base;
+    uint64_t hpet_base;
+    uint32_t apic_id;
+    uint32_t hpet_period_fs;
+};
+
+/* Discover and map the boot CPU's xAPIC and the first HPET block. */
+const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform);
+
+#endif
