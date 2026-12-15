@@ -4,9 +4,11 @@
 #include "acpi.h"
 #include "boot.h"
 #include "cpu.h"
+#include "hpet.h"
 #include "paging.h"
 
 #define ACPI_SYSTEM_MEMORY 0
+#define MADT_PCAT_COMPAT 1U
 #define MADT_LAPIC_ADDRESS_OVERRIDE 5
 
 #define CPUID_APIC (1U << 9)
@@ -207,8 +209,9 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
     if (error)
         return error;
 
+    const struct acpi_madt *madt = (const void *)madt_header;
     const struct acpi_hpet *hpet = (const void *)hpet_header;
-    uint64_t lapic_base = madt_lapic_address((const void *)madt_header);
+    uint64_t lapic_base = madt_lapic_address(madt);
     uint64_t hpet_base = hpet->address;
 
     if (!lapic_base || lapic_base % PAGE_SIZE)
@@ -247,11 +250,22 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
     if (!(uint8_t)hpet_caps || !period || period > HPET_MAX_PERIOD_FS)
         return "invalid HPET capabilities";
 
+    uint64_t config_end = HPET_TIMER_CONFIG(x86_hpet_timer_count(hpet_caps) - 1) + sizeof(uint64_t);
+
+    /* Cover all advertised comparator configuration registers. */
+    if (config_end > HPET_REGISTER_SPACE) {
+        if (hpet_base > UINT64_MAX - config_end ||
+            (hpet_base < lapic_base + PAGE_SIZE && lapic_base < hpet_base + config_end) ||
+            !x86_map_boot_mmio(info, hpet_base, config_end))
+            return "cannot map all HPET comparator registers";
+    }
+
     *platform = (struct x86_acpi_platform){
         .lapic_base = lapic_base,
         .hpet_base = hpet_base,
         .apic_id = *(const volatile uint32_t *)(lapic_mmio + LAPIC_ID) >> 24,
         .hpet_period_fs = period,
+        .legacy_pic = (madt->flags & MADT_PCAT_COMPAT) != 0,
     };
     return NULL;
 }

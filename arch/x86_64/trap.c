@@ -26,10 +26,23 @@ static const uint64_t gdt[] = {
     [X86_KERNEL_CS / 8] = UINT64_C(0x00af9b000000ffff),
     [X86_KERNEL_DS / 8] = UINT64_C(0x00cf93000000ffff),
 };
-_Alignas(16) static struct x86_idt_gate idt[X86_EXCEPTION_COUNT];
+_Alignas(16) static struct x86_idt_gate idt[X86_IDT_COUNT];
 
 extern const int32_t x86_exception_offsets[X86_EXCEPTION_COUNT];
 void x86_load_gdt(const struct x86_descriptor_pointer *gdtr);
+void x86_timer_irq_entry(void) __attribute__((visibility("hidden")));
+void x86_spurious_irq_entry(void) __attribute__((visibility("hidden")));
+
+static void set_interrupt_gate(unsigned int vector, uintptr_t handler)
+{
+    idt[vector] = (struct x86_idt_gate){
+        .offset_low = (uint16_t)handler,
+        .selector = X86_KERNEL_CS,
+        .attributes = IDT_INTERRUPT_GATE,
+        .offset_middle = (uint16_t)(handler >> 16),
+        .offset_high = (uint32_t)(handler >> 32),
+    };
+}
 
 void x86_trap_init(void)
 {
@@ -45,14 +58,10 @@ void x86_trap_init(void)
         /* The signed offsets keep the exception table free of ELF relocations. */
         uintptr_t handler = (uintptr_t)x86_exception_offsets + x86_exception_offsets[vector];
 
-        idt[vector] = (struct x86_idt_gate){
-            .offset_low = (uint16_t)handler,
-            .selector = X86_KERNEL_CS,
-            .attributes = IDT_INTERRUPT_GATE,
-            .offset_middle = (uint16_t)(handler >> 16),
-            .offset_high = (uint32_t)(handler >> 32),
-        };
+        set_interrupt_gate(vector, handler);
     }
+    set_interrupt_gate(X86_VECTOR_LAPIC_TIMER, (uintptr_t)x86_timer_irq_entry);
+    set_interrupt_gate(X86_VECTOR_LAPIC_SPURIOUS, (uintptr_t)x86_spurious_irq_entry);
 
     x86_load_gdt(&gdtr);
     __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");

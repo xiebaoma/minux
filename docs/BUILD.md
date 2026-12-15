@@ -36,7 +36,7 @@ mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run
 ```
 
-`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表和 UEFI 内存图。ACPI 探测通过时，`Minux: ACPI APIC ID=` 一行会显示 APIC ID、LAPIC 和 HPET 的物理地址，以及从 HPET 读出的计数周期。初始化 buddy 和 slab 后打印 `slab ready` 并停在 `hlt`。按 Ctrl-A 再按 `x` 退出 QEMU。
+`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表和 UEFI 内存图。ACPI 探测通过时，`Minux: ACPI APIC ID=` 一行会显示 APIC ID、LAPIC 和 HPET 的物理地址，以及从 HPET 读出的计数周期。初始化 buddy 和 slab 后打印 `slab ready`。定时器就绪后，内核在 `hlt` 等待时钟中断。按 Ctrl-A 再按 `x` 退出 QEMU。
 
 默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。
 
@@ -115,6 +115,14 @@ make ARCH=x86_64 run-fault-test 2>&1 | tee build-x86_64/fault-test/com1.log
 ```
 
 自测在切换到内核页表后打印预期的 `RIP` 和 `CR2`，再向线性映射窗口之外的未映射地址 `0xffffc00000001000` 写入。COM1 应报告向量 `0x0e` 和错误码 `0x02`，表示内核态写入一个不在页表中的页。异常行的 `RIP` 应等于测试写指令的运行时地址，`CR2` 应等于预设的目标地址。按 Ctrl-A 再按 `x` 退出 QEMU。 [Intel 缺页错误码说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=244)
+
+### 时钟中断自测
+
+```sh
+make ARCH=x86_64 run-timer-test
+```
+
+独立镜像位于 `build-x86_64/timer-test/boot-fat32.img`。内核用 HPET 校准 LAPIC 的单次定时器，以固定的 100 ms 节拍重装。自测在 IRQ 返回后观察连续 11 个 tick，校验 10 个间隔和 HPET 单调时间。看到 `Minux: x86 timer selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。
 
 ## macOS / Linux 构建与启动
 

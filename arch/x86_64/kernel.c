@@ -1,5 +1,6 @@
 #include <minux/buddy.h>
 #include <minux/console.h>
+#include <minux/irq.h>
 #include <minux/memblock.h>
 #include <minux/page.h>
 #include <minux/panic.h>
@@ -8,7 +9,9 @@
 #include <minux/slab.h>
 #include "acpi.h"
 #include "boot.h"
+#include "cpu.h"
 #include "paging.h"
+#include "timer.h"
 #include "trap.h"
 
 #define COM1 0x3f8
@@ -26,35 +29,23 @@
 
 _Static_assert(PAGE_SIZE == X86_BOOT_PAGE_SIZE, "x86 boot page size");
 
-static void outb(uint16_t port, uint8_t value)
-{
-    __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
-}
-
-static uint8_t inb(uint16_t port)
-{
-    uint8_t value;
-    __asm__ volatile("inb %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
-}
-
 static void serial_init(void)
 {
-    outb(COM1 + UART_LINE_CONTROL, UART_8N1);
-    outb(COM1 + UART_INTERRUPT_ENABLE, 0);
-    outb(COM1 + UART_LINE_CONTROL, UART_DLAB);
-    outb(COM1 + UART_DATA, 1); /* 115200 baud with a standard UART clock. */
-    outb(COM1 + UART_INTERRUPT_ENABLE, 0);
-    outb(COM1 + UART_LINE_CONTROL, UART_8N1);
-    outb(COM1 + UART_FIFO_CONTROL, 0x07); /* Enable and clear the FIFOs. */
-    outb(COM1 + UART_MODEM_CONTROL, 0x03); /* DTR and RTS, no UART IRQ. */
+    x86_outb(COM1 + UART_LINE_CONTROL, UART_8N1);
+    x86_outb(COM1 + UART_INTERRUPT_ENABLE, 0);
+    x86_outb(COM1 + UART_LINE_CONTROL, UART_DLAB);
+    x86_outb(COM1 + UART_DATA, 1); /* 115200 baud with a standard UART clock. */
+    x86_outb(COM1 + UART_INTERRUPT_ENABLE, 0);
+    x86_outb(COM1 + UART_LINE_CONTROL, UART_8N1);
+    x86_outb(COM1 + UART_FIFO_CONTROL, 0x07); /* Enable and clear the FIFOs. */
+    x86_outb(COM1 + UART_MODEM_CONTROL, 0x03); /* DTR and RTS, no UART IRQ. */
 }
 
 static void serial_putc(char byte)
 {
-    while (!(inb(COM1 + UART_LINE_STATUS) & UART_TX_EMPTY))
+    while (!(x86_inb(COM1 + UART_LINE_STATUS) & UART_TX_EMPTY))
         __asm__ volatile("pause");
-    outb(COM1 + UART_DATA, (uint8_t)byte);
+    x86_outb(COM1 + UART_DATA, (uint8_t)byte);
 }
 
 static void serial_write(const char *message)
@@ -114,6 +105,10 @@ _Noreturn void x86_exception_handler(const struct x86_exception_frame *frame, ui
 
 #ifdef CONFIG_X86_MEMORY_TEST
 void x86_run_memory_tests(void);
+#endif
+
+#ifdef CONFIG_X86_TIMER_TEST
+void x86_run_timer_tests(void);
 #endif
 
 #ifdef CONFIG_X86_PAGE_FAULT_TEST
@@ -268,9 +263,9 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
 
     struct x86_acpi_platform platform;
 
-    error = x86_acpi_init(info, &platform);
-    if (error)
-        pr_warn("Minux: ACPI discovery failed: %s\n", error);
+    const char *acpi_error = x86_acpi_init(info, &platform);
+    if (acpi_error)
+        pr_warn("Minux: ACPI discovery failed: %s\n", acpi_error);
     else
         pr_info("Minux: ACPI APIC ID=%u LAPIC=0x%016llx HPET=0x%016llx HPET period=%u fs\n",
                 platform.apic_id, (unsigned long long)platform.lapic_base,
@@ -285,9 +280,24 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
 
 #ifdef CONFIG_X86_MEMORY_TEST
     x86_run_memory_tests();
-#endif
-#ifdef CONFIG_X86_PAGE_FAULT_TEST
+#elif defined(CONFIG_X86_PAGE_FAULT_TEST)
     run_page_fault_test();
+#else
+    if (!acpi_error) {
+        const char *timer_error = x86_timer_init(&platform);
+
+        if (timer_error) {
+            pr_warn("Minux: timer setup failed: %s\n", timer_error);
+        } else {
+            arch_local_irq_enable();
+#ifdef CONFIG_X86_TIMER_TEST
+            x86_run_timer_tests();
+#else
+            for (;;)
+                __asm__ volatile("hlt" ::: "memory");
+#endif
+        }
+    }
 #endif
     machine_halt();
 }
