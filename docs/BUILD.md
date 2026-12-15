@@ -133,6 +133,8 @@ make ARCH=x86_64 run-sched-test X86_QEMU_MEMORY=5G
 
 独立镜像位于 `build-x86_64/sched-test/boot-fat32.img`。自测覆盖两个线程主动交替、普通等待的阻塞与按序唤醒、切换及 idle 返回后的 IF 状态，以及线程退出后栈页和任务描述符的回收。看到 `Minux: x86 scheduler selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。 [调度与等待](SCHED.md#任务与就绪队列)
 
+截止时间用例先让 40 ms 线程入队，再让 10 ms 线程入队。两者均阻塞后，由 LAPIC 中断唤醒 idle。自测检查 10 ms 线程先恢复、两个线程均达到各自截止时间，以及下一次调度 tick 仍按原来的节拍到达。COM1 的 `timer: idle wake elapsed_ns` 行记录实测时间。
+
 ## macOS / Linux 构建与启动
 
 ```bash

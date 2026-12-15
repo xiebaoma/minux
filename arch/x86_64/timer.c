@@ -2,6 +2,7 @@
 #include <minux/page.h>
 #include <minux/printk.h>
 #include <minux/timer.h>
+#include <minux/wait.h>
 #include "acpi.h"
 #include "cpu.h"
 #include "hpet.h"
@@ -151,12 +152,23 @@ static u64 calibrate_lapic(void)
     return ((u64)(initial - remaining) * NSEC_PER_SEC + elapsed / 2) / elapsed;
 }
 
-static void arm_lapic(u64 remaining_ns)
+void timer_set_wakeup(u64 deadline)
 {
-    /* Each arm is at most one tick ahead. Round up to the next LAPIC count. */
+    u64 now = monotonic_time_ns();
+    u64 elapsed = now - tick_boundary_ns;
+    u64 remaining_ns = elapsed < TICK_NS ? TICK_NS - elapsed : 0;
+
+    if (deadline != TIMER_NO_DEADLINE) {
+        u64 wait_ns = deadline > now ? deadline - now : 0;
+
+        if (wait_ns < remaining_ns)
+            remaining_ns = wait_ns;
+    }
+
+    /* Round up. An already-due event needs one count because zero stops the timer. */
     u64 count = (remaining_ns * lapic_hz + NSEC_PER_SEC - 1) / NSEC_PER_SEC;
 
-    lapic_write(LAPIC_TIMER_INITIAL, (uint32_t)count);
+    lapic_write(LAPIC_TIMER_INITIAL, count ? (uint32_t)count : 1);
 }
 
 const char *x86_timer_init(const struct x86_acpi_platform *platform)
@@ -174,7 +186,7 @@ const char *x86_timer_init(const struct x86_acpi_platform *platform)
     pr_info("Minux: LAPIC timer calibrated=%llu Hz divide=16 tick=%u Hz\n", lapic_hz, TIMER_HZ);
     tick_boundary_ns = monotonic_time_ns();
     lapic_write(LAPIC_LVT_TIMER, X86_VECTOR_LAPIC_TIMER);
-    arm_lapic(TICK_NS);
+    timer_set_wakeup(TIMER_NO_DEADLINE);
     return NULL;
 }
 
@@ -185,11 +197,10 @@ void x86_timer_interrupt(void)
 
     if (elapsed >= TICK_NS) {
         /* Keep the original 10 Hz phase after a late interrupt. */
-        elapsed %= TICK_NS;
-        tick_boundary_ns = now - elapsed;
+        tick_boundary_ns = now - elapsed % TICK_NS;
         ticks++;
     }
-    arm_lapic(TICK_NS - elapsed);
+    timer_set_wakeup(expire_timed_waits(now));
     lapic_write(LAPIC_EOI, 0);
 }
 

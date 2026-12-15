@@ -60,6 +60,12 @@ void x86_run_sched_tests(void)
     test_sched();
     pr_info("[       OK ] x86 sched (%u checks)\n", checks - task_checks);
     test_idle_irq();
+    arch_local_irq_restore(flags);
+
+    unsigned int prior_checks = checks;
+
+    test_time();
+    pr_info("[       OK ] x86 timed waits (%u checks)\n", checks - prior_checks);
 
     task_for_each_pid(0, count_tasks, &live);
     check(live == 1 && task_get_info(0, NULL), "only the boot task remains published");
@@ -67,7 +73,6 @@ void x86_run_sched_tests(void)
 
     check(free_after == free_before && slab_allocated_objects() == objects_before,
           "all thread stacks and task descriptors are reclaimed");
-    arch_local_irq_restore(flags);
     pr_info("Minux: x86 scheduler selftest passed checks=%u free_pages=%llu->%llu\n",
             checks, free_before, free_after);
 }

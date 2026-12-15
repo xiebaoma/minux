@@ -1,10 +1,13 @@
 #include <minux/buddy.h>
 #include <minux/errno.h>
 #include <minux/irq.h>
+#include <minux/printk.h>
+#ifdef CONFIG_USER_TASKS
 #include <minux/signal.h>
+#include <minux/time.h>
+#endif
 #include <minux/slab.h>
 #include <minux/task.h>
-#include <minux/time.h>
 #include <minux/timer.h>
 #include <minux/wait.h>
 #include "test.h"
@@ -31,7 +34,14 @@ static void wait_in_order(void *arg)
 static void test_deadline_order(void)
 {
 	unsigned int order[2] = { 0 }, count = 0;
+	unsigned long tick = timer_ticks();
+
+	/* Leave a full tick interval for the two sub-tick waits. */
+	while (timer_ticks() == tick)
+		task_idle_once();
 	unsigned long flags = arch_local_irq_save();
+
+	tick = timer_ticks();
 	u64 now = monotonic_time_ns();
 	struct ordered_wait later = { .deadline = now + 40 * NS_PER_MS,
 				      .id = 1, .order = order, .count = &count };
@@ -47,6 +57,9 @@ static void test_deadline_order(void)
 		arch_local_irq_restore(flags);
 		return;
 	}
+	task_idle_once();
+	check(count == 0 && a->state == TASK_INTERRUPTIBLE && b->state == TASK_INTERRUPTIBLE,
+	      "timer: both sleepers block and return control to idle");
 	arch_local_irq_restore(flags);
 
 	while (count < 2)
@@ -56,8 +69,21 @@ static void test_deadline_order(void)
 	check(earlier.result == -ETIMEDOUT && later.result == -ETIMEDOUT &&
 	      earlier.woke_at >= earlier.deadline && later.woke_at >= later.deadline,
 	      "timer: sub-tick waits do not expire early");
+	check(earlier.woke_at < later.deadline, "timer: the earlier deadline wakes before the later deadline");
+	check(timer_ticks() == tick, "timer: both sleepers wake within the current periodic tick");
+
+	while (timer_ticks() == tick)
+		task_idle_once();
+	u64 tick_ns = monotonic_time_ns() - now;
+	u64 interval = NSEC_PER_SEC / TIMER_HZ;
+
+	check(tick_ns >= interval - interval / 4 && tick_ns <= interval + interval / 4,
+	      "timer: next periodic tick keeps its phase after both wakeups");
+	pr_info("timer: idle wake elapsed_ns 10ms=%llu 40ms=%llu next_tick=%llu\n",
+		earlier.woke_at - now, later.woke_at - now, tick_ns);
 }
 
+#ifdef CONFIG_USER_TASKS
 struct interrupted_sleep {
 	struct task_struct *sleeper;
 	struct minux_timespec remaining;
@@ -116,6 +142,7 @@ static void test_sleep_interruption(void)
 	      (u64)probe.remaining.tv_nsec < NSEC_PER_SEC,
 	      "nanosleep: interrupted sleep supplies normalized remaining time");
 }
+#endif
 
 void test_time(void)
 {
@@ -123,7 +150,9 @@ void test_time(void)
 	size_t slab_before = slab_allocated_objects();
 
 	test_deadline_order();
+#ifdef CONFIG_USER_TASKS
 	test_sleep_interruption();
+#endif
 	check(buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
-	      "timer: reclaim timed-out and interrupted tasks");
+	      "timer: reclaim tasks after timed waits");
 }
