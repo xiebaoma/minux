@@ -32,7 +32,7 @@ x86_load_gdt:
         pushq $0
     .endif
     pushq $\vector
-    jmp .Lexception_common
+    jmp .Ltrap_common
 
     .pushsection .rodata.x86_exceptions,"a",@progbits
     .long .Lexception_\vector - x86_exception_offsets
@@ -72,14 +72,6 @@ exception 29, 1      /* #VC */
 exception 30, 1      /* #SX */
 exception 31
 
-.Lexception_common:
-    movq %cr2, %rsi
-    movq %rsp, %rdi
-    cld
-    andq $-16, %rsp
-    call x86_exception_handler
-    ud2
-
 .pushsection .rodata.x86_exceptions,"a",@progbits
 .size x86_exception_offsets, . - x86_exception_offsets
 .if (. - x86_exception_offsets) != X86_EXCEPTION_COUNT * 4
@@ -92,7 +84,13 @@ exception 31
 .hidden x86_timer_irq_entry
 .type x86_timer_irq_entry,@function
 x86_timer_irq_entry:
-    /* The CPU saved RIP, CS, RFLAGS, RSP and SS. Preserve the integer registers. */
+    pushq $0
+    pushq $X86_VECTOR_LAPIC_TIMER
+    jmp .Ltrap_common
+.size x86_timer_irq_entry, . - x86_timer_irq_entry
+
+.Ltrap_common:
+    /* From Ring 3, the hardware frame already lives on TSS.RSP0's stack. */
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -109,10 +107,12 @@ x86_timer_irq_entry:
     pushq %r14
     pushq %r15
     movq %rsp, %r12
+    movq %rsp, %rdi
     andq $-16, %rsp
     cld
-    call x86_timer_interrupt
+    call x86_trap_handler
     movq %r12, %rsp
+.Ltrap_return:
     popq %r15
     popq %r14
     popq %r13
@@ -128,8 +128,15 @@ x86_timer_irq_entry:
     popq %rcx
     popq %rbx
     popq %rax
+    addq $X86_TRAP_METADATA_SIZE, %rsp
     iretq
-.size x86_timer_irq_entry, . - x86_timer_irq_entry
+
+.globl arch_enter_user
+.type arch_enter_user,@function
+arch_enter_user:
+    leaq -X86_PT_REGS_SIZE(%rdi), %rsp
+    jmp .Ltrap_return
+.size arch_enter_user, . - arch_enter_user
 
 .globl x86_spurious_irq_entry
 .hidden x86_spurious_irq_entry

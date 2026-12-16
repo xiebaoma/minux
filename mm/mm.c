@@ -51,6 +51,7 @@ static struct vm_area_struct *insert_vma(struct mm_struct *mm, struct list_head 
 	return vma;
 }
 
+#ifdef CONFIG_USER_TASKS
 struct mm_struct *mm_dup(struct mm_struct *src)
 {
 	struct mm_struct *dst = mm_alloc();
@@ -71,6 +72,7 @@ fail:
 	mm_destroy(dst);
 	return NULL;
 }
+#endif
 
 static struct list_head *find_free_slot(struct mm_struct *mm, uintptr_t start,
 					uintptr_t end)
@@ -254,6 +256,7 @@ struct page *mm_populate_page(struct mm_struct *mm, uintptr_t addr)
 	return populate_vma_page(vma, addr);
 }
 
+#ifdef CONFIG_USER_TASKS
 // 在进程要写一个写时复制页时，给这个进程准备可写的映射。
 static struct page *resolve_cow(struct mm_struct *mm, uintptr_t addr, struct page *old)
 {
@@ -271,6 +274,7 @@ static struct page *resolve_cow(struct mm_struct *mm, uintptr_t addr, struct pag
 		put_page(old);
 	return page;
 }
+#endif
 
 static struct page *resolve_user_page(struct mm_struct *mm, uintptr_t addr,
 				      unsigned int access, bool fault)
@@ -283,9 +287,11 @@ static struct page *resolve_user_page(struct mm_struct *mm, uintptr_t addr,
 	    (vma->vm_flags & access) != access)
 		return NULL;
 	page = arch_pgd_user_page(mm->pgd, addr, &mapped_access);
+#ifdef CONFIG_USER_TASKS
 	if (page && (access & VM_WRITE) && (mapped_access & PGD_COW) &&
 	    ((mapped_access | VM_WRITE) & access) == access)
 		return resolve_cow(mm, addr, page);
+#endif
 	if (page)
 		return !fault && (mapped_access & access) == access ? page : NULL;
 	if (!(vma->vm_flags & VM_ANON))

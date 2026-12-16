@@ -8,7 +8,7 @@
 
 RISC-V 用 `wfi` 等待中断。x86-64 在关中断检查就绪队列后，相邻执行 `sti` 和 `hlt`。唤醒后重新关闭本地中断，由 `task_idle_once()` 恢复调用时的 IF。 [Intel STI 指令说明](https://intel.github.io/SDM/instruction/STI.html)
 
-x86-64 的 `arch_switch_to()` 在任务栈上保存 SysV 要求保留的整数寄存器，恢复下一个任务的栈及返回地址。`arch_init_thread()` 构造相同布局的初始现场，首次调度通过 `retq` 进入公共线程入口。`CONFIG_USER_TASKS` 控制用户页表、VFS 和 `/proc` 的任务路径，`CONFIG_TIMED_WAITS` 控制定时等待。
+x86-64 的 `arch_switch_to()` 在关中断时设置下一用户任务的 `TSS.RSP0`，然后保存 SysV 要求保留的整数寄存器并切换内核栈。`arch_init_thread()` 构造对应的初始现场，首次调度通过 `retq` 进入公共线程入口。`CONFIG_USER_MODE` 启用用户地址空间、首次进入用户态和退出回收。`CONFIG_USER_TASKS` 启用父子进程、写时复制、信号及 VFS 任务路径。`CONFIG_TIMED_WAITS` 控制定时等待。
 
 ## 时钟抢占
 
@@ -39,6 +39,8 @@ x86-64 用 HPET 单调时间比较截止时间。等待队列的队首变化时�
 ## v0.6 用户态调度
 
 `task_create_user()` 接管调用者准备好的独立 `mm`，并为用户入口和栈指针建立初始现场。用户任务、内核线程和 idle 任务共用调度路径。调度器关本地中断后按任务的 `mm` 选择页表，内核线程和 idle 使用启动根表。RISC-V 后端在切换根表时写入 `satp` 并用 `sfence.vma` 刷新地址翻译。所有根表共享高半区内核映射，因此内核栈在切换页表时仍可访问。用户任务销毁时一并释放其地址空间。
+
+x86-64 在同一个关中断区间切换 `CR3` 和 `TSS.RSP0`。`iretq` 使用任务内核栈上的现场进入 Ring 3。LAPIC 抢占后，现场留在原任务的栈上，直到它重新获选。用户异常导致任务退出时，接手的任务回收旧地址空间和内核栈。 [异常与返回](TRAP.md#x86-64-ring-3-与异常返回)
 
 ## v0.6 退出与等待
 

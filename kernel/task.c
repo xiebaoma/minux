@@ -3,12 +3,14 @@
 #ifdef CONFIG_USER_TASKS
 #include <minux/console.h>
 #include <minux/errno.h>
-#include <minux/mm.h>
 #include <minux/procfs.h>
 #include <minux/signal.h>
 #endif
 #include <minux/irq.h>
 #include <minux/limits.h>
+#ifdef CONFIG_USER_MODE
+#include <minux/mm.h>
+#endif
 #include <minux/page.h>
 #include <minux/slab.h>
 #include <minux/string.h>
@@ -20,7 +22,7 @@
 struct list_head all_tasks;
 static unsigned int next_pid = 1;
 
-#ifdef CONFIG_USER_TASKS
+#ifdef CONFIG_USER_MODE
 static size_t user_task_count;
 
 bool task_has_user_tasks(void)
@@ -42,7 +44,7 @@ void init_task_lists(struct task_struct *task)
 	init_wait_queue(&task->child_wait);
 }
 
-static void *task_stack_top(const struct task_struct *task)
+void *task_stack_top(const struct task_struct *task)
 {
 	char *base = page_address(task->stack_page);
 
@@ -55,6 +57,8 @@ static void task_release_resources(struct task_struct *task)
 	tty_task_exit(task);
 	fdtable_release(&task->files);
 	vfs_fs_release(&task->fs);
+#endif
+#ifdef CONFIG_USER_MODE
 	mm_destroy(task->mm);
 #endif
 	BUG_ON(!free_pages(task->stack_page, TASK_STACK_ORDER));
@@ -67,7 +71,7 @@ static void task_unpublish(struct task_struct *task)
 {
 	if (!list_empty(&task->task_node)) {
 		list_del_init(&task->task_node);
-#ifdef CONFIG_USER_TASKS
+#ifdef CONFIG_USER_MODE
 		if (task_is_user(task)) {
 			BUG_ON(!user_task_count);
 			user_task_count--;
@@ -139,9 +143,11 @@ static void task_start(void)
 
 	/* 新线程直接进入这里，没有挂起的 task_switch() 可以返回。 */
 	finish_task_switch();
-#ifdef CONFIG_USER_TASKS
+#ifdef CONFIG_USER_MODE
 	if (task->mm) {
+#ifdef CONFIG_USER_TASKS
 		signal_deliver_pending();
+#endif
 		arch_enter_user(task_stack_top(task));
 	}
 #endif
@@ -180,9 +186,11 @@ static void task_publish(struct task_struct *task)
 	unsigned long flags = arch_local_irq_save();
 
 	list_add_tail(&task->task_node, &all_tasks);
-#ifdef CONFIG_USER_TASKS
+#ifdef CONFIG_USER_MODE
 	if (task_is_user(task))
 		user_task_count++;
+#endif
+#ifdef CONFIG_USER_TASKS
 	if (task->parent)
 		list_add_tail(&task->sibling, &task->parent->children);
 #endif
@@ -224,11 +232,10 @@ struct task_struct *task_create(void (*entry)(void *), void *arg)
 	return task_create_named(NULL, entry, arg);
 }
 
-#ifdef CONFIG_USER_TASKS
+#ifdef CONFIG_USER_MODE
 struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 				     uintptr_t user_sp)
 {
-	struct task_struct *current = task_current();
 	struct task_struct *task;
 	unsigned long flags;
 
@@ -251,21 +258,27 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 
 	task->mm = mm;
 	memcpy(task->comm, "task", sizeof("task"));
+	task->pgid = task->pid;
+#ifdef CONFIG_USER_TASKS
+	struct task_struct *current = task_current();
+
 	if (current->mm) {
 		task->parent = current;
 		task->pgid = current->pgid;
 		vfs_fs_clone(&task->fs, &current->fs);
 	} else {
-		task->pgid = task->pid;
 		vfs_fs_init_root(&task->fs);
 	}
+#endif
 	task->context = arch_init_user_thread(task_stack_top(task), task_start,
 					     user_pc, user_sp);
 	task_publish(task);
 	arch_local_irq_restore(flags);
 	return task;
 }
+#endif
 
+#ifdef CONFIG_USER_TASKS
 int task_fork(const struct pt_regs *regs)
 {
 	unsigned long flags = arch_local_irq_save();

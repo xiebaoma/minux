@@ -88,7 +88,7 @@ void machine_power_off(void)
     machine_halt();
 }
 
-_Noreturn void x86_exception_handler(const struct x86_exception_frame *frame, uint64_t cr2)
+_Noreturn void x86_kernel_exception(const struct pt_regs *frame, uint64_t cr2)
 {
     serial_write("Minux: x86 exception vector=");
     serial_hex(frame->vector);
@@ -114,6 +114,10 @@ void x86_run_timer_tests(void);
 
 #ifdef CONFIG_X86_SCHED_TEST
 void x86_run_sched_tests(void);
+#endif
+
+#ifdef CONFIG_X86_USER_TEST
+void x86_run_user_tests(void);
 #endif
 
 #ifdef CONFIG_X86_PAGE_FAULT_TEST
@@ -302,6 +306,8 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
             arch_local_irq_enable();
 #ifdef CONFIG_X86_TIMER_TEST
             x86_run_timer_tests();
+#elif defined(CONFIG_X86_USER_TEST)
+            x86_run_user_tests();
 #else
             pr_info("Minux: x86 scheduler entering idle\n");
             for (;;)
