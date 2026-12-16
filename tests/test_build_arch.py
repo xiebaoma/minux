@@ -31,9 +31,12 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("build-x86_64/BOOTX64.EFI", build)
         self.assertIn("--target=x86_64-unknown-none-elf", build)
         self.assertIn("build-x86_64/minux.elf", build)
+        self.assertIn("build-x86_64/user/init.elf", build)
+        self.assertIn("build-x86_64/initramfs.cpio", build)
         self.assertIn("mm/buddy.c", build)
         self.assertIn("mm/slab.c", build)
         self.assertIn("::/EFI/BOOT/MINUX.ELF", build)
+        self.assertNotIn("CONFIG_X86_USER_TEST", build)
         self.assertNotIn("arch/riscv/", build)
         self.assertNotIn("disk.ext2", build)
 
@@ -77,6 +80,24 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("build-x86_64/memory-test/boot-fat32.img", memory)
         self.assertNotIn("CONFIG_X86_PAGE_FAULT_TEST", memory)
         self.assertNotIn('"build-x86_64/minux.elf"', memory)
+
+    def test_x86_64_user_test_uses_separate_image(self):
+        normal = plan("ARCH=x86_64").stdout
+        user = plan("ARCH=x86_64", goal="run-user-test").stdout
+        self.assertNotIn("CONFIG_X86_USER_TEST", normal)
+        self.assertNotIn("arch/x86_64/tests/user_mode.c", normal)
+        self.assertNotIn("arch/x86_64/tests/user_c_probe.c", normal)
+        self.assertIn("CONFIG_X86_USER_TEST", user)
+        self.assertIn("arch/x86_64/tests/user_mode.c", user)
+        self.assertIn("arch/x86_64/tests/user_c_probe.c", user)
+        self.assertIn("build-x86_64/user-test/c_probe.elf", user)
+        self.assertIn("build-x86_64/user-test/initramfs.cpio", user)
+        self.assertIn("build-x86_64/user-test/minux.elf", user)
+        self.assertIn("build-x86_64/user-test/boot-fat32.img", user)
+        self.assertNotIn("CONFIG_X86_MEMORY_TEST", user)
+        self.assertNotIn("CONFIG_X86_PAGE_FAULT_TEST", user)
+        self.assertNotIn('"build-x86_64/minux.elf"', user)
+        self.assertNotIn('"build-x86_64/boot-fat32.img"', user)
 
     def test_arch_suites_and_probes_only_join_selftest_kernel(self):
         release = plan("ARCH=riscv").stdout
