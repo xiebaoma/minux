@@ -10,5 +10,6 @@
 #define PROBE_REPLY 24
 #define PROBE_RESULT 32
 #define PROBE_CS 40
+#define PROBE_FLAGS 48
 
 #endif

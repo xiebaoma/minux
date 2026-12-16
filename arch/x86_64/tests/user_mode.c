@@ -1,13 +1,17 @@
+#include <asm/unistd.h>
 #include <minux/buddy.h>
+#include <minux/errno.h>
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/page.h>
 #include <minux/paging.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
+#include <minux/signal.h>
 #include <minux/slab.h>
 #include <minux/stddef.h>
 #include <minux/string.h>
+#include <minux/syscall.h>
 #include <minux/task.h>
 #include <minux/timer.h>
 #include "../paging.h"
@@ -26,12 +30,19 @@
 extern const char x86_user_probe_start[], x86_user_probe_end[];
 extern const char x86_user_busy_probe[], x86_user_demand_probe[];
 extern const char x86_user_read_probe[], x86_user_write_probe[], x86_user_exec_probe[];
-extern const char x86_user_ud_probe[], x86_user_fp_probe[];
+extern const char x86_user_ud_probe[], x86_user_fp_probe[], x86_user_syscall_probe[];
 
 struct probe_data {
     u64 seed;
     uintptr_t target;
-    volatile u64 request, reply, result, cs;
+    volatile u64 request, reply, result, cs, flags;
+};
+
+struct exit_record {
+    int expected_pid;
+    int status;
+    unsigned int matches;
+    unsigned int unexpected;
 };
 
 struct user_probe {
@@ -49,8 +60,21 @@ _Static_assert(offsetof(struct probe_data, request) == PROBE_REQUEST, "probe req
 _Static_assert(offsetof(struct probe_data, reply) == PROBE_REPLY, "probe reply offset");
 _Static_assert(offsetof(struct probe_data, result) == PROBE_RESULT, "probe result offset");
 _Static_assert(offsetof(struct probe_data, cs) == PROBE_CS, "probe CS offset");
+_Static_assert(offsetof(struct probe_data, flags) == PROBE_FLAGS, "probe flags offset");
 
 static unsigned int checks;
+
+static void record_user_exit(int pid, int status, void *arg)
+{
+    struct exit_record *record = arg;
+
+    if (pid == record->expected_pid) {
+        record->status = status;
+        record->matches++;
+    } else {
+        record->unexpected++;
+    }
+}
 
 static void check(bool ok, const char *what)
 {
@@ -185,15 +209,21 @@ static void test_demand_faults(void)
     put_page(probe.data_page);
 }
 
-static void test_fatal_fault(struct user_probe *survivor, const char *entry, uintptr_t target,
-                             unsigned int target_flags, const char *description)
+static void test_fatal_fault(struct user_probe *survivor, struct exit_record *record,
+                             const char *entry, uintptr_t target, unsigned int target_flags,
+                             int expected_sig, const char *description)
 {
     struct user_probe victim = start_probe(entry, 0, target, target_flags);
     unsigned long start = timer_ticks();
 
+    *record = (struct exit_record){ .expected_pid = victim.pid };
     while (task_get_info(victim.pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
         schedule();
-    check(victim.data->reply == 1 && !task_get_info(victim.pid, NULL), description);
+    check(victim.data->reply == 1 && !task_get_info(victim.pid, NULL) &&
+          record->matches == 1 && !record->unexpected &&
+          WIFSIGNALED(record->status) && !WIFEXITED(record->status) &&
+          WTERMSIG(record->status) == expected_sig,
+          description);
     put_page(victim.data_page);
 
     u64 request = survivor->data->request + 1;
@@ -207,25 +237,149 @@ static void observe_faults(void *arg)
 {
     (void)arg;
     unsigned long flags = arch_local_irq_save();
+    struct exit_record record = {0};
 
+    task_set_user_exit_observer(record_user_exit, &record);
     test_demand_faults();
     struct user_probe survivor = start_probe(x86_user_busy_probe, 83, USER_GAP, 0);
 
     wait_for_reply(&survivor, 1);
-    test_fatal_fault(&survivor, x86_user_read_probe, USER_GAP, 0, "an unmapped read kills just the offender");
-    test_fatal_fault(&survivor, x86_user_write_probe, USER_PROTECTED, VM_READ,
+    test_fatal_fault(&survivor, &record, x86_user_read_probe, USER_GAP, 0, SIGSEGV,
+                     "an unmapped read kills just the offender");
+    test_fatal_fault(&survivor, &record, x86_user_write_probe, USER_PROTECTED, VM_READ, SIGSEGV,
                      "a write to a read-only page kills just the offender");
-    test_fatal_fault(&survivor, x86_user_exec_probe, USER_PROTECTED, VM_READ | VM_WRITE,
+    test_fatal_fault(&survivor, &record, x86_user_exec_probe, USER_PROTECTED, VM_READ | VM_WRITE, SIGSEGV,
                      "executing an NX page kills just the offender");
-    test_fatal_fault(&survivor, x86_user_read_probe, (uintptr_t)page_address(survivor.data_page), 0,
-                     "a user read cannot access a shared supervisor mapping");
-    test_fatal_fault(&survivor, x86_user_ud_probe, 0, 0, "an invalid opcode kills just the offender");
-    test_fatal_fault(&survivor, x86_user_fp_probe, 0, 0, "floating-point use traps in an integer-only context");
+    test_fatal_fault(&survivor, &record, x86_user_read_probe, (uintptr_t)page_address(survivor.data_page),
+                     0, SIGSEGV, "a user read cannot access a shared supervisor mapping");
+    test_fatal_fault(&survivor, &record, x86_user_ud_probe, 0, 0, SIGILL,
+                     "an invalid opcode kills just the offender");
+    test_fatal_fault(&survivor, &record, x86_user_fp_probe, 0, 0, SIGILL,
+                     "floating-point use traps in an integer-only context");
 
     check(task_destroy(survivor.task), "reclaim the surviving probe");
     put_page(survivor.data_page);
+    task_set_user_exit_observer(NULL, NULL);
     arch_local_irq_restore(flags);
     pr_info("[       OK ] x86 Ring 3 faults\n");
+}
+
+static void run_syscall_case(struct exit_record *record, u64 request_nr, u64 exit_arg,
+                             int expected_code, bool has_survivor, u64 kernel_cr3)
+{
+    u64 free_before = buddy_free_pages();
+    size_t slab_before = slab_allocated_objects();
+    struct user_probe probe = start_probe(x86_user_syscall_probe, exit_arg, USER_GAP, 0);
+
+    probe.data->request = request_nr;
+    *record = (struct exit_record){ .expected_pid = probe.pid };
+    check(probe.pid > 0 && task_get_info(probe.pid, NULL) && task_has_user_tasks() &&
+          buddy_free_pages() < free_before && slab_allocated_objects() > slab_before,
+          "syscall probe allocated PID, kernel stack, address space and descriptor");
+
+    unsigned long start = timer_ticks();
+
+    while (task_get_info(probe.pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+
+    u64 reply = probe.data->reply;
+    long result = (long)probe.data->result;
+    u64 saved_flags = probe.data->flags;
+
+    put_page(probe.data_page);
+
+    const u64 expected_flags = X86_RFLAGS_IF | X86_RFLAGS_DF;
+
+    if (request_nr != __NR_exit) {
+        check(reply == 1 && result == -ENOSYS && (saved_flags & expected_flags) == expected_flags,
+              "unknown syscall returned -ENOSYS and preserved ABI registers, unmapped RSP and RFLAGS");
+    } else {
+        check(reply == 1, "direct exit probe entered syscall with an unmapped user RSP");
+    }
+
+    check(record->matches == 1 && !record->unexpected &&
+          WIFEXITED(record->status) && !WIFSIGNALED(record->status) &&
+          WEXITSTATUS(record->status) == expected_code,
+          "exit(60) reported the expected exit code to the reap path");
+    check(!task_get_info(probe.pid, NULL) && (has_survivor || !task_has_user_tasks()) &&
+          x86_read_cr3() == kernel_cr3 &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "reaping after exit(60) reclaimed PID, kernel stack, address space and task descriptor");
+}
+
+static void test_noncanonical_syscall_return(struct exit_record *record, u64 kernel_cr3)
+{
+    /* Place `movl $999, %eax; syscall` at the top edge so RCX becomes X86_USER_LIMIT. */
+    static const u8 edge_code[] = {
+        0xb8, 0xe7, 0x03, 0x00, 0x00, /* movl $999, %eax */
+        0x0f, 0x05,                   /* syscall */
+    };
+    const uintptr_t page_va = X86_USER_LIMIT - PAGE_SIZE;
+    u64 free_before = buddy_free_pages();
+    size_t slab_before = slab_allocated_objects();
+    struct mm_struct *mm = mm_alloc();
+
+    check(mm && mm_add_vma(mm, page_va, X86_USER_LIMIT, VM_READ | VM_EXEC),
+          "map the top canonical user page for boundary syscall return");
+
+    struct page *code = mm_populate_page(mm, page_va);
+
+    check(code != NULL, "populate the top canonical user page");
+    memcpy((char *)page_address(code) + PAGE_SIZE - sizeof(edge_code), edge_code, sizeof(edge_code));
+
+    struct task_struct *task = task_create_user(mm, X86_USER_LIMIT - sizeof(edge_code), USER_GAP);
+
+    check(task != NULL, "publish the boundary syscall probe");
+
+    int pid = task->pid;
+    unsigned long start = timer_ticks();
+
+    *record = (struct exit_record){ .expected_pid = pid };
+    while (task_get_info(pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+
+    check(record->matches == 1 && !record->unexpected &&
+          WIFSIGNALED(record->status) && !WIFEXITED(record->status) &&
+          WTERMSIG(record->status) == SIGSEGV,
+          "non-canonical syscall return RIP terminates only the user task with SIGSEGV");
+    check(!task_get_info(pid, NULL) && !task_has_user_tasks() &&
+          x86_read_cr3() == kernel_cr3 &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "boundary syscall fault reclaimed PID, stack, address space and descriptor");
+}
+
+static void observe_syscalls(void *arg)
+{
+    u64 kernel_cr3 = *(const u64 *)arg;
+    unsigned long flags = arch_local_irq_save();
+    struct exit_record record = {0};
+
+    task_set_user_exit_observer(record_user_exit, &record);
+
+    run_syscall_case(&record, 999, 42, 42, false, kernel_cr3);
+    run_syscall_case(&record, __NR_read, 0, 0, false, kernel_cr3);
+    run_syscall_case(&record, (UINT64_C(1) << 32) | __NR_exit, 0x12a, 42, false, kernel_cr3);
+    run_syscall_case(&record, UINT64_MAX, UINT64_MAX, 255, false, kernel_cr3);
+    run_syscall_case(&record, __NR_exit, 42, 42, false, kernel_cr3);
+
+    struct user_probe survivor = start_probe(x86_user_busy_probe, 97, USER_GAP, 0);
+
+    wait_for_reply(&survivor, 1);
+    run_syscall_case(&record, 999, 42, 42, true, kernel_cr3);
+
+    u64 next_request = survivor.data->request + 1;
+
+    survivor.data->request = next_request;
+    wait_for_reply(&survivor, next_request);
+    check_busy_probe(&survivor, next_request);
+    check(task_destroy(survivor.task), "reclaim the syscall test's surviving probe");
+    put_page(survivor.data_page);
+
+    test_noncanonical_syscall_return(&record, kernel_cr3);
+
+    task_set_user_exit_observer(NULL, NULL);
+    arch_local_irq_restore(flags);
+    pr_info("[       OK ] x86 Ring 3 syscalls and exit reclaim\n");
 }
 
 void x86_run_user_tests(void)
@@ -242,6 +396,10 @@ void x86_run_user_tests(void)
     task_idle_once();
 
     check(task_create_named("user-faults", observe_faults, NULL) != NULL, "start the fault observer");
+    task_idle_once();
+
+    check(task_create_named("user-syscall", observe_syscalls, &test.kernel_cr3) != NULL,
+          "start the syscall observer");
     task_idle_once();
 
     u64 free_after = buddy_free_pages();

@@ -89,8 +89,7 @@ x86_timer_irq_entry:
     jmp .Ltrap_common
 .size x86_timer_irq_entry, . - x86_timer_irq_entry
 
-.Ltrap_common:
-    /* From Ring 3, the hardware frame already lives on TSS.RSP0's stack. */
+.macro save_gprs
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -106,6 +105,11 @@ x86_timer_irq_entry:
     pushq %r13
     pushq %r14
     pushq %r15
+.endm
+
+.Ltrap_common:
+    /* From Ring 3, the hardware frame already lives on TSS.RSP0's stack. */
+    save_gprs
     movq %rsp, %r12
     movq %rsp, %rdi
     andq $-16, %rsp
@@ -131,6 +135,34 @@ x86_timer_irq_entry:
     addq $X86_TRAP_METADATA_SIZE, %rsp
     iretq
 
+.globl x86_syscall_entry
+.hidden x86_syscall_entry
+.type x86_syscall_entry,@function
+x86_syscall_entry:
+    /*
+     * SYSCALL leaves RSP on the user stack and saves RIP/RFLAGS in RCX/R11.
+     * IA32_FMASK clears IF, TF, DF and NT so the single-core scratch slot
+     * stays serialized while building a pt_regs frame on TSS.RSP0.
+     */
+    movq %rsp, .Lsyscall_user_rsp(%rip)
+    movq x86_tss+X86_TSS_RSP0_OFFSET(%rip), %rsp
+    pushq $X86_USER_DS
+    pushq .Lsyscall_user_rsp(%rip)
+    pushq %r11
+    pushq $X86_USER_CS
+    pushq %rcx
+    pushq $0
+    pushq $X86_VECTOR_SYSCALL
+    save_gprs
+    movq %rsp, %r12
+    movq %rsp, %rdi
+    andq $-16, %rsp
+    cld
+    call x86_syscall_handler
+    movq %r12, %rsp
+    jmp .Ltrap_return
+.size x86_syscall_entry, . - x86_syscall_entry
+
 .globl arch_enter_user
 .type arch_enter_user,@function
 arch_enter_user:
@@ -145,5 +177,10 @@ x86_spurious_irq_entry:
     /* A spurious vector has no in-service bit to acknowledge. */
     iretq
 .size x86_spurious_irq_entry, . - x86_spurious_irq_entry
+
+.bss
+.p2align 3
+.Lsyscall_user_rsp:
+    .space 8
 
 .section .note.GNU-stack,"",@progbits
