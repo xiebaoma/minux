@@ -386,6 +386,82 @@ static void observe_syscalls(void *arg)
     pr_info("[       OK ] x86 Ring 3 syscalls and exit reclaim\n");
 }
 
+static void run_c_probe_ok(struct exit_record *record, u64 kernel_cr3, bool has_survivor)
+{
+    const char *argv[4], *envp[3];
+    u64 free_before = buddy_free_pages();
+    size_t slab_before = slab_allocated_objects();
+    int pid = 0;
+
+    argv[0] = "/test/c-probe";
+    argv[1] = "ok";
+    argv[2] = "arg2";
+    argv[3] = NULL;
+    envp[0] = "MINUX=v4.5";
+    envp[1] = "ARCH=x86_64";
+    envp[2] = NULL;
+
+    check(start_user_process(argv[0], argv, envp, "/test/input.txt", &pid) == 0 && pid > 0,
+          "start static C probe ELF with /test/input.txt pre-opened on fd 0");
+    *record = (struct exit_record){ .expected_pid = pid };
+    check(task_get_info(pid, NULL) && task_has_user_tasks() &&
+          buddy_free_pages() < free_before && slab_allocated_objects() > slab_before,
+          "C probe allocated PID, mm, files, kernel stack and task descriptor");
+
+    unsigned long start = timer_ticks();
+
+    while (task_get_info(pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+    check(record->matches == 1 && !record->unexpected &&
+          WIFEXITED(record->status) && !WIFSIGNALED(record->status) &&
+          WEXITSTATUS(record->status) == 42,
+          "C probe verified argc/argv/envp, 16-byte stack, EFAULT, cross-page short I/O and main() -> 42");
+    check(!task_get_info(pid, NULL) && (has_survivor || !task_has_user_tasks()) &&
+          x86_read_cr3() == kernel_cr3 &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "reaping C probe reclaimed PID, fdtable, fs_struct, ELF mm, stack and slab objects");
+}
+
+static void run_c_probe_fault(struct exit_record *record, struct user_probe *survivor,
+                              const char *mode, int expected_sig, u64 kernel_cr3,
+                              const char *description)
+{
+    const char *argv[3], *envp[1];
+    u64 free_before = buddy_free_pages();
+    size_t slab_before = slab_allocated_objects();
+    int pid = 0;
+
+    argv[0] = "/test/c-probe";
+    argv[1] = mode;
+    argv[2] = NULL;
+    envp[0] = NULL;
+
+    check(start_user_process(argv[0], argv, envp, "/dev/console", &pid) == 0 && pid > 0,
+          "start static C fault probe ELF");
+    *record = (struct exit_record){ .expected_pid = pid };
+
+    unsigned long start = timer_ticks();
+
+    while (task_get_info(pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+    check(record->matches == 1 && !record->unexpected &&
+          WIFSIGNALED(record->status) && !WIFEXITED(record->status) &&
+          WTERMSIG(record->status) == expected_sig,
+          description);
+    check(!task_get_info(pid, NULL) && (survivor || !task_has_user_tasks()) &&
+          x86_read_cr3() == kernel_cr3 &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "reaping C fault probe reclaimed PID, fdtable, fs_struct, ELF mm, stack and slab objects");
+
+    if (survivor) {
+        u64 request = survivor->data->request + 1;
+
+        survivor->data->request = request;
+        wait_for_reply(survivor, request);
+        check_busy_probe(survivor, request);
+    }
+}
+
 static void observe_elf_io(void *arg)
 {
     u64 kernel_cr3 = *(const u64 *)arg;
@@ -397,64 +473,74 @@ static void observe_elf_io(void *arg)
     /* Pre-warm persistent VFS dentries so per-run checks verify exact file/task reclamation. */
     check(!vfs_lookup(root_inode, "/init", &inode) &&
           !vfs_lookup(root_inode, "/dev/console", &inode) &&
+          !vfs_lookup(root_inode, "/test/c-probe", &inode) &&
           !vfs_lookup(root_inode, "/test/input.txt", &inode),
-          "locate /init, /dev/console and /test/input.txt in initramfs");
+          "locate /init, /dev/console, /test/c-probe and /test/input.txt in initramfs");
 
     task_set_user_exit_observer(record_user_exit, &record);
 
-    /* Case 1: launch /init via the standard VFS + /dev/console path. */
+    /* Case 1: launch static C /init via the standard VFS + /dev/console path. */
     u64 free_before = buddy_free_pages();
     size_t slab_before = slab_allocated_objects();
     unsigned long start = timer_ticks();
 
     record = (struct exit_record){ .expected_pid = 0 };
-    check(start_init_process() == 0, "start /init ELF from initramfs via start_init_process");
+    check(start_init_process() == 0, "start static C /init ELF via start_init_process");
     while (task_has_user_tasks() && timer_ticks() - start < PROBE_TICK_LIMIT)
         schedule();
     check(record.matches == 1 && !record.unexpected && record.reaped_pid > 0 &&
           WIFEXITED(record.status) && !WIFSIGNALED(record.status) &&
           WEXITSTATUS(record.status) == 0,
-          "/init checked stack/data/bss, wrote to /dev/console and exited 0");
+          "static C /init checked stack/data/bss, wrote to /dev/console and returned 0");
     check(!task_get_info(record.reaped_pid, NULL) && !task_has_user_tasks() &&
           x86_read_cr3() == kernel_cr3 &&
           buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
-          "reaping /init reclaimed PID, fdtable, fs_struct, ELF mm, kernel stack and descriptor");
+          "reaping C /init reclaimed PID, fdtable, fs_struct, ELF mm, kernel stack and descriptor");
 
-    /* Case 2: pre-open /test/input.txt on fd 0 and verify read(0), write(1) and exit(42). */
-    const char *argv[3], *envp[2];
-    int pid = 0;
+    /* Case 2: C probe verifies libc ABI, EFAULT, cross-page short I/O, and main() return 42. */
+    run_c_probe_ok(&record, kernel_cr3, false);
 
-    argv[0] = "/init";
-    argv[1] = "read-fd0";
-    argv[2] = NULL;
-    envp[0] = "MINUX=v4.5";
-    envp[1] = NULL;
+    /* Case 3: C fault probes isolate illegal accesses while a survivor and follow-up C probe run. */
+    struct user_probe survivor = start_probe(x86_user_busy_probe, 101, USER_GAP, 0);
 
-    free_before = buddy_free_pages();
-    slab_before = slab_allocated_objects();
-    check(start_user_process("/init", argv, envp, "/test/input.txt", &pid) == 0 && pid > 0,
-          "start /init ELF with /test/input.txt pre-opened on fd 0");
-    record = (struct exit_record){ .expected_pid = pid };
-    check(task_get_info(pid, NULL) && task_has_user_tasks() &&
-          buddy_free_pages() < free_before && slab_allocated_objects() > slab_before,
-          "ELF task allocated PID, mm, files, stack and descriptor");
+    wait_for_reply(&survivor, 1);
+    run_c_probe_fault(&record, &survivor, "fault-unmapped", SIGSEGV, kernel_cr3,
+                      "C ELF reading an unmapped page faults with SIGSEGV");
+    run_c_probe_fault(&record, &survivor, "fault-ro", SIGSEGV, kernel_cr3,
+                      "C ELF writing read-only .rodata faults with SIGSEGV");
+    run_c_probe_fault(&record, &survivor, "fault-nx", SIGSEGV, kernel_cr3,
+                      "C ELF executing NX .bss faults with SIGSEGV");
+    run_c_probe_fault(&record, &survivor, "fault-fp", SIGILL, kernel_cr3,
+                      "C ELF executing x87 FP traps with SIGILL in integer-only mode");
+    run_c_probe_fault(&record, &survivor, "fault-sse", SIGILL, kernel_cr3,
+                      "C ELF executing SSE SIMD traps with SIGILL in integer-only mode");
+    run_c_probe_ok(&record, kernel_cr3, true);
+    check(task_destroy(survivor.task), "reclaim the C fault test's surviving probe");
+    put_page(survivor.data_page);
 
-    start = timer_ticks();
-    while (task_get_info(pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
-        schedule();
-    check(record.matches == 1 && !record.unexpected &&
-          WIFEXITED(record.status) && !WIFSIGNALED(record.status) &&
-          WEXITSTATUS(record.status) == 42,
-          "/init verified argv/envp, read(0) from initramfs, EBADF/EFAULT, write(1) and exited 42");
-    check(!task_get_info(pid, NULL) && !task_has_user_tasks() &&
-          x86_read_cr3() == kernel_cr3 &&
-          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
-          "reaping fd0-read ELF reclaimed PID, fdtable, mm, stack and slab objects");
+    /* Case 4: repeated alternating normal + fault C ELF runs keep page and slab counts steady. */
+    static const char fault_modes[][16] = {
+        "fault-unmapped", "fault-ro", "fault-nx", "fault-fp", "fault-sse",
+    };
+    static const int fault_sigs[] = { SIGSEGV, SIGSEGV, SIGSEGV, SIGILL, SIGILL };
 
-    /* Case 3: verify failed ELF/stdin opens roll back cleanly without leaking resources. */
-    check(start_user_process("/test/input.txt", argv, envp, "/dev/console", NULL) == -ENOEXEC &&
-          start_user_process("/test/missing", argv, envp, "/dev/console", NULL) == -ENOENT &&
-          start_user_process("/init", argv, envp, "/test/missing", NULL) == -ENOENT &&
+    for (size_t round = 0; round < sizeof(fault_sigs) / sizeof(fault_sigs[0]); round++) {
+        run_c_probe_fault(&record, NULL, fault_modes[round], fault_sigs[round], kernel_cr3,
+                          "repeated C fault probe exited with expected signal and reclaimed resources");
+        run_c_probe_ok(&record, kernel_cr3, false);
+    }
+    check(buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "repeated C probe and fault runs returned to exact page and slab baseline");
+
+    /* Case 5: verify failed ELF/stdin opens roll back cleanly without leaking resources. */
+    const char *bad_argv[2], *bad_envp[1];
+
+    bad_argv[0] = "/init";
+    bad_argv[1] = NULL;
+    bad_envp[0] = NULL;
+    check(start_user_process("/test/input.txt", bad_argv, bad_envp, "/dev/console", NULL) == -ENOEXEC &&
+          start_user_process("/test/missing", bad_argv, bad_envp, "/dev/console", NULL) == -ENOENT &&
+          start_user_process("/init", bad_argv, bad_envp, "/test/missing", NULL) == -ENOENT &&
           buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
           "failed ELF load and stdin open returned expected errors with zero leaks");
 
@@ -465,7 +551,7 @@ static void observe_elf_io(void *arg)
     vfs_set_root(NULL);
     vfs_umount_tree(mnt);
     arch_local_irq_restore(flags);
-    pr_info("[       OK ] x86 initramfs ELF and console/file I/O\n");
+    pr_info("[       OK ] x86 initramfs C ELF, libc I/O and fault isolation\n");
 }
 
 void x86_run_user_tests(void)

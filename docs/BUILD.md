@@ -36,7 +36,7 @@ mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run
 ```
 
-`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表和 UEFI 内存图。ACPI 探测通过时，`Minux: ACPI APIC ID=` 一行会显示 APIC ID、LAPIC 和 HPET 的物理地址，以及从 HPET 读出的计数周期。初始化 buddy、slab 和定时器后，内核挂载内置 initramfs、启动静态 `EM_X86_64` `/init` 并经 `/dev/console` 输出到 COM1，回收后进入 idle 循环。按 Ctrl-A 再按 `x` 退出 QEMU。
+`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表和 UEFI 内存图。ACPI 探测通过时，`Minux: ACPI APIC ID=` 一行会显示 APIC ID、LAPIC 和 HPET 的物理地址，以及从 HPET 读出的计数周期。初始化 buddy、slab 和定时器后，内核挂载内置 initramfs、启动静态 C `EM_X86_64` `/init` 并经 `/dev/console` 输出到 COM1，回收后进入 idle 循环。按 Ctrl-A 再按 `x` 退出 QEMU。
 
 默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。
 
@@ -146,7 +146,7 @@ make ARCH=x86_64 run-user-test
 make ARCH=x86_64 run-user-test X86_QEMU_MEMORY=5G
 ```
 
-自测镜像位于 `build-x86_64/user-test/boot-fat32.img`。内核直接启动两个汇编探针，检查它们靠 LAPIC tick 轮转，并在各自的内核栈上保存与恢复现场；随后检查匿名读写缺页重试、用户页与内核页的访问权限、异常退出信号和资源回收；接着通过 `syscall` 验证未知调用返回 `-ENOSYS` 且保留寄存器与标志、`exit(60)` 传递退出码（含 `42`）、返回地址越界拦截以及资源回收；最后挂载内置 initramfs 并加载静态 `EM_X86_64` `/init`，核对 16 字节初始栈、`argv`/`envp`、`.data`/跨页 `.bss`、经 `/dev/console` 的 `write(1)`、由内核预开 initramfs 文件的 `read(0)` 分块对照与 `EBADF`/`EFAULT` 错误路径，以及卸载后的零泄漏回收。看到 `Minux: x86 user-mode selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。 [x86-64 用户态异常入口](TRAP.md#x86-64-ring-3-与异常返回)
+自测镜像位于 `build-x86_64/user-test/boot-fat32.img`。内核直接启动两个汇编探针，检查它们靠 LAPIC tick 轮转，并在各自的内核栈上保存与恢复现场；随后检查匿名读写缺页重试、用户页与内核页的访问权限、异常退出信号和资源回收；接着通过 `syscall` 验证未知调用返回 `-ENOSYS` 且保留寄存器与标志、`exit(60)` 传递退出码（含 `42`）、返回地址越界拦截以及资源回收；最后挂载内置 initramfs，启动静态 C `/init` 与 `/test/c-probe`，核对最小 libc 的 `crt0`/`_exit`、`argc`/`argv`/`envp`/`environ`、16 字节栈对齐、`main` 返回值（`0` 与 `42`）、`ENOSYS`/`EBADF`/`EFAULT` 坏指针错误、跨页短读与跨页短写、用户直接访问未映射页/写只读 `.rodata`/执行 NX `.bss`/触发 x87 与 SSE 异常后的故障回收与后续正常输出，以及反复运行和卸载 VFS 后的页帧与 slab 零泄漏回收。看到 `Minux: x86 user-mode selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。 [x86-64 用户态异常入口](TRAP.md#x86-64-ring-3-与异常返回)
 
 ## macOS / Linux 构建与启动
 

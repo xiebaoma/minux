@@ -26,6 +26,8 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 系统调用遵循 Linux x86-64 ABI：`RAX` 传调用号，`RDI`、`RSI`、`RDX`、`R10`、`R8`、`R9` 依次传参，`RAX` 返回结果；除 `RCX`、`R11` 与 `RAX` 外其余通用寄存器保持不变。当前已接通 `read`（0）、`write`（1）、`exit`（60）与未知调用返回 `-ENOSYS`，并在返回前检查返回地址位于用户规范区间内，避免 `iretq` 在内核态触发 `#GP`。`read`/`write` 经 `fdtable`、`mm/uaccess.c` 与 VFS/控制台流工作，`exit(60)` 复用通用 `sys_exit()` 与 `task_exit_current()`，切走后由接手任务释放打开文件表、工作目录引用、地址空间、内核栈、PID 和任务描述符。
 
+x86-64 用户态最小 libc 提供 `user/libc/arch/x86_64/crt0.S`（按 System V AMD64 ABI 保持 `call main` 前 16 字节栈对齐、设置 `environ` 并将 `main` 返回值交给 `_exit`）和 `syscalls.S`（将 C 7 参数 `__syscall6` 转为 Linux x86-64 `syscall` 约定）。首版用户 C 程序采用 `-mgeneral-regs-only` 整数寄存器编译，浮点（x87）与 SIMD（SSE）指令经 `CR0.TS` 作为设备不可用异常终止对应用户任务。
+
 ## 系统调用与用户异常
 
 U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。

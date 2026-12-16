@@ -12,9 +12,9 @@ SECTIONS {
     . = 0x00007f8000010000;
     .text : { *(.text .text.*) } :text
     . = ALIGN(4096);
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    .rodata : { *(.rodata .rodata.*) *(.got .got.*) } :rodata
     . = ALIGN(4096);
     .data : { *(.data .data.*) } :data
-    .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) } :data
+    .bss (NOLOAD) : { *(.bss .bss.*) *(COMMON) *(.tail_bss) } :data
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .note.* .comment) }
 }
