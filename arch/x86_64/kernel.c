@@ -1,5 +1,7 @@
 #include <minux/buddy.h>
 #include <minux/console.h>
+#include <minux/elf.h>
+#include <minux/fs.h>
 #include <minux/irq.h>
 #include <minux/memblock.h>
 #include <minux/page.h>
@@ -311,6 +313,17 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
 #elif defined(CONFIG_X86_USER_TEST)
             x86_run_user_tests();
 #else
+            int root_err = rootfs_init(NULL);
+
+            if (root_err)
+                panic("cannot initialize root filesystem: %d", root_err);
+            unsigned long init_flags = arch_local_irq_save();
+            int init_err = start_init_process();
+
+            if (init_err)
+                panic("cannot start /init: %d", init_err);
+            task_idle_once();
+            arch_local_irq_restore(init_flags);
             pr_info("Minux: x86 scheduler entering idle\n");
             for (;;)
                 task_idle_once();

@@ -59,6 +59,10 @@ static long dispatch_syscall(struct pt_regs *regs)
      * R10, R8, R9; result returned in RAX.
      */
     switch (regs->rax) {
+    case __NR_read:
+        return sys_read((int)regs->rdi, regs->rsi, regs->rdx);
+    case __NR_write:
+        return sys_write((int)regs->rdi, regs->rsi, regs->rdx);
     case __NR_exit:
         sys_exit((int)regs->rdi);
     default:

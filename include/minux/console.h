@@ -9,7 +9,8 @@
 
 #include <minux/types.h>
 
-extern const struct stream_operations console_operations;
+struct stream_operations;
+const struct stream_operations *console_get_operations(void);
 /* 接收端在本地中断关闭时调用。 */
 void tty_receive_char(u8 ch);
 void tty_set_fg_pgrp(int pgid);

@@ -96,7 +96,7 @@ const struct vm_area_struct *mm_add_vma(struct mm_struct *mm, uintptr_t start,
 {
 	struct list_head *pos;
 
-	if (start < PAGE_SIZE || start >= end || end > arch_user_limit() ||
+	if (start < arch_user_base() || start >= end || end > arch_user_limit() ||
 	    (start | end) % PAGE_SIZE || !(flags & VM_ACCESS_MASK) ||
 	    (flags & ~(VM_ACCESS_MASK | VM_ANON)) ||
 	    ((flags & VM_WRITE) && !(flags & VM_READ)))
@@ -109,6 +109,7 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 		       unsigned int vm_flags, int *err)
 {
 	struct list_head *pos, *cur;
+	const uintptr_t base = arch_user_base();
 	uintptr_t limit, ceiling, start;
 
 	if (!mm || !len || !(vm_flags & VM_ACCESS_MASK) ||
@@ -122,7 +123,7 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 	if (limit > arch_user_limit())
 		limit = arch_user_limit();
 	limit &= ~(uintptr_t)(PAGE_SIZE - 1);
-	if (limit <= PAGE_SIZE || len > limit - PAGE_SIZE) {
+	if (limit <= base || len > limit - base) {
 		if (err)
 			*err = -ENOMEM;
 		return 0;
@@ -130,7 +131,7 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 	len = pfn_up(len) * PAGE_SIZE;
 	vm_flags |= VM_ANON;
 
-	if (hint >= PAGE_SIZE && !(hint % PAGE_SIZE) && hint <= limit - len) {
+	if (hint >= base && !(hint % PAGE_SIZE) && hint <= limit - len) {
 		pos = find_free_slot(mm, hint, hint + len);
 		if (pos) {
 			start = hint;
@@ -152,14 +153,14 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 			start = ceiling - len;
 			goto insert;
 		}
-		if (vma->vm_start <= PAGE_SIZE) {
-			ceiling = PAGE_SIZE;
+		if (vma->vm_start <= base) {
+			ceiling = base;
 			break;
 		}
 		ceiling = vma->vm_start;
 		pos = cur;
 	}
-	if (ceiling <= PAGE_SIZE || ceiling - PAGE_SIZE < len) {
+	if (ceiling <= base || ceiling - base < len) {
 		if (err)
 			*err = -ENOMEM;
 		return 0;

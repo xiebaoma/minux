@@ -29,6 +29,9 @@ struct elf64_phdr {
 
 /* 成功时发布独立地址空间和入口，失败时由加载器释放临时资源。 */
 int elf_load(const struct file *file, struct mm_struct **mm, uintptr_t *entry);
+/* 从已挂载的 VFS 装载静态 ELF 并打开标准流，stdin_path 为 NULL 时默认 /dev/console。 */
+int start_user_process(const char *path, const char *const argv[], const char *const envp[],
+		       const char *stdin_path, int *pid_out);
 int start_init_process(void);
 
 #endif

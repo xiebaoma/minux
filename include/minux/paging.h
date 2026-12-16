@@ -13,7 +13,8 @@ struct page;
 void paging_init(struct memblock *map, const struct memblock_region *mmio,
 		 size_t nr_mmio, void (*next)(void)) __noreturn;
 
-/* 用户虚拟地址上界（不包含）。 */
+/* 用户虚拟地址下界（包含）和上界（不包含）。 */
+uintptr_t arch_user_base(void);
 uintptr_t arch_user_limit(void);
 
 /* 运行时页表共享内核映射。 */
