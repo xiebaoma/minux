@@ -17,6 +17,7 @@
 #define X86_VECTOR_PAGE_FAULT 14
 #define X86_VECTOR_LAPIC_TIMER 0x20
 #define X86_VECTOR_LAPIC_SPURIOUS 0xff
+#define X86_VECTOR_SYSCALL 0x100
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -31,7 +32,9 @@ struct pt_regs {
 };
 
 void x86_trap_init(void);
+const char *x86_syscall_init(void);
 void x86_trap_handler(const struct pt_regs *regs);
+void x86_syscall_handler(struct pt_regs *regs);
 _Noreturn void x86_kernel_exception(const struct pt_regs *regs, uint64_t cr2);
 #endif
 

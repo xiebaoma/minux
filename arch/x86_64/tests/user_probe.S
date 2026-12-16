@@ -1,3 +1,4 @@
+#include <asm/unistd.h>
 #include "user_probe.h"
 
 .section .rodata.x86_user_probe,"a",@progbits
@@ -71,6 +72,86 @@ fault_entry x86_user_fp_probe
 .Lspin:
     pause
     jmp .Lspin
+
+probe_entry x86_user_syscall_probe
+    movq PROBE_REQUEST(%rdi), %rax
+    cmpq $__NR_exit, %rax
+    je .Lsyscall_do_exit
+
+    /* Keep USER_DATA in RDI and mapped stack in RBP while pointing RSP at an unmapped page. */
+    movq %rsp, %rbp
+    movq PROBE_TARGET(%rdi), %rsp
+    movq $0x1111222233334444, %rbx
+    movq $0x2222333344445555, %rsi
+    movq $0x3333444455556666, %rdx
+    movq $0x4444555566667777, %r8
+    movq $0x5555666677778888, %r9
+    movq $0x6666777788889999, %r10
+    movq $0x777788889999aaaa, %r12
+    movq $0x88889999aaaabbbb, %r13
+    movq $0x9999aaaabbbbcccc, %r14
+    movq $0xaaaabbbbccccdddd, %r15
+    std
+    syscall
+
+    movq %rax, PROBE_RESULT(%rdi)
+    cmpq PROBE_TARGET(%rdi), %rsp
+    jne .Lsyscall_reg_bad
+    movq %rbp, %rsp
+    pushfq
+    popq %rcx
+    cld
+    movq %rcx, PROBE_FLAGS(%rdi)
+
+    leaq PROBE_DATA_FROM_STACK(%rbp), %rcx
+    cmpq %rcx, %rdi
+    jne .Lsyscall_reg_bad
+    movq $0x1111222233334444, %rcx
+    cmpq %rcx, %rbx
+    jne .Lsyscall_reg_bad
+    movq $0x2222333344445555, %rcx
+    cmpq %rcx, %rsi
+    jne .Lsyscall_reg_bad
+    movq $0x3333444455556666, %rcx
+    cmpq %rcx, %rdx
+    jne .Lsyscall_reg_bad
+    movq $0x4444555566667777, %rcx
+    cmpq %rcx, %r8
+    jne .Lsyscall_reg_bad
+    movq $0x5555666677778888, %rcx
+    cmpq %rcx, %r9
+    jne .Lsyscall_reg_bad
+    movq $0x6666777788889999, %rcx
+    cmpq %rcx, %r10
+    jne .Lsyscall_reg_bad
+    movq $0x777788889999aaaa, %rcx
+    cmpq %rcx, %r12
+    jne .Lsyscall_reg_bad
+    movq $0x88889999aaaabbbb, %rcx
+    cmpq %rcx, %r13
+    jne .Lsyscall_reg_bad
+    movq $0x9999aaaabbbbcccc, %rcx
+    cmpq %rcx, %r14
+    jne .Lsyscall_reg_bad
+    movq $0xaaaabbbbccccdddd, %rcx
+    cmpq %rcx, %r15
+    jne .Lsyscall_reg_bad
+
+.Lsyscall_do_exit:
+    movq $1, PROBE_REPLY(%rdi)
+    movq PROBE_TARGET(%rdi), %rsp
+    movq PROBE_SEED(%rdi), %rdi
+    movl $__NR_exit, %eax
+    syscall
+    ud2
+
+.Lsyscall_reg_bad:
+    cld
+    movq $2, PROBE_REPLY(%rdi)
+    movq PROBE_SEED(%rdi), %rdi
+    movl $__NR_exit, %eax
+    syscall
+    ud2
 x86_user_probe_end:
 
 .section .note.GNU-stack,"",@progbits

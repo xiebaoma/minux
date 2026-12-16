@@ -24,6 +24,8 @@ static unsigned int next_pid = 1;
 
 #ifdef CONFIG_USER_MODE
 static size_t user_task_count;
+static void (*user_exit_observer)(int pid, int status, void *arg);
+static void *user_exit_observer_arg;
 
 bool task_has_user_tasks(void)
 {
@@ -32,6 +34,15 @@ bool task_has_user_tasks(void)
 
 	arch_local_irq_restore(flags);
 	return has_user;
+}
+
+void task_set_user_exit_observer(void (*observer)(int pid, int status, void *arg), void *arg)
+{
+	unsigned long flags = arch_local_irq_save();
+
+	user_exit_observer = observer;
+	user_exit_observer_arg = observer ? arg : NULL;
+	arch_local_irq_restore(flags);
 }
 #endif
 
@@ -107,6 +118,11 @@ static void detach_children(struct task_struct *parent)
 
 void task_reap_dead(struct task_struct *task)
 {
+#ifdef CONFIG_USER_MODE
+	bool is_user = task_is_user(task);
+	int pid = task->pid;
+	int status = task->exit_status;
+#endif
 #ifdef CONFIG_USER_TASKS
 	detach_children(task);
 #endif
@@ -120,6 +136,10 @@ void task_reap_dead(struct task_struct *task)
 #endif
 	task_unpublish(task);
 	kfree(task);
+#ifdef CONFIG_USER_MODE
+	if (is_user && user_exit_observer)
+		user_exit_observer(pid, status, user_exit_observer_arg);
+#endif
 }
 
 void task_exit_current(int status)

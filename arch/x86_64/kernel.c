@@ -255,6 +255,8 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
 
     if (!error)
         error = x86_paging_init(info);
+    if (!error)
+        error = x86_syscall_init();
     if (error) {
         serial_write("Minux: ");
         serial_write(error);

@@ -20,6 +20,12 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 异常按保存的 `CS` 判断来源。用户访问尚未分配的匿名页时，内核用缺页错误码区分读、写、取指，并交给 `mm_handle_user_fault()`。补页成功后保留 `RIP` 重试。非法用户访问记录异常现场并结束当前任务。内核异常保留串口诊断与停机路径。当前任务保存整数寄存器，`CR0.TS` 将探针的浮点或 SIMD 使用交给设备不可用异常。 [Ring 3 自测](BUILD.md#x86-64-ring-3-自测)
 
+### x86-64 `syscall` 入口
+
+`x86_syscall_init()` 检查 `CPUID.80000001H:EDX.SYSCALL`，按现有 GDT 布局配置 `IA32_STAR`、`IA32_LSTAR` 与 `IA32_FMASK`，并置位 `IA32_EFER.SCE`。进入 `x86_syscall_entry` 时硬件保持 `RSP` 指向用户栈，由 `IA32_FMASK` 关闭 `IF`、`TF`、`DF` 与 `NT` 等标志；入口汇编用单核暂存槽保存用户 `RSP`，切到 `TSS.RSP0` 指向的任务内核栈，将 `RCX`（返回 `RIP`）、`R11`（保存的 `RFLAGS`）和全部通用寄存器组织成统一的 `pt_regs` 再进入 C 分发，首版统一经 `iretq` 返回用户态。
+
+系统调用遵循 Linux x86-64 ABI：`RAX` 传调用号，`RDI`、`RSI`、`RDX`、`R10`、`R8`、`R9` 依次传参，`RAX` 返回结果；除 `RCX`、`R11` 与 `RAX` 外其余通用寄存器保持不变。当前已接通 `exit`（60）与未知调用返回 `-ENOSYS`，并在返回前检查返回地址位于用户规范区间内，避免 `iretq` 在内核态触发 `#GP`。 `exit(60)` 复用通用 `sys_exit()` 与 `task_exit_current()`，切走后由接手任务释放地址空间、内核栈、PID 和任务描述符。
+
 ## 系统调用与用户异常
 
 U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7` 传调用号、`a0` 到 `a5` 传参数、`a0` 接收结果。

@@ -20,6 +20,14 @@ static inline uint64_t x86_read_msr(uint32_t msr)
     return (uint64_t)high << 32 | low;
 }
 
+static inline void x86_write_msr(uint32_t msr, uint64_t value)
+{
+    __asm__ volatile("wrmsr"
+                     :
+                     : "a"((uint32_t)value), "d"((uint32_t)(value >> 32)), "c"(msr)
+                     : "memory");
+}
+
 static inline void x86_outb(uint16_t port, uint8_t value)
 {
     __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));

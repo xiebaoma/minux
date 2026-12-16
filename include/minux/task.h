@@ -62,6 +62,11 @@ struct task_struct {
 void task_init(void);
 struct task_struct *task_current(void);
 bool task_has_user_tasks(void);
+/*
+ * 登记无父进程用户任务完成回收后的通知回调（传 NULL 取消）。
+ * 回调在任务切换回收的关本地中断上下文中执行，不得睡眠或触发调度。
+ */
+void task_set_user_exit_observer(void (*observer)(int pid, int status, void *arg), void *arg);
 /* out 为 NULL 时只检查 PID 是否仍在任务表中。 */
 bool task_get_info(int pid, struct task_info *out);
 /* 在关本地中断区间中按 PID 递增访问；回调返回 false 停止遍历。 */
