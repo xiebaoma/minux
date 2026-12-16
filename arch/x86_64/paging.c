@@ -1,19 +1,23 @@
+#include <minux/buddy.h>
+#include <minux/bug.h>
 #include <minux/memblock.h>
+#include <minux/mm.h>
 #include <minux/page.h>
+#include <minux/paging.h>
 #include <minux/string.h>
 #include "boot.h"
 #include "cpu.h"
 #include "paging.h"
 
 #define PT_ENTRIES 512
-#define PML4_SHIFT 39
+#define PT_INDEX_BITS 9
 #define LARGE_PAGE_SHIFT 21
 #define LARGE_PAGE_SIZE (UINT64_C(1) << LARGE_PAGE_SHIFT)
-#define LOW_HALF_SIZE (UINT64_C(1) << 47)
 #define BOOT_TABLE_COUNT 512
 
 #define PTE_PRESENT UINT64_C(1)
 #define PTE_WRITABLE (UINT64_C(1) << 1)
+#define PTE_USER (UINT64_C(1) << 2)
 #define PTE_PWT (UINT64_C(1) << 3)
 #define PTE_PCD (UINT64_C(1) << 4)
 #define PTE_ACCESSED (UINT64_C(1) << 5)
@@ -58,6 +62,10 @@ struct x86_page_table {
     uint64_t entries[PT_ENTRIES];
 };
 
+struct arch_pgd {
+    struct x86_page_table root;
+};
+
 _Static_assert(sizeof(struct x86_page_table) == PAGE_SIZE, "x86 page table size");
 
 /* The loader maps the whole ELF image writable, including this part of its BSS. */
@@ -71,6 +79,16 @@ struct boot_paging {
 };
 
 static struct boot_paging kernel_paging;
+
+static unsigned int table_index(uintptr_t va, unsigned int shift)
+{
+    return (va >> shift) & (PT_ENTRIES - 1);
+}
+
+static void write_cr3(uint64_t root)
+{
+    __asm__ volatile("mov %0, %%cr3" : : "r"(root) : "memory");
+}
 
 static struct x86_page_table *allocate_table(struct boot_paging *paging)
 {
@@ -87,8 +105,8 @@ static bool map_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
 {
     struct x86_page_table *table = paging->root;
 
-    for (unsigned int level = PML4_SHIFT; level > shift; level -= 9) {
-        uint64_t *entry = &table->entries[(va >> level) & (PT_ENTRIES - 1)];
+    for (unsigned int level = X86_PML4_SHIFT; level > shift; level -= PT_INDEX_BITS) {
+        uint64_t *entry = &table->entries[table_index(va, level)];
 
         if (*entry & PTE_LARGE)
             return false;
@@ -103,7 +121,7 @@ static bool map_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
         }
     }
 
-    uint64_t *entry = &table->entries[(va >> shift) & (PT_ENTRIES - 1)];
+    uint64_t *entry = &table->entries[table_index(va, shift)];
     uint64_t value = pa | flags | PTE_PRESENT;
 
     if (shift == LARGE_PAGE_SHIFT)
@@ -138,7 +156,7 @@ static bool map_range(struct boot_paging *paging, uint64_t va, uint64_t pa,
 
 static bool map_identity(struct boot_paging *paging, struct x86_boot_range range, uint64_t flags)
 {
-    return range.base < LOW_HALF_SIZE && range.size <= LOW_HALF_SIZE - range.base &&
+    return range.base < X86_USER_LIMIT && range.size <= X86_USER_LIMIT - range.base &&
            map_range(paging, range.base, range.base, range.size, flags);
 }
 
@@ -233,7 +251,7 @@ static void activate_tables(uint64_t root)
     __asm__ volatile("wrmsr" : : "a"((uint32_t)efer), "d"((uint32_t)(efer >> 32)), "c"(MSR_EFER) : "memory");
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
     __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 | CR0_WP) : "memory");
-    __asm__ volatile("mov %0, %%cr3" : : "r"(root) : "memory");
+    write_cr3(root);
 }
 
 const char *x86_paging_init(const struct x86_boot_info *info)
@@ -279,6 +297,8 @@ const char *x86_paging_init(const struct x86_boot_info *info)
     if (!map_identity(&paging, info->bootstrap, PTE_WRITABLE | PTE_NX) ||
         !map_identity(&paging, info->memory_map, PTE_NX))
         return "cannot map early boot data";
+    if (paging.root->entries[table_index(X86_USER_BASE, X86_PML4_SHIFT)])
+        return "boot identity mapping overlaps the user address space";
 
     //把空闲 RAM 映射到直接映射区
     memblock_for_each_free_range(&boot_memblock, map_ram, &paging);
@@ -289,4 +309,195 @@ const char *x86_paging_init(const struct x86_boot_info *info)
     activate_tables((uintptr_t)paging.root);
     kernel_paging = paging;
     return NULL;
+}
+
+static bool user_address(uintptr_t va)
+{
+    return va >= X86_USER_BASE && va < X86_USER_LIMIT;
+}
+
+uintptr_t arch_user_limit(void)
+{
+    return X86_USER_LIMIT;
+}
+
+struct arch_pgd *arch_pgd_alloc(void)
+{
+    struct page *page = alloc_pages(0);
+
+    if (!page)
+        return NULL;
+    struct arch_pgd *pgd = page_address(page);
+
+    /* The boot mappings, including the low identity maps, stay supervisor-only. */
+    memcpy(&pgd->root, kernel_paging.root, sizeof(pgd->root));
+    return pgd;
+}
+
+static uint64_t pgd_phys(const struct arch_pgd *pgd)
+{
+    u64 phys;
+
+    BUG_ON(!arch_virt_to_phys(pgd, &phys));
+    return phys;
+}
+
+static bool pgd_active(const struct arch_pgd *pgd)
+{
+    return (x86_read_cr3() & PTE_ADDRESS_MASK) == pgd_phys(pgd);
+}
+
+void arch_pgd_activate(struct arch_pgd *pgd)
+{
+    /* Every root uses PCID zero and a flushing CR3 write. */
+    write_cr3(pgd ? pgd_phys(pgd) : (uintptr_t)kernel_paging.root);
+}
+
+static void invalidate_page(uintptr_t va)
+{
+    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
+}
+
+static bool map_user_page(struct x86_page_table *table, uintptr_t va,
+                          unsigned int shift, uint64_t leaf)
+{
+    uint64_t *entry = &table->entries[table_index(va, shift)];
+    uint64_t pte = *entry;
+
+    if (shift == PAGE_SHIFT) {
+        if (pte & PTE_PRESENT)
+            return false;
+        *entry = leaf;
+        return true;
+    }
+    if (pte & PTE_PRESENT) {
+        if ((pte & (PTE_USER | PTE_LARGE)) != PTE_USER)
+            return false;
+        return map_user_page(arch_phys_to_virt(pte & PTE_ADDRESS_MASK), va,
+                             shift - PT_INDEX_BITS, leaf);
+    }
+
+    struct page *page = alloc_pages(0);
+
+    if (!page)
+        return false;
+    struct x86_page_table *child = memset(page_address(page), 0, PAGE_SIZE);
+
+    /* Publish a new branch only after all of its levels have been allocated. */
+    if (!map_user_page(child, va, shift - PT_INDEX_BITS, leaf)) {
+        put_page(page);
+        return false;
+    }
+    *entry = page_to_phys(page) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    return true;
+}
+
+bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
+                  unsigned int vm_flags)
+{
+    /* Present x86 user pages are readable. */
+    if (!pgd || !page || !user_address(va) || va % PAGE_SIZE ||
+        !(vm_flags & VM_READ) || (vm_flags & ~VM_ACCESS_MASK))
+        return false;
+
+    uint64_t leaf = page_to_phys(page) | PTE_PRESENT | PTE_USER;
+
+    if (vm_flags & VM_WRITE)
+        leaf |= PTE_WRITABLE;
+    if (!(vm_flags & VM_EXEC))
+        leaf |= PTE_NX;
+    if (!map_user_page(&pgd->root, va, X86_PML4_SHIFT, leaf))
+        return false;
+    if (pgd_active(pgd))
+        invalidate_page(va);
+    return true;
+}
+
+struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
+                               unsigned int *access)
+{
+    if (!pgd || !user_address(va))
+        return NULL;
+
+    const struct x86_page_table *table = &pgd->root;
+    unsigned int permissions = VM_ACCESS_MASK;
+
+    for (unsigned int shift = X86_PML4_SHIFT;; shift -= PT_INDEX_BITS) {
+        uint64_t entry = table->entries[table_index(va, shift)];
+
+        if ((entry & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER))
+            return NULL;
+        if (!(entry & PTE_WRITABLE))
+            permissions &= ~VM_WRITE;
+        if (entry & PTE_NX)
+            permissions &= ~VM_EXEC;
+        if (shift == PAGE_SHIFT) {
+            if (access)
+                *access = permissions;
+            return virt_to_page(arch_phys_to_virt(entry & PTE_ADDRESS_MASK));
+        }
+        if (entry & PTE_LARGE)
+            return NULL;
+        table = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+    }
+}
+
+static bool table_empty(const struct x86_page_table *table)
+{
+    for (unsigned int i = 0; i < PT_ENTRIES; i++) {
+        if (table->entries[i] & PTE_PRESENT)
+            return false;
+    }
+    return true;
+}
+
+static void unmap_user_range(struct x86_page_table *table, unsigned int shift,
+                             uintptr_t start, uintptr_t end, bool active)
+{
+    const uintptr_t span = UINT64_C(1) << shift;
+    uintptr_t next;
+
+    for (uintptr_t va = start; va < end; va = next) {
+        uint64_t *entry = &table->entries[table_index(va, shift)];
+        uint64_t pte = *entry;
+
+        next = (va & ~(span - 1)) + span;
+        if (next > end)
+            next = end;
+        if (!(pte & PTE_PRESENT))
+            continue;
+
+        BUG_ON(!(pte & PTE_USER));
+        void *mapped = arch_phys_to_virt(pte & PTE_ADDRESS_MASK);
+
+        if (shift > PAGE_SHIFT) {
+            BUG_ON(pte & PTE_LARGE);
+            unmap_user_range(mapped, shift - PT_INDEX_BITS, va, next, active);
+            if (!table_empty(mapped))
+                continue;
+        }
+        *entry = 0;
+        /* Invalidate translations and paging-structure caches before releasing the frame. */
+        if (active)
+            invalidate_page(va);
+        put_page(virt_to_page(mapped));
+    }
+}
+
+void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
+{
+    /* The low identity mappings may be covered by this range, but are shared. */
+    if (start < X86_USER_BASE)
+        start = X86_USER_BASE;
+    if (start >= end)
+        return;
+    BUG_ON(!pgd || end > X86_USER_LIMIT || (start | end) % PAGE_SIZE);
+    unmap_user_range(&pgd->root, X86_PML4_SHIFT, start, end, pgd_active(pgd));
+}
+
+void arch_pgd_free(struct arch_pgd *pgd)
+{
+    BUG_ON(pgd_active(pgd));
+    unmap_user_range(&pgd->root, X86_PML4_SHIFT, X86_USER_BASE, X86_USER_LIMIT, false);
+    put_page(virt_to_page(pgd));
 }

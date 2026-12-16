@@ -4,4 +4,6 @@
 #define ARCH_TEST_SWITCH_LOW_REG "rbx"
 #define ARCH_TEST_SWITCH_HIGH_REG "r15"
 
+void test_x86_user_paging(void);
+
 #endif

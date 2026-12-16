@@ -1,6 +1,9 @@
+#include <asm/selftest.h>
 #include <minux/buddy.h>
 #include <minux/memblock.h>
+#include <minux/mm.h>
 #include <minux/page.h>
+#include <minux/paging.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
 #include <minux/slab.h>
@@ -54,6 +57,28 @@ struct held_block {
     unsigned int order;
 };
 
+static struct held_block *hold_block(struct held_block *held, struct page *page,
+                                     unsigned int order)
+{
+    struct held_block *node = page_address(page);
+
+    *node = (struct held_block){held, page, order};
+    return node;
+}
+
+static bool release_blocks(struct held_block *held)
+{
+    bool restored = true;
+
+    while (held) {
+        struct held_block block = *held;
+
+        held = block.next;
+        restored &= free_pages(block.page, block.order);
+    }
+    return restored;
+}
+
 static void test_high_ram(void)
 {
     bool available = false, restored = true;
@@ -84,10 +109,7 @@ static void test_high_ram(void)
                 high_order = order;
                 break;
             }
-            struct held_block *node = page_address(page);
-
-            *node = (struct held_block){held, page, order};
-            held = node;
+            held = hold_block(held, page, (unsigned int)order);
         }
     }
     check(high != NULL, "buddy: allocate RAM at or above 4 GiB");
@@ -117,16 +139,53 @@ static void test_high_ram(void)
         restored &= free_pages(high, high_order);
     }
 
-    while (held) {
-        struct held_block block = *held;
-
-        held = block.next;
-        restored &= free_pages(block.page, block.order);
-    }
+    restored &= release_blocks(held);
     for (unsigned int order = 0; order <= BUDDY_MAX_ORDER; order++)
         restored &= blocks[order] == buddy_free_blocks(order);
     check(restored && buddy_free_pages() == before,
           "buddy: high RAM probe restores every free-block count");
+}
+
+static void test_user_paging_oom(void)
+{
+    u64 baseline = buddy_free_pages();
+    struct arch_pgd *pgd = arch_pgd_alloc();
+    struct page *page = alloc_pages(0);
+    bool mapped = false;
+
+    check(pgd && page, "user paging: prepare an empty root and a data page for OOM");
+    if (pgd && page) {
+        struct held_block *held = NULL;
+        u64 before = buddy_free_pages(), remaining = before;
+
+        /* Hold large blocks first so the 5 GiB test touches only a few MiB. */
+        for (int order = BUDDY_MAX_ORDER; order >= 0; order--) {
+            u64 pages = 1ULL << order;
+            struct page *block;
+
+            while (remaining >= pages + 2 && (block = alloc_pages(order))) {
+                remaining -= pages;
+                held = hold_block(held, block, (unsigned int)order);
+            }
+        }
+        check(buddy_free_pages() == 2, "user paging: leave two pages for a three-table branch");
+        mapped = arch_pgd_map(pgd, X86_USER_BASE, page, VM_READ);
+        check(!mapped && !arch_pgd_user_page(pgd, X86_USER_BASE, NULL) &&
+              buddy_free_pages() == 2 && page_ref_count(page) == 1,
+              "user paging: failed map rolls back sub-tables and keeps the caller's reference");
+        check(release_blocks(held) && buddy_free_pages() == before,
+              "user paging: release the blocks held for OOM");
+        if (!mapped) {
+            mapped = arch_pgd_map(pgd, X86_USER_BASE, page, VM_READ);
+            check(mapped && arch_pgd_user_page(pgd, X86_USER_BASE, NULL) == page,
+                  "user paging: retry succeeds with sufficient memory");
+        }
+    }
+    if (page && !mapped)
+        put_page(page);
+    if (pgd)
+        arch_pgd_free(pgd);
+    check(buddy_free_pages() == baseline, "user paging: OOM test restores the free-page count");
 }
 
 void x86_run_memory_tests(void)
@@ -150,6 +209,11 @@ void x86_run_memory_tests(void)
     check(slab_allocated_objects() == objects && buddy_free_pages() == free,
           "slab: active object and free-page counts return to their initial values");
     report_suite("slab");
+
+    pr_info("[ RUN      ] x86 user paging\n");
+    test_x86_user_paging();
+    test_user_paging_oom();
+    report_suite("x86 user paging");
 
     if (total_failures)
         panic("x86 memory selftest failed (%u checks)", total_failures);

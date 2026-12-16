@@ -92,7 +92,7 @@ make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qe
 
 `Minux: kernel paging CR3=` 同时打印内核和引导器的页表根。该启动路径要求支持 NX 的 CPU 和四级分页的固件交接。 [Intel 分页与权限说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=109)
 
-### 内存分配器自测
+### 内存分配器与用户页表自测
 
 在仓库根目录运行。独立自测镜像位于 `build-x86_64/memory-test/boot-fat32.img`。
 
@@ -102,6 +102,8 @@ make ARCH=x86_64 run-memory-test X86_QEMU_MEMORY=5G
 ```
 
 内核切换页表后，buddy 先从 `memblock` 保留页描述符，再接管其余空闲页。自测复用 `memblock`、buddy 和 slab 套件，检查可用区间、页地址转换、各阶空闲块以及 `kmalloc/kfree` 的回收。默认 256 MiB 档通过耗尽并归还所有可用页验证拆分与合并。5 GiB 档从 buddy 取得 4 GiB 以上的块，写入并读回，再核对归还后的计数。自测期间本地中断保持关闭。
+
+用户页表共享内核映射，并各自拥有低半区最后一个 PML4 槽 `[0x00007f8000000000, 0x0000800000000000)`。自测在 Ring 0 切换两个根表，经同一虚拟地址读写不同的物理页。测试还检查有效页权限、解除映射后重映射、分配失败回滚，以及用户数据页和页表页的回收。
 
 看到 `Minux: x86 memory selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。5 GiB 档还应打印 `Minux: buddy high RAM read/write phys=...`。
 
