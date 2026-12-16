@@ -1,3 +1,5 @@
+#include "trap.h"
+
     .equ SWITCH_RIP, 6 * 8
     .equ FIRST_RETURN_ADDRESS, SWITCH_RIP + 8
     .equ FIRST_FRAME_SIZE, FIRST_RETURN_ADDRESS + 8
@@ -26,6 +28,7 @@ arch_init_thread:
     .type arch_switch_to,@function
 arch_switch_to:
     /* The caller serializes the switch with IF clear and restores its own IF. */
+    movq %rdx, x86_tss+X86_TSS_RSP0_OFFSET(%rip)
     pushq %rbx
     pushq %rbp
     pushq %r12

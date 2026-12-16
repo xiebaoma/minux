@@ -3,7 +3,7 @@ ARCH_BUILD_DIR := build
 CROSS_COMPILE ?= riscv64-elf-
 
 ARCH_CFLAGS := -mabi=lp64 -mcmodel=medany
-ARCH_KERNEL_CFLAGS := -march=rv64imac_zicsr_zifencei -DCONFIG_USER_TASKS -DCONFIG_TIMED_WAITS
+ARCH_KERNEL_CFLAGS := -march=rv64imac_zicsr_zifencei -DCONFIG_USER_MODE -DCONFIG_USER_TASKS -DCONFIG_TIMED_WAITS
 ARCH_USER_CFLAGS := -march=rv64imac
 ARCH_LDFLAGS := --no-relax
 KERNEL_LDSCRIPT := $(ARCH_DIR)/kernel.ld

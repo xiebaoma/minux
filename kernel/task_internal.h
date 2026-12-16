@@ -13,6 +13,7 @@ static inline bool task_is_user(const struct task_struct *task)
 }
 
 void init_task_lists(struct task_struct *task);
+void *task_stack_top(const struct task_struct *task);
 void task_reap_dead(struct task_struct *task);
 void finish_task_switch(void);
 void task_enqueue_runnable_locked(struct task_struct *task);

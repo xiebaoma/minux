@@ -139,6 +139,15 @@ make ARCH=x86_64 run-sched-test X86_QEMU_MEMORY=5G
 
 抢占自测检查两个忙跑线程仅靠定时器 IRQ 轮流执行。另一组让忙跑线程和 40 ms 睡眠线程并存，检查睡眠线程能在下一个周期 tick 前获得 CPU。COM1 的 `preempt:` 行记录经过的 tick 数和睡眠线程恢复的时间。
 
+### x86-64 Ring 3 自测
+
+```sh
+make ARCH=x86_64 run-user-test
+make ARCH=x86_64 run-user-test X86_QEMU_MEMORY=5G
+```
+
+自测镜像位于 `build-x86_64/user-test/boot-fat32.img`。内核直接启动两个汇编探针，检查它们靠 LAPIC tick 轮转，并在各自的内核栈上保存与恢复现场。另一组检查匿名读写缺页重试、用户页与内核页的访问权限、异常退出和资源回收。看到 `Minux: x86 user-mode selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。 [x86-64 用户态异常入口](TRAP.md#x86-64-ring-3-与异常返回)
+
 ## macOS / Linux 构建与启动
 
 ```bash

@@ -1,8 +1,10 @@
 #include <minux/bug.h>
 #include <minux/irq.h>
-#ifdef CONFIG_USER_TASKS
+#ifdef CONFIG_USER_MODE
 #include <minux/mm.h>
 #include <minux/paging.h>
+#endif
+#ifdef CONFIG_USER_TASKS
 #include <minux/signal.h>
 #endif
 #ifdef CONFIG_TIMED_WAITS
@@ -106,11 +108,11 @@ void task_switch(struct task_struct *next)
 	next->state = TASK_RUNNING;
 	current_task = next;
 
-#ifdef CONFIG_USER_TASKS
+#ifdef CONFIG_USER_MODE
 	if (prev->mm != next->mm)
 		arch_pgd_activate(next->mm ? next->mm->pgd : NULL);
 #endif
-	arch_switch_to(&prev->context, next->context);
+	arch_switch_to(&prev->context, next->context, next->mm ? task_stack_top(next) : NULL);
 	finish_task_switch();
 }
 
