@@ -20,7 +20,8 @@ X86_FAULT_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/fault-test/,kernel.o page_fau
 X86_FAULT_KERNEL := $(ARCH_BUILD_DIR)/fault-test/minux.elf
 X86_FAULT_IMAGE := $(ARCH_BUILD_DIR)/fault-test/boot-fat32.img
 X86_MEMORY_SUITES := $(addprefix $(ARCH_BUILD_DIR)/memory-test/tests/,test_memblock.o test_buddy.o test_slab.o)
-X86_MEMORY_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/memory-test/,kernel.o allocator.o) $(X86_MEMORY_SUITES)
+X86_MEMORY_ARCH_TESTS := $(addprefix $(ARCH_BUILD_DIR)/memory-test/,allocator.o user_paging.o)
+X86_MEMORY_OBJECTS := $(ARCH_BUILD_DIR)/memory-test/kernel.o $(X86_MEMORY_ARCH_TESTS) $(X86_MEMORY_SUITES)
 X86_MEMORY_KERNEL := $(ARCH_BUILD_DIR)/memory-test/minux.elf
 X86_MEMORY_IMAGE := $(ARCH_BUILD_DIR)/memory-test/boot-fat32.img
 X86_TIMER_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/timer-test/,kernel.o selftest.o)
@@ -100,7 +101,7 @@ $(ARCH_BUILD_DIR)/fault-test/page_fault.o: $(ARCH_DIR)/tests/page_fault.S $(ARCH
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) -MMD -MP -c "$<" -o "$@"
 
-$(ARCH_BUILD_DIR)/memory-test/allocator.o: $(ARCH_DIR)/tests/allocator.c $(ARCH_CONFIG)
+$(X86_MEMORY_ARCH_TESTS): $(ARCH_BUILD_DIR)/memory-test/%.o: $(ARCH_DIR)/tests/%.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -Itests -c "$<" -o "$@"
 

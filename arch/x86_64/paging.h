@@ -6,12 +6,17 @@
 #define X86_DIRECT_MAP_BASE UINT64_C(0xffff800000000000)
 #define X86_DIRECT_MAP_SIZE (UINT64_C(1) << 46)
 
+#define X86_PML4_SHIFT 39
+/* The last PML4 slot in the low canonical half is private to each user root. */
+#define X86_USER_LIMIT (UINT64_C(1) << 47)
+#define X86_USER_BASE (X86_USER_LIMIT - (UINT64_C(1) << X86_PML4_SHIFT))
+
 struct x86_boot_info;
 
 /* Install the kernel page tables, or return a diagnostic on the loader's tables. */
 const char *x86_paging_init(const struct x86_boot_info *info);
 
-/* Add read-only firmware and uncached device mappings to the active boot tables. */
+/* Map firmware and MMIO in the boot tables before creating user roots. */
 const void *x86_map_boot_firmware(uint64_t phys, uint64_t size);
 volatile void *x86_map_boot_mmio(const struct x86_boot_info *info, uint64_t phys, uint64_t size);
 
