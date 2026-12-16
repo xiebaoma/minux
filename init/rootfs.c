@@ -1,12 +1,15 @@
 #include <minux/block.h>
 #include <minux/console.h>
+#ifdef CONFIG_USER_TASKS
 #include <minux/ext2.h>
-#include <minux/fs.h>
 #include <minux/procfs.h>
+#endif
+#include <minux/fs.h>
 #include <minux/ramfs.h>
 
 extern const u8 initramfs_start[], initramfs_end[];
 
+#ifdef CONFIG_USER_TASKS
 static int mount_disk(const struct path *root, struct block_device *dev)
 {
 	struct path mountpoint;
@@ -23,6 +26,7 @@ static int mount_disk(const struct path *root, struct block_device *dev)
 		ext2_destroy(disk);
 	return err;
 }
+#endif
 
 int rootfs_init(struct block_device *disk)
 {
@@ -40,11 +44,15 @@ int rootfs_init(struct block_device *disk)
 	}
 	err = path_walk(&root, &root, "/dev", 0, &dev);
 	if (!err)
-		err = ramfs_add_device(dev.dentry->inode, "console", &console_operations);
+		err = ramfs_add_device(dev.dentry->inode, "console", console_get_operations());
+#ifdef CONFIG_USER_TASKS
 	if (!err)
 		err = procfs_mount(&root);
 	if (!err && disk)
 		err = mount_disk(&root, disk);
+#else
+	(void)disk;
+#endif
 	if (err)
 		vfs_umount_tree(root.mnt);
 	else

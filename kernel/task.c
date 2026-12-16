@@ -66,10 +66,10 @@ static void task_release_resources(struct task_struct *task)
 {
 #ifdef CONFIG_USER_TASKS
 	tty_task_exit(task);
-	fdtable_release(&task->files);
-	vfs_fs_release(&task->fs);
 #endif
 #ifdef CONFIG_USER_MODE
+	fdtable_release(&task->files);
+	vfs_fs_release(&task->fs);
 	mm_destroy(task->mm);
 #endif
 	BUG_ON(!free_pages(task->stack_page, TASK_STACK_ORDER));
@@ -289,6 +289,8 @@ struct task_struct *task_create_user(struct mm_struct *mm, uintptr_t user_pc,
 	} else {
 		vfs_fs_init_root(&task->fs);
 	}
+#else
+	vfs_fs_init_root(&task->fs);
 #endif
 	task->context = arch_init_user_thread(task_stack_top(task), task_start,
 					     user_pc, user_sp);

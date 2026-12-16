@@ -316,6 +316,11 @@ static bool user_address(uintptr_t va)
     return va >= X86_USER_BASE && va < X86_USER_LIMIT;
 }
 
+uintptr_t arch_user_base(void)
+{
+    return X86_USER_BASE;
+}
+
 uintptr_t arch_user_limit(void)
 {
     return X86_USER_LIMIT;

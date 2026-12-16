@@ -1,6 +1,8 @@
 #include <asm/unistd.h>
 #include <minux/buddy.h>
+#include <minux/elf.h>
 #include <minux/errno.h>
+#include <minux/fs.h>
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/page.h>
@@ -40,6 +42,7 @@ struct probe_data {
 
 struct exit_record {
     int expected_pid;
+    int reaped_pid;
     int status;
     unsigned int matches;
     unsigned int unexpected;
@@ -68,7 +71,8 @@ static void record_user_exit(int pid, int status, void *arg)
 {
     struct exit_record *record = arg;
 
-    if (pid == record->expected_pid) {
+    if (!record->expected_pid || pid == record->expected_pid) {
+        record->reaped_pid = pid;
         record->status = status;
         record->matches++;
     } else {
@@ -357,7 +361,7 @@ static void observe_syscalls(void *arg)
     task_set_user_exit_observer(record_user_exit, &record);
 
     run_syscall_case(&record, 999, 42, 42, false, kernel_cr3);
-    run_syscall_case(&record, __NR_read, 0, 0, false, kernel_cr3);
+    run_syscall_case(&record, 39, 0, 0, false, kernel_cr3);
     run_syscall_case(&record, (UINT64_C(1) << 32) | __NR_exit, 0x12a, 42, false, kernel_cr3);
     run_syscall_case(&record, UINT64_MAX, UINT64_MAX, 255, false, kernel_cr3);
     run_syscall_case(&record, __NR_exit, 42, 42, false, kernel_cr3);
@@ -382,6 +386,88 @@ static void observe_syscalls(void *arg)
     pr_info("[       OK ] x86 Ring 3 syscalls and exit reclaim\n");
 }
 
+static void observe_elf_io(void *arg)
+{
+    u64 kernel_cr3 = *(const u64 *)arg;
+    unsigned long flags = arch_local_irq_save();
+    struct exit_record record = {0};
+    struct inode *inode = NULL;
+
+    check(rootfs_init(NULL) == 0, "mount embedded initramfs and /dev/console");
+    /* Pre-warm persistent VFS dentries so per-run checks verify exact file/task reclamation. */
+    check(!vfs_lookup(root_inode, "/init", &inode) &&
+          !vfs_lookup(root_inode, "/dev/console", &inode) &&
+          !vfs_lookup(root_inode, "/test/input.txt", &inode),
+          "locate /init, /dev/console and /test/input.txt in initramfs");
+
+    task_set_user_exit_observer(record_user_exit, &record);
+
+    /* Case 1: launch /init via the standard VFS + /dev/console path. */
+    u64 free_before = buddy_free_pages();
+    size_t slab_before = slab_allocated_objects();
+    unsigned long start = timer_ticks();
+
+    record = (struct exit_record){ .expected_pid = 0 };
+    check(start_init_process() == 0, "start /init ELF from initramfs via start_init_process");
+    while (task_has_user_tasks() && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+    check(record.matches == 1 && !record.unexpected && record.reaped_pid > 0 &&
+          WIFEXITED(record.status) && !WIFSIGNALED(record.status) &&
+          WEXITSTATUS(record.status) == 0,
+          "/init checked stack/data/bss, wrote to /dev/console and exited 0");
+    check(!task_get_info(record.reaped_pid, NULL) && !task_has_user_tasks() &&
+          x86_read_cr3() == kernel_cr3 &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "reaping /init reclaimed PID, fdtable, fs_struct, ELF mm, kernel stack and descriptor");
+
+    /* Case 2: pre-open /test/input.txt on fd 0 and verify read(0), write(1) and exit(42). */
+    const char *argv[3], *envp[2];
+    int pid = 0;
+
+    argv[0] = "/init";
+    argv[1] = "read-fd0";
+    argv[2] = NULL;
+    envp[0] = "MINUX=v4.5";
+    envp[1] = NULL;
+
+    free_before = buddy_free_pages();
+    slab_before = slab_allocated_objects();
+    check(start_user_process("/init", argv, envp, "/test/input.txt", &pid) == 0 && pid > 0,
+          "start /init ELF with /test/input.txt pre-opened on fd 0");
+    record = (struct exit_record){ .expected_pid = pid };
+    check(task_get_info(pid, NULL) && task_has_user_tasks() &&
+          buddy_free_pages() < free_before && slab_allocated_objects() > slab_before,
+          "ELF task allocated PID, mm, files, stack and descriptor");
+
+    start = timer_ticks();
+    while (task_get_info(pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+    check(record.matches == 1 && !record.unexpected &&
+          WIFEXITED(record.status) && !WIFSIGNALED(record.status) &&
+          WEXITSTATUS(record.status) == 42,
+          "/init verified argv/envp, read(0) from initramfs, EBADF/EFAULT, write(1) and exited 42");
+    check(!task_get_info(pid, NULL) && !task_has_user_tasks() &&
+          x86_read_cr3() == kernel_cr3 &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "reaping fd0-read ELF reclaimed PID, fdtable, mm, stack and slab objects");
+
+    /* Case 3: verify failed ELF/stdin opens roll back cleanly without leaking resources. */
+    check(start_user_process("/test/input.txt", argv, envp, "/dev/console", NULL) == -ENOEXEC &&
+          start_user_process("/test/missing", argv, envp, "/dev/console", NULL) == -ENOENT &&
+          start_user_process("/init", argv, envp, "/test/missing", NULL) == -ENOENT &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "failed ELF load and stdin open returned expected errors with zero leaks");
+
+    task_set_user_exit_observer(NULL, NULL);
+
+    struct vfsmount *mnt = vfs_root.mnt;
+
+    vfs_set_root(NULL);
+    vfs_umount_tree(mnt);
+    arch_local_irq_restore(flags);
+    pr_info("[       OK ] x86 initramfs ELF and console/file I/O\n");
+}
+
 void x86_run_user_tests(void)
 {
     unsigned long flags = arch_local_irq_save();
@@ -400,6 +486,10 @@ void x86_run_user_tests(void)
 
     check(task_create_named("user-syscall", observe_syscalls, &test.kernel_cr3) != NULL,
           "start the syscall observer");
+    task_idle_once();
+
+    check(task_create_named("user-elf-io", observe_elf_io, &test.kernel_cr3) != NULL,
+          "start the ELF and I/O observer");
     task_idle_once();
 
     u64 free_after = buddy_free_pages();

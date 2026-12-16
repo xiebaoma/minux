@@ -160,6 +160,11 @@ bool sv39_map_leaf(struct sv39_table *root, struct memblock *map, uintptr_t va,
 	return true;
 }
 
+uintptr_t arch_user_base(void)
+{
+	return PAGE_SIZE;
+}
+
 uintptr_t arch_user_limit(void)
 {
 	return SV39_LOW_END;

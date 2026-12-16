@@ -1,59 +1,22 @@
 #include <minux/console.h>
 #include <minux/errno.h>
-#include <minux/fcntl.h>
 #include <minux/fs.h>
-#include <minux/ioctl.h>
 #include <minux/irq.h>
+#include <minux/uaccess.h>
+#ifdef CONFIG_USER_TASKS
+#include <minux/fcntl.h>
+#include <minux/ioctl.h>
 #include <minux/poll.h>
 #include <minux/signal.h>
 #include <minux/task.h>
-#include <minux/uaccess.h>
 #include <minux/wait.h>
+#endif
 
-#define TTY_BUF_SIZE 512
-#define TTY_HISTORY_SIZE 16
-#define TTY_HISTORY_MAX (TTY_BUF_SIZE - 1)
-#define TTY_INTR 3 /* Ctrl-C 清空输入环并向前台进程组发送 SIGINT。 */
-#define TTY_EOF  4 /* Ctrl-D 在队列中标记行结束，读时不交给用户。 */
-
-/* 单 hart：接收中断与 read 在关中断区间操作同一环。[head, committed) 已提交，
- * 光标在可编辑区间 [committed, tail] 内移动。 
- [ head .......... committed .......... cursor .......... tail ]
-  └── 已提交、等 read() 取走 ──┘└─ 光标左边 ─┘└─ 光标右边 ─┘
-                                ^ 当前编辑行，尚未提交
- */
-static u8 input[TTY_BUF_SIZE];
-static size_t head, committed, cursor, tail;
-static enum { KEY_PLAIN, KEY_ESC, KEY_ARROW, KEY_SKIP_CSI } key_state;
 static int tty_fg_pgrp;
-static unsigned int tty_mode = MINUX_TTY_CANONICAL;
-static int raw_owner_pid;
-static struct {
-	size_t len;
-	u8 text[TTY_HISTORY_MAX];
-} history[TTY_HISTORY_SIZE];
-static size_t history_head, history_count, history_pos;
-static u8 history_draft[TTY_HISTORY_MAX];
-static size_t history_draft_len;
-static int history_owner_pid, history_owner_pgrp;
-static int comp_owner_pid, comp_owner_pgrp;
-static bool comp_armed;
-static bool comp_pending;
-static bool comp_in_progress;
-static u8 deferred[TTY_BUF_SIZE];
-static size_t def_head, def_tail;
-static struct wait_queue readers = WAIT_QUEUE_INIT(readers);
+static struct stream_operations console_ops;
+static bool console_ready;
 
-static void tty_receive_char_locked(u8 ch);
-
-static void replay_deferred_locked(void)
-{
-	while (def_head != def_tail && !comp_pending && !comp_in_progress &&
-	       tty_mode == MINUX_TTY_CANONICAL) {
-		u8 next = deferred[def_head++ % TTY_BUF_SIZE];
-		tty_receive_char_locked(next);
-	}
-}
+static void ensure_console_ready(void);
 
 void tty_set_fg_pgrp(int pgid)
 {
@@ -70,6 +33,71 @@ int tty_get_fg_pgrp(void)
 
 	arch_local_irq_restore(irq);
 	return pgid;
+}
+
+static ssize_t console_write(struct file *file, uintptr_t addr, size_t count)
+{
+	char buf[256];
+	size_t done = 0;
+
+	(void)file;
+	while (done < count) {
+		size_t chunk = count - done;
+		if (chunk > sizeof(buf))
+			chunk = sizeof(buf);
+		size_t copied = chunk - copy_from_user(buf, addr + done, chunk);
+
+		early_console_write(buf, copied);
+		done += copied;
+		if (copied != chunk)
+			break;
+	}
+	return done ? (ssize_t)done : -EFAULT;
+}
+
+#ifdef CONFIG_USER_TASKS
+#define TTY_BUF_SIZE 512
+#define TTY_HISTORY_SIZE 16
+#define TTY_HISTORY_MAX (TTY_BUF_SIZE - 1)
+#define TTY_INTR 3 /* Ctrl-C 清空输入环并向前台进程组发送 SIGINT。 */
+#define TTY_EOF  4 /* Ctrl-D 在队列中标记行结束，读时不交给用户。 */
+
+/* 单 hart：接收中断与 read 在关中断区间操作同一环。[head, committed) 已提交，
+ * 光标在可编辑区间 [committed, tail] 内移动。 
+ [ head .......... committed .......... cursor .......... tail ]
+  └── 已提交、等 read() 取走 ──┘└─ 光标左边 ─┘└─ 光标右边 ─┘
+                                ^ 当前编辑行，尚未提交
+ */
+static u8 input[TTY_BUF_SIZE];
+static size_t head, committed, cursor, tail;
+static enum { KEY_PLAIN, KEY_ESC, KEY_ARROW, KEY_SKIP_CSI } key_state;
+static unsigned int tty_mode = MINUX_TTY_CANONICAL;
+static int raw_owner_pid;
+static struct {
+	size_t len;
+	u8 text[TTY_HISTORY_MAX];
+} history[TTY_HISTORY_SIZE];
+static size_t history_head, history_count, history_pos;
+static u8 history_draft[TTY_HISTORY_MAX];
+static size_t history_draft_len;
+static int history_owner_pid, history_owner_pgrp;
+static int comp_owner_pid, comp_owner_pgrp;
+static bool comp_armed;
+static bool comp_pending;
+static bool comp_in_progress;
+static u8 deferred[TTY_BUF_SIZE];
+static size_t def_head, def_tail;
+static struct wait_queue readers;
+
+static void tty_receive_char_locked(u8 ch);
+
+static void replay_deferred_locked(void)
+{
+	while (def_head != def_tail && !comp_pending && !comp_in_progress &&
+	       tty_mode == MINUX_TTY_CANONICAL) {
+		u8 next = deferred[def_head++ % TTY_BUF_SIZE];
+		tty_receive_char_locked(next);
+	}
 }
 
 static void echo_range(size_t start, size_t end)
@@ -237,6 +265,7 @@ void tty_task_exit(struct task_struct *task)
 {
 	unsigned long irq = arch_local_irq_save();
 
+	ensure_console_ready();
 	if (task->pid > 0 && raw_owner_pid == task->pid) {
 		tty_mode = MINUX_TTY_CANONICAL;
 		raw_owner_pid = 0;
@@ -353,6 +382,7 @@ static void tty_receive_char_locked(u8 ch)
 
 void tty_receive_char(u8 ch)
 {
+	ensure_console_ready();
 	tty_receive_char_locked(ch);
 }
 
@@ -419,26 +449,6 @@ static ssize_t console_read(struct file *file, uintptr_t addr, size_t count)
 		head++;
 	arch_local_irq_restore(irq);
 	return n && !copied ? -EFAULT : (ssize_t)copied;
-}
-
-static ssize_t console_write(struct file *file, uintptr_t addr, size_t count)
-{
-	char buf[256];
-	size_t done = 0;
-
-	(void)file;
-	while (done < count) {
-		size_t chunk = count - done;
-		if (chunk > sizeof(buf))
-			chunk = sizeof(buf);
-		size_t copied = chunk - copy_from_user(buf, addr + done, chunk);
-
-		early_console_write(buf, copied);
-		done += copied;
-		if (copied != chunk)
-			break;
-	}
-	return done ? (ssize_t)done : -EFAULT;
 }
 
 static long history_submit(uintptr_t arg)
@@ -715,10 +725,36 @@ static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 		return -ENOTTY;
 	}
 }
+#else
+static ssize_t console_read(struct file *file, uintptr_t addr, size_t count)
+{
+	(void)file;
+	(void)addr;
+	(void)count;
+	return 0;
+}
+#endif
 
-const struct stream_operations console_operations = {
-	.read = console_read,
-	.write = console_write,
-	.poll = console_poll,
-	.ioctl = console_ioctl,
-};
+/* 启动期填充函数表和等待队列，避免在无重定位 PIE 内核中产生动态重定位。 */
+static void ensure_console_ready(void)
+{
+	if (console_ready)
+		return;
+#ifdef CONFIG_USER_TASKS
+	init_wait_queue(&readers);
+	console_ops.poll = console_poll;
+	console_ops.ioctl = console_ioctl;
+#endif
+	console_ops.read = console_read;
+	console_ops.write = console_write;
+	console_ready = true;
+}
+
+const struct stream_operations *console_get_operations(void)
+{
+	unsigned long irq = arch_local_irq_save();
+
+	ensure_console_ready();
+	arch_local_irq_restore(irq);
+	return &console_ops;
+}

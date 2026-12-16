@@ -4,18 +4,27 @@ UEFI_LD ?= zig lld-link
 X86_CC ?= clang
 X86_LD ?= zig ld.lld
 QEMU ?= qemu-system-x86_64
+CPIO_CREATE ?= cpio -o -H newc
 OVMF_DIR ?= /opt/homebrew/share/qemu
 OVMF_CODE ?= $(OVMF_DIR)/edk2-x86_64-code.fd
 OVMF_VARS ?= $(OVMF_DIR)/edk2-i386-vars.fd
 
 UEFI_LOADER := $(ARCH_BUILD_DIR)/BOOTX64.EFI
 UEFI_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,loader.obj elf.obj enter.obj)
+X86_USER_LDSCRIPT := $(ARCH_DIR)/user.ld
+X86_USER_INIT_OBJ := $(ARCH_BUILD_DIR)/user/init.o
+X86_USER_INIT := $(ARCH_BUILD_DIR)/user/init.elf
+X86_ROOTDIR := $(ARCH_BUILD_DIR)/rootfs
+X86_INITRAMFS := $(ARCH_BUILD_DIR)/initramfs.cpio
+X86_USER_TEST_ROOTDIR := $(ARCH_BUILD_DIR)/user-test/rootfs
+X86_USER_TEST_INITRAMFS := $(ARCH_BUILD_DIR)/user-test/initramfs.cpio
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
-X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o mm/mm.o \
-    kernel/panic.o kernel/printk.o kernel/task.o kernel/sched.o kernel/syscall.o \
+X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o mm/mm.o mm/uaccess.o \
+    kernel/panic.o kernel/printk.o kernel/task.o kernel/sched.o kernel/syscall.o kernel/elf.o kernel/exec.o \
+    fs/vfs.o fs/ramfs.o fs/initramfs.o fs/fdtable.o fs/console.o init/rootfs.o \
     lib/string.o lib/vsprintf.o)
 X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o acpi.o irq.o \
-    trap.o trap_entry.o syscall.o timer.o switch_to.o) $(X86_COMMON_OBJECTS)
+    trap.o trap_entry.o syscall.o timer.o switch_to.o init/images.o) $(X86_COMMON_OBJECTS)
 UEFI_IMAGE := $(ARCH_BUILD_DIR)/boot-fat32.img
 X86_FAULT_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/fault-test/,kernel.o page_fault.o)
 X86_FAULT_KERNEL := $(ARCH_BUILD_DIR)/fault-test/minux.elf
@@ -32,7 +41,7 @@ X86_SCHED_SUITES := $(addprefix $(ARCH_BUILD_DIR)/sched-test/tests/,test_task.o 
 X86_SCHED_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/sched-test/,kernel.o selftest.o) $(X86_SCHED_SUITES)
 X86_SCHED_TEST_KERNEL := $(ARCH_BUILD_DIR)/sched-test/minux.elf
 X86_SCHED_TEST_IMAGE := $(ARCH_BUILD_DIR)/sched-test/boot-fat32.img
-X86_USER_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/user-test/,kernel.o user_mode.o user_probe.o)
+X86_USER_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/user-test/,kernel.o images.o user_mode.o user_probe.o)
 X86_USER_TEST_KERNEL := $(ARCH_BUILD_DIR)/user-test/minux.elf
 X86_USER_TEST_IMAGE := $(ARCH_BUILD_DIR)/user-test/boot-fat32.img
 UEFI_PROBE_OBJ := $(ARCH_BUILD_DIR)/probe/probe.obj
@@ -93,6 +102,44 @@ $(X86_COMMON_OBJECTS): $(ARCH_BUILD_DIR)/%.o: %.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
 
+$(X86_USER_INIT_OBJ): $(ARCH_DIR)/user/init.S $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) -Iinclude -I$(ARCH_DIR)/include -MMD -MP -c "$<" -o "$@"
+
+$(X86_USER_INIT): $(X86_USER_INIT_OBJ) $(X86_USER_LDSCRIPT)
+	$(X86_LD) -static --no-dynamic-linker -z max-page-size=4096 -s -T "$(X86_USER_LDSCRIPT)" -o "$@" "$<"
+
+$(X86_ROOTDIR)/init: $(X86_USER_INIT)
+	@mkdir -p "$(@D)"
+	cp "$<" "$@"
+
+$(X86_INITRAMFS): $(X86_ROOTDIR)/init $(ARCH_CONFIG)
+	@mkdir -p "$(X86_ROOTDIR)/dev"
+	cd "$(X86_ROOTDIR)" && printf '%s\n' dev init | $(CPIO_CREATE) > ../initramfs.cpio.tmp
+	mv "$(ARCH_BUILD_DIR)/initramfs.cpio.tmp" "$@"
+
+$(ARCH_BUILD_DIR)/init/images.o: init/images.S $(X86_INITRAMFS) $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) -DINITRAMFS='"$(X86_INITRAMFS)"' -MMD -MP -c "$<" -o "$@"
+
+$(X86_USER_TEST_ROOTDIR)/init: $(X86_USER_INIT)
+	@mkdir -p "$(@D)"
+	cp "$<" "$@"
+
+$(X86_USER_TEST_ROOTDIR)/test/input.txt: $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	printf 'minux v4.5 initramfs read ok\n' > "$@.tmp"
+	mv "$@.tmp" "$@"
+
+$(X86_USER_TEST_INITRAMFS): $(X86_USER_TEST_ROOTDIR)/init $(X86_USER_TEST_ROOTDIR)/test/input.txt $(ARCH_CONFIG)
+	@mkdir -p "$(X86_USER_TEST_ROOTDIR)/dev" "$(X86_USER_TEST_ROOTDIR)/test"
+	cd "$(X86_USER_TEST_ROOTDIR)" && printf '%s\n' dev test init test/input.txt | $(CPIO_CREATE) > ../initramfs.cpio.tmp
+	mv "$(ARCH_BUILD_DIR)/user-test/initramfs.cpio.tmp" "$@"
+
+$(ARCH_BUILD_DIR)/user-test/images.o: init/images.S $(X86_USER_TEST_INITRAMFS) $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) -DINITRAMFS='"$(X86_USER_TEST_INITRAMFS)"' -MMD -MP -c "$<" -o "$@"
+
 $(ARCH_BUILD_DIR)/fault-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_PAGE_FAULT_TEST
 $(ARCH_BUILD_DIR)/memory-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_MEMORY_TEST
 $(ARCH_BUILD_DIR)/timer-test/kernel.o: X86_TEST_CONFIG := CONFIG_X86_TIMER_TEST
@@ -141,7 +188,7 @@ $(X86_FAULT_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X
 $(X86_MEMORY_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_MEMORY_OBJECTS)
 $(X86_TIMER_TEST_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_TIMER_TEST_OBJECTS)
 $(X86_SCHED_TEST_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_SCHED_TEST_OBJECTS)
-$(X86_USER_TEST_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o,$(X86_OBJECTS)) $(X86_USER_TEST_OBJECTS)
+$(X86_USER_TEST_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/kernel.o $(ARCH_BUILD_DIR)/init/images.o,$(X86_OBJECTS)) $(X86_USER_TEST_OBJECTS)
 $(X86_KERNEL) $(X86_FAULT_KERNEL) $(X86_MEMORY_KERNEL) $(X86_TIMER_TEST_KERNEL) \
     $(X86_SCHED_TEST_KERNEL) $(X86_USER_TEST_KERNEL): $(ARCH_DIR)/kernel.ld
 	$(X86_LD) -pie --no-dynamic-linker -z max-page-size=4096 -T "$(ARCH_DIR)/kernel.ld" \
@@ -184,12 +231,14 @@ run run-fault-test run-memory-test run-timer-test run-sched-test run-user-test:
 
 clean:
 	rm -f -- $(foreach file,$(UEFI_OBJECTS) $(X86_OBJECTS) $(X86_OBJECTS:.o=.d) $(UEFI_LOADER) $(X86_KERNEL) \
-	    $(UEFI_IMAGE) $(UEFI_PROBE_OBJ) $(UEFI_PROBE) $(UEFI_PROBE_IMAGE) \
+	    $(X86_USER_INIT_OBJ) $(X86_USER_INIT_OBJ:.o=.d) $(X86_USER_INIT) $(X86_INITRAMFS) \
+	    $(X86_USER_TEST_INITRAMFS) $(UEFI_IMAGE) $(UEFI_PROBE_OBJ) $(UEFI_PROBE) $(UEFI_PROBE_IMAGE) \
 	    $(X86_FAULT_OBJECTS) $(X86_FAULT_OBJECTS:.o=.d) $(X86_FAULT_KERNEL) $(X86_FAULT_IMAGE) \
 	    $(X86_MEMORY_OBJECTS) $(X86_MEMORY_OBJECTS:.o=.d) $(X86_MEMORY_KERNEL) $(X86_MEMORY_IMAGE) \
 	    $(X86_TIMER_TEST_OBJECTS) $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_TIMER_TEST_KERNEL) $(X86_TIMER_TEST_IMAGE) \
-    $(X86_SCHED_TEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_KERNEL) $(X86_SCHED_TEST_IMAGE) \
-    $(X86_USER_TEST_OBJECTS) $(X86_USER_TEST_OBJECTS:.o=.d) $(X86_USER_TEST_KERNEL) $(X86_USER_TEST_IMAGE),"$(file)")
+	    $(X86_SCHED_TEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_KERNEL) $(X86_SCHED_TEST_IMAGE) \
+	    $(X86_USER_TEST_OBJECTS) $(X86_USER_TEST_OBJECTS:.o=.d) $(X86_USER_TEST_KERNEL) $(X86_USER_TEST_IMAGE),"$(file)")
+	rm -rf -- "$(X86_ROOTDIR)" "$(X86_USER_TEST_ROOTDIR)"
 
--include $(X86_OBJECTS:.o=.d) $(X86_FAULT_OBJECTS:.o=.d) $(X86_MEMORY_OBJECTS:.o=.d) \
+-include $(X86_OBJECTS:.o=.d) $(X86_USER_INIT_OBJ:.o=.d) $(X86_FAULT_OBJECTS:.o=.d) $(X86_MEMORY_OBJECTS:.o=.d) \
     $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_OBJECTS:.o=.d) $(X86_USER_TEST_OBJECTS:.o=.d)

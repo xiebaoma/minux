@@ -92,7 +92,7 @@ int elf_load(const struct file *file, struct mm_struct **result, uintptr_t *entr
 	size_t size = file->inode->size;
 	struct elf64_ehdr eh;
 	struct mm_struct *mm;
-	uintptr_t previous_end = PAGE_SIZE;
+	uintptr_t previous_end = arch_user_base();
 	bool executable_entry = false;
 	int err;
 

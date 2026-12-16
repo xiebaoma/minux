@@ -129,18 +129,21 @@ static void set_task_comm(struct task_struct *task, const char *path)
 	task->comm[sizeof(task->comm) - 1] = '\0';
 }
 
-int start_init_process(void)
+static int launch_user_process(const char *path, const char *const argv[],
+			       const char *const envp[], const char *stdin_path,
+			       bool as_init, int *pid_out)
 {
-	const char *const argv[] = { "/init", NULL }, *const envp[] = { NULL };
 	struct exec_image img;
 	struct task_struct *task;
 	struct fdtable files = {0};
-	int err = prepare_image(argv[0], argv, envp, &img);
+	int err = prepare_image(path, argv, envp, &img);
 
 	if (err)
 		return err;
 	for (int fd = 0; fd < 3; fd++) {
-		err = file_open("/dev/console", fd == 0 ? O_RDONLY : O_WRONLY, &files.slots[fd]);
+		const char *target = (fd == 0 && stdin_path) ? stdin_path : "/dev/console";
+
+		err = file_open(target, fd == 0 ? O_RDONLY : O_WRONLY, &files.slots[fd]);
 		if (err)
 			goto fail;
 	}
@@ -153,15 +156,36 @@ int start_init_process(void)
 		goto fail;
 	}
 	task->files = files;
-	set_task_comm(task, argv[0]);
-	tty_set_fg_pgrp(task->pgid);
-	pr_info("user task %d: start /init\n", task->pid);
+	set_task_comm(task, path);
+	if (as_init) {
+		tty_set_fg_pgrp(task->pgid);
+		pr_info("user task %d: start %s\n", task->pid, path);
+	}
+	if (pid_out)
+		*pid_out = task->pid;
 	arch_local_irq_restore(irq);
 	return 0;
 fail:
 	fdtable_release(&files);
 	mm_destroy(img.mm);
 	return err;
+}
+
+int start_user_process(const char *path, const char *const argv[], const char *const envp[],
+		       const char *stdin_path, int *pid_out)
+{
+	return launch_user_process(path, argv, envp, stdin_path, false, pid_out);
+}
+
+int start_init_process(void)
+{
+	/* 运行时填充指针，避免无重定位 PIE 内核在只读段产生地址重定位。 */
+	const char *argv[2], *envp[1];
+
+	argv[0] = "/init";
+	argv[1] = NULL;
+	envp[0] = NULL;
+	return launch_user_process(argv[0], argv, envp, "/dev/console", true, NULL);
 }
 
 long sys_execve(uintptr_t filename, uintptr_t argv, uintptr_t envp, struct pt_regs *regs)

@@ -11,11 +11,12 @@ static size_t copy_user(void *to, const void *from, size_t size, bool to_user)
 {
 	struct mm_struct *mm = task_current()->mm;
 	uintptr_t addr = (uintptr_t)(to_user ? to : from);
+	uintptr_t base = arch_user_base();
 	uintptr_t limit = arch_user_limit();
 	unsigned int access = to_user ? VM_WRITE : VM_READ;
 
 	/* 用减法检查整个区间，避免 addr + size 溢出。 */
-	if (!size || !mm || addr >= limit || size > limit - addr)
+	if (!size || !mm || addr < base || addr >= limit || size > limit - addr)
 		return size;
 
 	while (size) {
@@ -60,11 +61,12 @@ size_t copy_to_user(uintptr_t to, const void *from, size_t size)
 int copy_to_user_exact(uintptr_t to, const void *from, size_t size)
 {
 	struct mm_struct *mm = task_current()->mm;
+	uintptr_t base = arch_user_base();
 	uintptr_t limit = arch_user_limit();
 
 	if (!size)
 		return 0;
-	if (!mm || to >= limit || size > limit - to)
+	if (!mm || to < base || to >= limit || size > limit - to)
 		return -EFAULT;
 	/* 当前任务独占 mm，预先解决缺页和 COW 后，复制期间映射保持有效。 */
 	for (uintptr_t addr = to; addr < to + size; addr = (addr & ~(PAGE_SIZE - 1)) + PAGE_SIZE)
