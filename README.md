@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Minux is a small Unix-like operating system with a monolithic kernel. It began as a hands-on project to study operating system internals. As Minux grew from a bootable kernel into a system with its own user space, automated regression tests, subsystem design notes, and release checks became part of its development.
 
-The RISC-V port runs in QEMU with an interactive shell, its own libc, persistent ext2 storage, and IPv4 networking with UDP and ICMP Echo. The x86-64 port reaches an early kernel through UEFI in QEMU, with hardware validation still pending. [Roadmap](docs/ROADMAP.md)
+The RISC-V port runs in QEMU with an interactive shell, its own libc, persistent ext2 storage, and IPv4 networking with UDP and ICMP Echo. The x86-64 port boots through UEFI into the COM1 shell with an embedded RAM filesystem in QEMU. Hardware validation is pending. [Roadmap](docs/ROADMAP.md)
 
 ## Quick start
 
@@ -20,4 +20,4 @@ When `minux$` appears, the shell is ready. To exit QEMU, press `Ctrl+A`, then `x
 
 ## Acknowledgments
 
-Linux is a major influence on Minux's kernel design. On RISC-V, Minux implements a subset of the Linux system call ABI for its bundled user programs. Thank you to Linus Torvalds and the Linux kernel community for building and sharing a kernel that others can study. [Linux kernel source](https://github.com/torvalds/linux)
+Linux is a major influence on Minux's kernel design. Minux implements a subset of the Linux system call ABI on RISC-V and x86-64 for its bundled user programs. Thank you to Linus Torvalds and the Linux kernel community for building and sharing a kernel that others can study. [Linux kernel source](https://github.com/torvalds/linux)

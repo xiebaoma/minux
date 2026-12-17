@@ -36,7 +36,7 @@ mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run
 ```
 
-`all` 将 EFI 引导器和早期内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表和 UEFI 内存图。ACPI 探测通过时，`Minux: ACPI APIC ID=` 一行会显示 APIC ID、LAPIC 和 HPET 的物理地址，以及从 HPET 读出的计数周期。初始化 buddy、slab 和定时器后，内核挂载内置 initramfs、启动静态 C `EM_X86_64` `/init` 并经 `/dev/console` 输出到 COM1，回收后进入 idle 循环。按 Ctrl-A 再按 `x` 退出 QEMU。
+`all` 将 EFI 引导器和内核放到 64 MiB FAT32 镜像的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。`run` 将镜像作为只读虚拟 USB 挂到 QEMU `q35`，每次使用新复制的 OVMF 变量文件。内核经 COM1 报告四级页表和 UEFI 内存图。ACPI 探测通过时，`Minux: ACPI APIC ID=` 一行会显示 APIC ID、LAPIC 和 HPET 的物理地址，以及从 HPET 读出的计数周期。初始化内存、内置 initramfs、定时器和 COM1 接收中断后，静态 C `/init` 执行 `/bin/sh`，串口出现 `minux$ `。此时可以执行 `ls`、`echo ok | wc -l` 和文件重定向，`/tmp` 中的文件在本次启动期间保存在内存中。按 Ctrl-A 再按 `x` 退出 QEMU。
 
 默认从 `/opt/homebrew/share/qemu` 读取 `edk2-x86_64-code.fd` 和 `edk2-i386-vars.fd`。可用 `OVMF_DIR` 指定目录，或通过 `OVMF_CODE` 和 `OVMF_VARS` 指定成对的固件与变量模板。
 
@@ -45,7 +45,8 @@ make ARCH=x86_64 run
 1. 用 `make ARCH=x86_64 probe` 构建独立的 v4.1 探针。将 `build-x86_64/probe/BOOTX64.EFI` 复制到 FAT32 U 盘的 `EFI/BOOT/BOOTX64.EFI`，从工控机的一次性启动菜单选择该 U 盘的 UEFI 项。记录显示器上出现的 `Minux v4.1 UEFI probe` 和 BIOS 版本。 [v4.1 验收记录](BASELINE-v4.1.md)
 2. 在 Ubuntu 核对板载 COM1 的 I/O 地址和 IRQ，用 RS-232 接到 Mac 并验证 Ubuntu 能发出测试行。Minux 早期控制台使用 I/O `0x3f8`、115200 波特、8N1、无流控。
 3. 用 `build-x86_64/BOOTX64.EFI` 替换 U 盘的 `EFI/BOOT/BOOTX64.EFI`，把 `build-x86_64/minux.elf` 同时复制为 `EFI/BOOT/MINUX.ELF`。这些是放进 QEMU 镜像的同一对文件。当前 EFI 文件未签名，固件须允许加载才能启动。
-4. 打开 Mac 串口终端，再从 U 盘冷启动。保留显示器上的引导阶段和 Mac 收到的内核入口及内存图日志。验收结束后拔掉 U 盘并重启回 Ubuntu。
+4. 打开 Mac 串口终端，再从 U 盘冷启动。保留显示器上的引导阶段、Mac 收到的内核入口及内存图日志以及 COM1 中断路由。
+5. 运行 `ls /`、`echo ok | wc -l`、`echo minux > /tmp/note` 和 `cat /tmp/note`。启动 `cat | cat` 后输入一行文字，再按 Ctrl-C，核对两个进程的 SIGINT 日志和重新出现的 `minux$ `。执行 `echo recovered` 验证后续交互。验收结束后拔掉 U 盘并重启回 Ubuntu。
 
 验收 v4.2 时使用该版本固定的 EFI 和 ELF，并按验收基线核对 SHA-256。 [v4.2 验收基线](BASELINE-v4.2.md#启动文件)
 
@@ -82,7 +83,7 @@ make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qe
 
 ### 内核页表
 
-内核用 ELF `.bss` 中的 2 MiB 工作区建表，UEFI 引导器在交接时已映射这段内存。新页表保留内核装载地址、启动栈与交接数据、UEFI 内存图的恒等映射。物理内存线性映射从 `0xffff800000000000` 开始，覆盖 `memblock free` 区间和内核段别名。空闲 RAM 可读写且不可执行，使用对齐的 2 MiB 大页和边界处的 4 KiB 页。切换页表后，内核按需以 4 KiB 页只读映射 RSDP 和用到的 ACPI 表，再用不可缓存、可读写的 4 KiB 页映射 LAPIC 和 HPET。表页和设备页均不可执行。
+内核用 ELF `.bss` 中的 2 MiB 工作区建表，UEFI 引导器在交接时已映射这段内存。新页表保留内核装载地址、启动栈与交接数据、UEFI 内存图的恒等映射。物理内存线性映射从 `0xffff800000000000` 开始，覆盖 `memblock free` 区间和内核段别名。空闲 RAM 可读写且不可执行，使用对齐的 2 MiB 大页和边界处的 4 KiB 页。切换页表后，内核按需以 4 KiB 页只读映射 RSDP 和用到的 ACPI 表，再用不可缓存、可读写的 4 KiB 页映射 LAPIC、HPET 和 I/O APIC。表页和设备页均不可执行。
 
 | 内核段 | ELF 装载地址 | RAM 线性映射别名 |
 |---|---|---|
@@ -103,7 +104,7 @@ make ARCH=x86_64 run-memory-test X86_QEMU_MEMORY=5G
 
 内核切换页表后，buddy 先从 `memblock` 保留页描述符，再接管其余空闲页。自测复用 `memblock`、buddy 和 slab 套件，检查可用区间、页地址转换、各阶空闲块以及 `kmalloc/kfree` 的回收。默认 256 MiB 档通过耗尽并归还所有可用页验证拆分与合并。5 GiB 档从 buddy 取得 4 GiB 以上的块，写入并读回，再核对归还后的计数。自测期间本地中断保持关闭。
 
-用户页表共享内核映射，并各自拥有低半区最后一个 PML4 槽 `[0x00007f8000000000, 0x0000800000000000)`。自测在 Ring 0 切换两个根表，经同一虚拟地址读写不同的物理页。测试还检查有效页权限、解除映射后重映射、分配失败回滚，以及用户数据页和页表页的回收。
+用户页表共享内核映射，并各自拥有低半区最后一个 PML4 槽 `[0x00007f8000000000, 0x0000800000000000)`。自测在 Ring 0 切换两个根表，经同一虚拟地址读写不同的物理页。测试还检查有效页权限、解除映射后重映射、映射与 COW 复制失败回滚，以及用户数据页和页表页的回收。
 
 看到 `Minux: x86 memory selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。5 GiB 档还应打印 `Minux: buddy high RAM read/write phys=...`。
 
@@ -146,7 +147,16 @@ make ARCH=x86_64 run-user-test
 make ARCH=x86_64 run-user-test X86_QEMU_MEMORY=5G
 ```
 
-自测镜像位于 `build-x86_64/user-test/boot-fat32.img`。内核直接启动两个汇编探针，检查它们靠 LAPIC tick 轮转，并在各自的内核栈上保存与恢复现场；随后检查匿名读写缺页重试、用户页与内核页的访问权限、异常退出信号和资源回收；接着通过 `syscall` 验证未知调用返回 `-ENOSYS` 且保留寄存器与标志、`exit(60)` 传递退出码（含 `42`）、返回地址越界拦截以及资源回收；最后挂载内置 initramfs，启动静态 C `/init` 与 `/test/c-probe`，核对最小 libc 的 `crt0`/`_exit`、`argc`/`argv`/`envp`/`environ`、16 字节栈对齐、`main` 返回值（`0` 与 `42`）、`ENOSYS`/`EBADF`/`EFAULT` 坏指针错误、跨页短读与跨页短写、用户直接访问未映射页/写只读 `.rodata`/执行 NX `.bss`/触发 x87 与 SSE 异常后的故障回收与后续正常输出，以及反复运行和卸载 VFS 后的页帧与 slab 零泄漏回收。看到 `Minux: x86 user-mode selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。 [x86-64 用户态异常入口](TRAP.md#x86-64-ring-3-与异常返回)
+自测镜像位于 `build-x86_64/user-test/boot-fat32.img`。内核先验证 Ring 3 抢占、用户缺页与权限、异常退出、系统调用寄存器保存、未知调用及返回地址越界。随后启动自测专用的静态 C `/init` 与 `/test/c-probe`，检查初始栈、libc I/O、错误指针、跨页短读写及浮点异常隔离。v4.6 增加 `stat`、`sigaction`、`fork`、匿名映射、COW、进程组、信号、管道、定时等待、多路复用和 libc 的用户态回归，并在卸载私有测试 ramfs 后核对页帧及 slab 活跃对象计数。看到 `Minux: x86 user-mode selftest passed` 后，按 Ctrl-A 再按 `x` 退出 QEMU。 [x86-64 用户态异常入口](TRAP.md#x86-64-ring-3-与异常返回)
+
+### x86-64 QEMU 全量回归
+
+```sh
+make ARCH=x86_64 test
+make ARCH=x86_64 test X86_QEMU_MEMORY=5G
+```
+
+该目标依次冷启动正式镜像和五个独立自测镜像，全程使用 COM1 收发自动验证。正式镜像覆盖回显、退格、阻塞读、多级管道、重定向、目录与文件工具、Ctrl-C 后终端回收、`/proc` 命令以及回环 ICMP。原始串口日志保存在 `build-x86_64/test-logs/256M/` 和 `build-x86_64/test-logs/5G/`。 [v4.6 验收基线](BASELINE-v4.6.md)
 
 ## macOS / Linux 构建与启动
 

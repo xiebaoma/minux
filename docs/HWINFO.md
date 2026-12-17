@@ -26,7 +26,7 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 | 平台设备 | `boot_hwinfo.devices[]`、`hwinfo_find_device()` | `platform_device` / `fwnode` |
 | PCIe 主桥配置空间 | `boot_hwinfo.pci_hosts[]`（ECAM / Legacy） | ACPI `MCFG` / `pci-host-ecam-generic` |
 
-**不放入 `boot_hwinfo` 的部分**：中断控制器与时钟硬件的架构私有细节（如 RISC-V PLIC 的 `s_context`/`ndev`、`timebase-frequency`，以及未来 x86-64 ACPI `MADT` 中的 LAPIC/IOAPIC 地址与中断覆盖项）。这些细节保留在 `arch/*` 私有结构中，仅通过行为接口（如 [timer.h](../include/minux/timer.h) 与 [irq.h](../include/minux/irq.h)）向通用内核暴露能力。
+**不放入 `boot_hwinfo` 的部分**：中断控制器与时钟硬件的架构私有细节（如 RISC-V PLIC 的 `s_context`/`ndev`、`timebase-frequency`，以及 x86-64 ACPI `MADT` 中的 LAPIC/I/O APIC 地址与中断覆盖项）。这些细节保留在 `arch/*` 私有结构中，通过行为接口（如 [timer.h](../include/minux/timer.h) 与 [irq.h](../include/minux/irq.h)）向通用内核暴露能力。
 
 ## FDT 与 UEFI/ACPI 的字段映射
 
@@ -38,13 +38,13 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 | `kernel` / `firmware_blob` | 内核镜像物理区间 / DTB 物理区间 | ELF 加载区间 / 已校验的 ACPI RSDP 物理区间 |
 | `initramfs` | `/chosen/linux,initrd-start..end`（可选） | 内置 initramfs 随内核镜像加载，外部 initramfs 未设置 |
 | `cpus[]` / `boot_cpu` | `/cpus/cpu@*`（`hw_id` 为 `hartid`） | 目前登记启动 CPU 的 Local APIC ID |
-| `console` | `/soc/serial@10000000`（`ns16550a`，MMIO，IRQ 10） | COM1（`ns16550`，PIO `0x3f8`，轮询输出） |
+| `console` | `/soc/serial@10000000`（`ns16550a`，MMIO，IRQ 10） | COM1（`ns16550`，PIO `0x3f8`，轮询输出、I/O APIC 中断输入，IRQ 资源记录实际 GSI） |
 | `devices[]` | UART、8 个 `virtio-mmio` 槽、`goldfish-rtc` | COM1 |
 | `pci_hosts[]` | `/soc/pci@30000000`（ECAM `seg=0`, `bus 0..255`） | PCIe 枚举阶段接入 ACPI `MCFG` 等配置空间信息 |
 
 ## 早期 MMIO 映射策略
 
-每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口留待后续按需映射（`ioremap`）阶段使用。x86-64 在建立内核页表后由 ACPI 解析代码按需映射 LAPIC 与 HPET，COM1 通过 PIO 访问。
+每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口留待后续按需映射（`ioremap`）阶段使用。x86-64 在建立内核页表后由 ACPI 解析代码按需映射 LAPIC、HPET 和 I/O APIC 控制器，COM1 通过 PIO 访问。
 
 ## 验证
 

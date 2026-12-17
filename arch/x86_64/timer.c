@@ -63,6 +63,11 @@ static void lapic_write(unsigned int offset, uint32_t value)
     lapic[offset / sizeof(*lapic)] = value;
 }
 
+void x86_lapic_eoi(void)
+{
+    lapic_write(LAPIC_EOI, 0);
+}
+
 static void start_hpet(void)
 {
     unsigned int count = x86_hpet_timer_count(hpet[0]);
@@ -211,7 +216,7 @@ void x86_timer_interrupt(void)
     }
     timer_set_wakeup(expire_timed_waits(now));
     /* Acknowledge the interrupt before possibly suspending its stack frame. */
-    lapic_write(LAPIC_EOI, 0);
+    x86_lapic_eoi();
     if (reschedule)
         schedule();
 }

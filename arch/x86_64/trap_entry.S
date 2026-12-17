@@ -89,6 +89,15 @@ x86_timer_irq_entry:
     jmp .Ltrap_common
 .size x86_timer_irq_entry, . - x86_timer_irq_entry
 
+.globl x86_com1_irq_entry
+.hidden x86_com1_irq_entry
+.type x86_com1_irq_entry,@function
+x86_com1_irq_entry:
+    pushq $0
+    pushq $X86_VECTOR_COM1
+    jmp .Ltrap_common
+.size x86_com1_irq_entry, . - x86_com1_irq_entry
+
 .macro save_gprs
     pushq %rax
     pushq %rbx

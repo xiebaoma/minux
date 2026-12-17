@@ -13,7 +13,7 @@ _start:
     movq    %rdx, environ(%rip)
     call    main
     movl    %eax, %edi
-    call    _exit
+    call    exit
     ud2
     .size _start, . - _start
 

@@ -34,6 +34,9 @@ typedef void (*minux_sighandler_t)(int);
 struct minux_sigaction {
 	minux_sighandler_t sa_handler;
 	unsigned long sa_flags;
+#ifdef __x86_64__
+	void (*sa_restorer)(void);
+#endif
 	minux_sigset_t sa_mask;
 };
 #endif

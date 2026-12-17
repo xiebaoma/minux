@@ -33,6 +33,7 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("--target=x86_64-unknown-none-elf", build)
         self.assertIn("build-x86_64/minux.elf", build)
         self.assertIn("build-x86_64/user/init.elf", build)
+        self.assertIn("build-x86_64/rootfs/bin/sh", build)
         self.assertIn("build-x86_64/initramfs.cpio", build)
         self.assertIn("mm/buddy.c", build)
         self.assertIn("mm/slab.c", build)
@@ -42,6 +43,7 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("::/EFI/BOOT/MINUX.ELF", build)
         self.assertNotIn("-DCONFIG_SELFTEST", build)
         self.assertNotIn("CONFIG_X86_USER_TEST", build)
+        self.assertNotIn("user_init_probe.c", build)
         self.assertNotIn("arch/riscv/", build)
         self.assertNotIn("disk.ext2", build)
 
@@ -99,6 +101,8 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("CONFIG_X86_USER_TEST", user)
         self.assertIn("arch/x86_64/tests/user_mode.c", user)
         self.assertIn("arch/x86_64/tests/user_c_probe.c", user)
+        self.assertIn("arch/x86_64/tests/user_init_probe.c", user)
+        self.assertIn("build-x86_64/user-test/rootfs/test/mmap", user)
         self.assertIn("build-x86_64/user-test/c_probe.elf", user)
         self.assertIn("build-x86_64/user-test/initramfs.cpio", user)
         self.assertIn("build-x86_64/user-test/minux.elf", user)
@@ -107,6 +111,13 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertNotIn("CONFIG_X86_PAGE_FAULT_TEST", user)
         self.assertNotIn('"build-x86_64/minux.elf"', user)
         self.assertNotIn('"build-x86_64/boot-fat32.img"', user)
+
+    def test_x86_64_qemu_regression_builds_both_kinds_of_images(self):
+        test = plan("ARCH=x86_64", goal="test").stdout
+        self.assertIn("tests/test_qemu_x86.py", test)
+        self.assertIn("build-x86_64/boot-fat32.img", test)
+        for suite in ("fault-test", "memory-test", "timer-test", "sched-test", "user-test"):
+            self.assertIn(f"build-x86_64/{suite}/boot-fat32.img", test)
 
     def test_arch_suites_and_probes_only_join_selftest_kernel(self):
         release = plan("ARCH=riscv").stdout

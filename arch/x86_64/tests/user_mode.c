@@ -1,5 +1,6 @@
 #include <asm/unistd.h>
 #include <minux/buddy.h>
+#include <minux/console.h>
 #include <minux/elf.h>
 #include <minux/errno.h>
 #include <minux/fs.h>
@@ -311,11 +312,11 @@ static void run_syscall_case(struct exit_record *record, u64 request_nr, u64 exi
           "reaping after exit(60) reclaimed PID, kernel stack, address space and task descriptor");
 }
 
-static void test_noncanonical_syscall_return(struct exit_record *record, u64 kernel_cr3)
+static void test_noncanonical_syscall_return(struct exit_record *record, u64 kernel_cr3, u32 nr)
 {
-    /* Place `movl $999, %eax; syscall` at the top edge so RCX becomes X86_USER_LIMIT. */
-    static const u8 edge_code[] = {
-        0xb8, 0xe7, 0x03, 0x00, 0x00, /* movl $999, %eax */
+    /* Place the syscall at the top edge so RCX becomes X86_USER_LIMIT. */
+    u8 edge_code[] = {
+        0xb8, 0x00, 0x00, 0x00, 0x00, /* movl $nr, %eax */
         0x0f, 0x05,                   /* syscall */
     };
     const uintptr_t page_va = X86_USER_LIMIT - PAGE_SIZE;
@@ -329,6 +330,7 @@ static void test_noncanonical_syscall_return(struct exit_record *record, u64 ker
     struct page *code = mm_populate_page(mm, page_va);
 
     check(code != NULL, "populate the top canonical user page");
+    memcpy(edge_code + 1, &nr, sizeof(nr));
     memcpy((char *)page_address(code) + PAGE_SIZE - sizeof(edge_code), edge_code, sizeof(edge_code));
 
     struct task_struct *task = task_create_user(mm, X86_USER_LIMIT - sizeof(edge_code), USER_GAP);
@@ -352,6 +354,25 @@ static void test_noncanonical_syscall_return(struct exit_record *record, u64 ker
           "boundary syscall fault reclaimed PID, stack, address space and descriptor");
 }
 
+static void test_noncanonical_user_stack(struct exit_record *record, u64 kernel_cr3)
+{
+    u64 free_before = buddy_free_pages();
+    size_t slab_before = slab_allocated_objects();
+    struct user_probe probe = start_probe(x86_user_syscall_probe, 0, X86_USER_LIMIT, 0);
+    unsigned long start = timer_ticks();
+
+    probe.data->request = __NR_fork;
+    *record = (struct exit_record){ .expected_pid = probe.pid };
+    while (task_has_user_tasks() && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+    put_page(probe.data_page);
+    check(record->matches == 1 && !record->unexpected && WIFSIGNALED(record->status) &&
+          WTERMSIG(record->status) == SIGSEGV, "non-canonical user RSP is rejected before fork or IRET");
+    check(!task_has_user_tasks() && x86_read_cr3() == kernel_cr3 &&
+          buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+          "invalid fork return frame left no child or page references");
+}
+
 static void observe_syscalls(void *arg)
 {
     u64 kernel_cr3 = *(const u64 *)arg;
@@ -361,7 +382,7 @@ static void observe_syscalls(void *arg)
     task_set_user_exit_observer(record_user_exit, &record);
 
     run_syscall_case(&record, 999, 42, 42, false, kernel_cr3);
-    run_syscall_case(&record, 39, 0, 0, false, kernel_cr3);
+    run_syscall_case(&record, 186, 0, 0, false, kernel_cr3); /* gettid is outside the supported ABI. */
     run_syscall_case(&record, (UINT64_C(1) << 32) | __NR_exit, 0x12a, 42, false, kernel_cr3);
     run_syscall_case(&record, UINT64_MAX, UINT64_MAX, 255, false, kernel_cr3);
     run_syscall_case(&record, __NR_exit, 42, 42, false, kernel_cr3);
@@ -379,7 +400,9 @@ static void observe_syscalls(void *arg)
     check(task_destroy(survivor.task), "reclaim the syscall test's surviving probe");
     put_page(survivor.data_page);
 
-    test_noncanonical_syscall_return(&record, kernel_cr3);
+    test_noncanonical_syscall_return(&record, kernel_cr3, 999);
+    test_noncanonical_syscall_return(&record, kernel_cr3, __NR_fork);
+    test_noncanonical_user_stack(&record, kernel_cr3);
 
     task_set_user_exit_observer(NULL, NULL);
     arch_local_irq_restore(flags);
@@ -540,6 +563,51 @@ static void observe_elf_io(void *arg)
     pr_info("[       OK ] x86 initramfs C ELF, libc I/O and fault isolation\n");
 }
 
+static void test_shell_abi(void)
+{
+    static const char paths[][24] = {
+        "/test/c-probe", "/test/mmap", "/test/signals", "/test/time", "/test/poll", "/test/libc",
+    };
+    struct path saved_root = vfs_root;
+    u64 free_before = buddy_free_pages();
+    size_t objects_before = slab_allocated_objects();
+    struct exit_record record = {0};
+
+    /* Use a separate ramfs for writable probes and reclaim all cached paths afterwards. */
+    check(rootfs_init(NULL) == 0, "mount a private initramfs for the shell ABI tests");
+    task_set_user_exit_observer(record_user_exit, &record);
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        const char *argv[3], *envp[1];
+        const char *stdin_path = i == 0 ? "/test/input.txt" : "/dev/console";
+        int pid = 0;
+
+        argv[0] = paths[i];
+        argv[1] = i == 0 ? "shell-abi" : NULL;
+        argv[2] = NULL;
+        envp[0] = NULL;
+        check(start_user_process(paths[i], argv, envp, stdin_path, &pid) == 0,
+              "start the shell ABI probe");
+        record = (struct exit_record){ .expected_pid = pid };
+        unsigned long start = timer_ticks();
+
+        while (task_has_user_tasks() && timer_ticks() - start < 100)
+            task_idle_once();
+        if (record.status || !record.matches || task_has_user_tasks())
+            pr_err("x86 ABI probe %s exit=0x%x matches=%u\n", paths[i], record.status, record.matches);
+        check(record.matches == 1 && record.status == 0 && !task_has_user_tasks(),
+              "shell ABI probe passed and all of its processes exited");
+        pr_info("[       OK ] x86 ABI %s\n", paths[i]);
+    }
+    task_set_user_exit_observer(NULL, NULL);
+    tty_set_fg_pgrp(0);
+    struct vfsmount *private_mnt = vfs_root.mnt;
+
+    vfs_set_root(&saved_root);
+    vfs_umount_tree(private_mnt);
+    check(buddy_free_pages() == free_before && slab_allocated_objects() == objects_before,
+          "shell ABI tests reclaimed all process and private filesystem allocations");
+}
+
 void x86_run_user_tests(void)
 {
     unsigned long flags = arch_local_irq_save();
@@ -579,6 +647,7 @@ void x86_run_user_tests(void)
     check(!task_has_user_tasks() && x86_read_cr3() == test.kernel_cr3 &&
           free_after == free_before && slab_allocated_objects() == objects_before,
           "all task stacks, page tables, data pages and task descriptors were returned");
+    test_shell_abi();
     arch_local_irq_restore(flags);
     pr_info("Minux: x86 user-mode selftest passed checks=%u free_pages=%llu->%llu\n",
             checks, free_before, free_after);

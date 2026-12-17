@@ -4,6 +4,8 @@
 #include <minux/stddef.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
+#include "paging.h"
+#include "serial.h"
 #include "timer.h"
 #include "trap.h"
 
@@ -81,6 +83,7 @@ _Alignas(16) struct x86_tss x86_tss __attribute__((visibility("hidden")));
 extern const int32_t x86_exception_offsets[X86_EXCEPTION_COUNT];
 void x86_load_gdt(const struct x86_descriptor_pointer *gdtr);
 void x86_timer_irq_entry(void) __attribute__((visibility("hidden")));
+void x86_com1_irq_entry(void) __attribute__((visibility("hidden")));
 void x86_spurious_irq_entry(void) __attribute__((visibility("hidden")));
 
 static void set_interrupt_gate(unsigned int vector, uintptr_t handler)
@@ -118,6 +121,7 @@ void x86_trap_init(void)
         set_interrupt_gate(vector, handler);
     }
     set_interrupt_gate(X86_VECTOR_LAPIC_TIMER, (uintptr_t)x86_timer_irq_entry);
+    set_interrupt_gate(X86_VECTOR_COM1, (uintptr_t)x86_com1_irq_entry);
     set_interrupt_gate(X86_VECTOR_LAPIC_SPURIOUS, (uintptr_t)x86_spurious_irq_entry);
 
     x86_load_gdt(&gdtr);
@@ -147,6 +151,29 @@ struct arch_thread_context *arch_init_user_thread(void *stack_top, void (*start)
 
     arch_setup_user_regs(regs, user_pc, user_sp);
     return arch_init_thread(regs, start);
+}
+
+struct arch_thread_context *arch_init_fork_thread(void *stack_top, void (*start)(void),
+                                                 const struct pt_regs *parent)
+{
+    struct pt_regs *regs = (struct pt_regs *)((char *)stack_top - sizeof(*regs));
+
+    *regs = *parent;
+    regs->rax = 0;
+    return arch_init_thread(regs, start);
+}
+
+void x86_validate_user_return(const struct pt_regs *regs)
+{
+    /* IRET also requires a canonical RSP, even if the user never accesses it. */
+    bool canonical_rsp = regs->rsp < X86_USER_LIMIT ||
+                         regs->rsp >= X86_DIRECT_MAP_BASE;
+
+    if (regs->rip < X86_USER_BASE || regs->rip >= X86_USER_LIMIT || !canonical_rsp) {
+        pr_warn("user task %d: invalid return RIP=0x%llx RSP=0x%llx\n",
+                task_current()->pid, (u64)regs->rip, (u64)regs->rsp);
+        task_exit_current(SIGSEGV);
+    }
 }
 
 static unsigned int fault_access(uint64_t error)
@@ -184,7 +211,11 @@ void x86_trap_handler(const struct pt_regs *regs)
 
     if (vector == X86_VECTOR_LAPIC_TIMER) {
         x86_timer_interrupt();
-        return;
+        goto out;
+    }
+    if (vector == X86_VECTOR_COM1) {
+        x86_com1_interrupt();
+        goto out;
     }
     if (vector == X86_VECTOR_PAGE_FAULT)
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
@@ -197,10 +228,11 @@ void x86_trap_handler(const struct pt_regs *regs)
 
     BUG_ON(!task || !task->mm);
     if (vector == X86_VECTOR_PAGE_FAULT) {
-        /* Retry only a non-present user fault that the VMA permits. */
-        if ((regs->error_code & (PF_PRESENT | PF_USER | PF_RESERVED)) == PF_USER &&
+        /* A present write fault may also be a COW page. */
+        if ((regs->error_code & (PF_USER | PF_RESERVED)) == PF_USER &&
+            (!(regs->error_code & PF_PRESENT) || (regs->error_code & PF_WRITE)) &&
             mm_handle_user_fault(task->mm, cr2, fault_access(regs->error_code)))
-            return;
+            goto out;
         pr_warn("user task %d: x86 page fault error=0x%llx RIP=0x%llx CR2=0x%llx\n",
                 task->pid, (u64)regs->error_code, (u64)regs->rip, (u64)cr2);
     } else {
@@ -208,4 +240,10 @@ void x86_trap_handler(const struct pt_regs *regs)
                 task->pid, (u64)vector, (u64)regs->error_code, (u64)regs->rip);
     }
     task_exit_current(exception_signal(vector));
+
+out:
+    if ((regs->cs & CS_RPL_MASK) == CS_RPL_MASK) {
+        x86_validate_user_return(regs);
+        signal_deliver_pending();
+    }
 }

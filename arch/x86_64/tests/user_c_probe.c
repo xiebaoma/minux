@@ -1,8 +1,14 @@
+#include <asm/unistd.h>
 #include <errno.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include "syscall_internal.h"
 
 #define PAGE_BYTES 4096UL
 #define UNMAPPED_LOW UINT64_C(0x00007f8000000000)
@@ -68,9 +74,9 @@ static int run_ok_probe(int argc, char **argv, char **envp, uintptr_t tail_base,
         return 5;
     data_marker ^= UINT64_C(0xff);
 
-    /* Unimplemented syscall wrapper must propagate -ENOSYS into errno. */
+    /* An invalid descriptor must propagate -EBADF into errno. */
     errno = 0;
-    if (close(STDIN_FILENO) != -1 || errno != ENOSYS)
+    if (close(9) != -1 || errno != EBADF)
         return 6;
 
     /* Invalid fd and wrong access mode checks. */
@@ -155,6 +161,61 @@ static int run_ok_probe(int argc, char **argv, char **envp, uintptr_t tail_base,
     return 42;
 }
 
+static int run_shell_abi_probe(void)
+{
+    struct {
+        struct stat st;
+        uint64_t canary;
+    } file = { .canary = UINT64_C(0x123456789abcdef0) };
+    struct stat named;
+    struct {
+        struct sigaction act;
+        uint64_t canary;
+    } action = { .canary = UINT64_C(0x123456789abcdef0) };
+
+    if (fstat(STDIN_FILENO, &file.st) != 0 || !S_ISREG(file.st.st_mode) ||
+        file.st.st_nlink != 1 || file.st.st_blksize != PAGE_BYTES ||
+        file.st.st_size != sizeof(expected_input) - 1 ||
+        file.canary != UINT64_C(0x123456789abcdef0))
+        return 1;
+    if (stat("/test/input.txt", &named) != 0 || named.st_ino != file.st.st_ino ||
+        named.st_dev != file.st.st_dev || !S_ISREG(named.st_mode))
+        return 2;
+    if (sigaction(SIGINT, NULL, &action.act) != 0 || action.act.sa_handler != SIG_DFL ||
+        action.act.sa_flags || action.act.sa_restorer || action.act.sa_mask ||
+        action.canary != UINT64_C(0x123456789abcdef0))
+        return 3;
+    if (signal(SIGINT, SIG_IGN) != SIG_DFL || signal(SIGINT, SIG_DFL) != SIG_IGN)
+        return 4;
+
+    if (mmap(NULL, PAGE_BYTES, PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != MAP_FAILED ||
+        errno != EINVAL)
+        return 9;
+
+    /* A kernel read into a shared data page must resolve COW just like a user store. */
+    char *shared = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int fds[2], status;
+
+    if (shared == MAP_FAILED || pipe(fds) != 0)
+        return 5;
+    shared[0] = 'A';
+    long child = __syscall0(__NR_fork);
+
+    if (child < 0)
+        return 6;
+    if (!child) {
+        if (close(fds[1]) || read(fds[0], shared, 1) != 1 || shared[0] != 'B')
+            _exit(7);
+        _exit(37);
+    }
+    if (close(fds[0]) || write(fds[1], "B", 1) != 1 || close(fds[1]) ||
+        waitpid((pid_t)child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 37 || shared[0] != 'A' || munmap(shared, PAGE_BYTES))
+        return 8;
+    return 0;
+}
+
 int main(int argc, char **argv, char **envp)
 {
     uintptr_t tail_base = (uintptr_t)tail_pages;
@@ -164,6 +225,8 @@ int main(int argc, char **argv, char **envp)
         return 90;
     if (strcmp(argv[1], "ok") == 0)
         return run_ok_probe(argc, argv, envp, tail_base, tail_end);
+    if (strcmp(argv[1], "shell-abi") == 0)
+        return run_shell_abi_probe();
     if (strcmp(argv[1], "fault-unmapped") == 0) {
         volatile unsigned char byte = *(const volatile unsigned char *)tail_end;
 

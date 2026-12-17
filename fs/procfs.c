@@ -30,7 +30,7 @@ struct proc_pid_inode {
 };
 
 /* rootfs 自测可同时保有多个挂载，进程回收时使所有缓存失效。 */
-static LIST_HEAD(proc_mounts);
+static struct list_head proc_mounts;
 
 static u64 pid_ino(int pid)
 {
@@ -248,6 +248,8 @@ int procfs_mount(const struct path *root)
 		.ino = PROC_UPTIME_INO, .mode = S_IFREG | 0444, .nlink = 1, .snapshot = proc_snapshot,
 	};
 	irq = arch_local_irq_save();
+	if (!proc_mounts.next)
+		INIT_LIST_HEAD(&proc_mounts);
 	err = vfs_mount(&mountpoint, &fs->root, procfs_destroy);
 	if (err)
 		kfree(fs);
@@ -264,7 +266,9 @@ void procfs_forget_pid(int pid)
 	char name[PID_NAME_SIZE];
 	size_t len = snprintf(name, sizeof(name), "%d", pid);
 
-	list_for_each_entry(fs, &proc_mounts, list)
-		vfs_invalidate_child(&fs->mountpoint, name, len);
+	if (proc_mounts.next) {
+		list_for_each_entry(fs, &proc_mounts, list)
+			vfs_invalidate_child(&fs->mountpoint, name, len);
+	}
 	arch_local_irq_restore(irq);
 }

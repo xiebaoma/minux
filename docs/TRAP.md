@@ -16,17 +16,25 @@ v0.6 第一步支持从 U 模式进入 trap。内核执行时 `sscratch` 为零�
 
 ## x86-64 Ring 3 与异常返回
 
-内核通过 `iretq` 从预建的寄存器现场进入 Ring 3。来自 Ring 3 的 LAPIC 中断或 CPU 异常使用 `TSS.RSP0` 指向的任务内核栈。硬件保存 `RIP`、`CS`、`RFLAGS`、`RSP` 和 `SS`，入口汇编再保存通用寄存器、向量与错误码。时钟 IRQ 发出 EOI 后可以切换任务，从中断返回时恢复原任务的现场。 [Intel 64 位中断栈帧](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3355)
+内核通过 `iretq` 从预建的寄存器现场进入 Ring 3。来自 Ring 3 的定时器、COM1 中断或 CPU 异常使用 `TSS.RSP0` 指向的任务内核栈。硬件保存 `RIP`、`CS`、`RFLAGS`、`RSP` 和 `SS`，入口汇编再保存通用寄存器、向量与错误码。时钟 IRQ 发出 EOI 后可以切换任务，从中断返回时恢复原任务的现场。 [Intel 64 位中断栈帧](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3355)
 
-异常按保存的 `CS` 判断来源。用户访问尚未分配的匿名页时，内核用缺页错误码区分读、写、取指，并交给 `mm_handle_user_fault()`。补页成功后保留 `RIP` 重试。非法用户访问记录异常现场并结束当前任务。内核异常保留串口诊断与停机路径。当前任务保存整数寄存器，`CR0.TS` 将探针的浮点或 SIMD 使用交给设备不可用异常。 [Ring 3 自测](BUILD.md#x86-64-ring-3-自测)
+异常按保存的 `CS` 判断来源。用户访问尚未分配的匿名页或写入已标记 COW 的只读页时，内核用缺页错误码区分读、写、取指，并交给 `mm_handle_user_fault()`。补页或 COW 成功后保留 `RIP` 重试。非法用户访问记录异常现场并结束当前任务。内核异常保留串口诊断与停机路径。系统调用、定时器中断、COM1 中断和已修复的用户缺页返回 Ring 3 前调用 `signal_deliver_pending()`。当前任务保存整数寄存器，`CR0.TS` 将浮点或 SIMD 使用交给设备不可用异常。 [Ring 3 自测](BUILD.md#x86-64-ring-3-自测)
 
 ### x86-64 `syscall` 入口
 
 `x86_syscall_init()` 检查 `CPUID.80000001H:EDX.SYSCALL`，按现有 GDT 布局配置 `IA32_STAR`、`IA32_LSTAR` 与 `IA32_FMASK`，并置位 `IA32_EFER.SCE`。进入 `x86_syscall_entry` 时硬件保持 `RSP` 指向用户栈，由 `IA32_FMASK` 关闭 `IF`、`TF`、`DF` 与 `NT` 等标志；入口汇编用单核暂存槽保存用户 `RSP`，切到 `TSS.RSP0` 指向的任务内核栈，将 `RCX`（返回 `RIP`）、`R11`（保存的 `RFLAGS`）和全部通用寄存器组织成统一的 `pt_regs` 再进入 C 分发，首版统一经 `iretq` 返回用户态。
 
-系统调用遵循 Linux x86-64 ABI：`RAX` 传调用号，`RDI`、`RSI`、`RDX`、`R10`、`R8`、`R9` 依次传参，`RAX` 返回结果；除 `RCX`、`R11` 与 `RAX` 外其余通用寄存器保持不变。当前已接通 `read`（0）、`write`（1）、`exit`（60）与未知调用返回 `-ENOSYS`，并在返回前检查返回地址位于用户规范区间内，避免 `iretq` 在内核态触发 `#GP`。`read`/`write` 经 `fdtable`、`mm/uaccess.c` 与 VFS/控制台流工作，`exit(60)` 复用通用 `sys_exit()` 与 `task_exit_current()`，切走后由接手任务释放打开文件表、工作目录引用、地址空间、内核栈、PID 和任务描述符。
+系统调用遵循 Linux x86-64 ABI，`RAX` 传调用号，`RDI`、`RSI`、`RDX`、`R10`、`R8`、`R9` 依次传参，`RAX` 返回结果。除 `RCX`、`R11` 与 `RAX` 外其余通用寄存器保持不变。v4.6 接通下文 RV64 表所列的通用系统调用，并额外接通 `fork`（57）。具体编号见 [asm/unistd.h](../arch/x86_64/include/asm/unistd.h)。未知调用返回 `-ENOSYS`，分发前及用户异常、中断返回时检查 `RIP` 位于用户区间，`RSP` 为规范地址，防止无效返回现场被子进程继承或触发内核态异常。执行型匿名映射需要同时指定 `PROT_READ`。
 
-x86-64 用户态最小 libc 提供 `user/libc/arch/x86_64/crt0.S`（按 System V AMD64 ABI 保持 `call main` 前 16 字节栈对齐、设置 `environ` 并将 `main` 返回值交给 `_exit`）和 `syscalls.S`（将 C 7 参数 `__syscall6` 转为 Linux x86-64 `syscall` 约定）。首版用户 C 程序采用 `-mgeneral-regs-only` 整数寄存器编译，浮点（x87）与 SIMD（SSE）指令经 `CR0.TS` 作为设备不可用异常终止对应用户任务。
+x86-64 的 `stat` 使用 144 字节布局，`st_nlink` 和 `st_blksize` 为 64 位，`st_mode` 位于偏移 24。原始 `rt_sigaction` 的结构为 32 字节，包含 `sa_restorer`，目前支持默认和忽略两种信号处理方式，flags 为零，掩码为 8 字节。内核和 libc 通过编译期断言核对结构大小及字段偏移。
+
+x86-64 用户态 libc 提供 `user/libc/arch/x86_64/crt0.S`，按 System V AMD64 ABI 保持 `call main` 前 16 字节栈对齐、设置 `environ` 并将 `main` 返回值交给 `exit`，刷新缓冲流后调用 `_exit`。`syscalls.S` 将 C 7 参数 `__syscall6` 转为 Linux x86-64 `syscall` 约定。用户 C 程序采用 `-mgeneral-regs-only` 整数寄存器编译，浮点（x87）与 SIMD（SSE）指令经 `CR0.TS` 作为设备不可用异常终止对应用户任务。
+
+### x86-64 I/O APIC 与 COM1 接收
+
+COM1 使用 PC 的 PIO 地址 `0x3f8` 和 ISA IRQ 4，以 115200 波特、8N1 初始化。内核从 ACPI MADT 读取 I/O APIC 寄存器地址、GSI 基址和 COM1 的中断源覆盖项，确定触发方式、极性与对应的重定向表项。先屏蔽固件留下的 I/O APIC 路由，完成 TTY、LAPIC 和 IDT 初始化后，将对应表项指向启动 CPU 的向量 `0x24`，再开启 UART 接收中断。
+
+`x86_com1_interrupt()` 在关中断时读空接收 FIFO，逐字节调用通用 `tty_receive_char()`，最后向 LAPIC 写 EOI。TTY 完成回显、行编辑、阻塞读唤醒和向前台进程组发送 SIGINT。QEMU q35 实测 IRQ 4 对应 GSI 4、I/O APIC pin 4，目标机器的 COM1 资源和实机路由待核对。 [v4.6 验收基线](BASELINE-v4.6.md)
 
 ## 系统调用与用户异常
 

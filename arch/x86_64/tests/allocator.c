@@ -146,6 +146,24 @@ static void test_high_ram(void)
           "buddy: high RAM probe restores every free-block count");
 }
 
+static struct held_block *hold_pages_except(u64 keep)
+{
+    struct held_block *held = NULL;
+    u64 remaining = buddy_free_pages();
+
+    /* Hold large blocks first so the 5 GiB test touches only a few MiB. */
+    for (int order = BUDDY_MAX_ORDER; order >= 0; order--) {
+        u64 pages = 1ULL << order;
+        struct page *block;
+
+        while (remaining >= pages + keep && (block = alloc_pages(order))) {
+            remaining -= pages;
+            held = hold_block(held, block, (unsigned int)order);
+        }
+    }
+    return held;
+}
+
 static void test_user_paging_oom(void)
 {
     u64 baseline = buddy_free_pages();
@@ -155,19 +173,8 @@ static void test_user_paging_oom(void)
 
     check(pgd && page, "user paging: prepare an empty root and a data page for OOM");
     if (pgd && page) {
-        struct held_block *held = NULL;
-        u64 before = buddy_free_pages(), remaining = before;
-
-        /* Hold large blocks first so the 5 GiB test touches only a few MiB. */
-        for (int order = BUDDY_MAX_ORDER; order >= 0; order--) {
-            u64 pages = 1ULL << order;
-            struct page *block;
-
-            while (remaining >= pages + 2 && (block = alloc_pages(order))) {
-                remaining -= pages;
-                held = hold_block(held, block, (unsigned int)order);
-            }
-        }
+        u64 before = buddy_free_pages();
+        struct held_block *held = hold_pages_except(2);
         check(buddy_free_pages() == 2, "user paging: leave two pages for a three-table branch");
         mapped = arch_pgd_map(pgd, X86_USER_BASE, page, VM_READ);
         check(!mapped && !arch_pgd_user_page(pgd, X86_USER_BASE, NULL) &&
@@ -186,6 +193,66 @@ static void test_user_paging_oom(void)
     if (pgd)
         arch_pgd_free(pgd);
     check(buddy_free_pages() == baseline, "user paging: OOM test restores the free-page count");
+}
+
+static void test_user_fork_oom(void)
+{
+    const uintptr_t first = X86_USER_BASE, second = first + (1UL << 21);
+    u64 baseline = buddy_free_pages();
+    struct mm_struct *parent = mm_alloc(), *child = NULL;
+    struct arch_pgd *partial = arch_pgd_alloc();
+
+    check(parent && partial, "fork paging: allocate two roots");
+    if (!parent || !partial)
+        goto out;
+    if (!mm_add_vma(parent, first, first + PAGE_SIZE, VM_READ | VM_WRITE) ||
+        !mm_add_vma(parent, second, second + PAGE_SIZE, VM_READ)) {
+        check(false, "fork paging: reserve pages in separate leaf tables");
+        goto out;
+    }
+    struct page *writable = mm_populate_page(parent, first);
+    struct page *readonly = mm_populate_page(parent, second);
+
+    check(writable && readonly, "fork paging: populate writable and read-only pages");
+    if (!writable || !readonly)
+        goto out;
+
+    u64 before = buddy_free_pages();
+    struct held_block *held = hold_pages_except(3);
+    unsigned int access = 0;
+
+    check(buddy_free_pages() == 3, "fork paging: allow the first branch but not the second");
+    bool cloned = arch_pgd_fork(partial, parent->pgd);
+
+    check(!cloned && arch_pgd_user_page(parent->pgd, first, &access) == writable &&
+          access == (VM_READ | VM_WRITE) && page_ref_count(writable) == 2 &&
+          page_ref_count(readonly) == 1,
+          "fork paging: partial clone retains parent write permission");
+    arch_pgd_free(partial);
+    partial = NULL;
+    check(page_ref_count(writable) == 1 && page_ref_count(readonly) == 1 &&
+          buddy_free_pages() == 4, "fork paging: destroying the partial clone restores the references");
+    check(release_blocks(held) && buddy_free_pages() == before + 1,
+          "fork paging: release memory held for OOM");
+
+    child = mm_dup(parent);
+    check(child != NULL, "fork paging: clone succeeds with sufficient memory");
+    if (child) {
+        check(arch_pgd_user_page(child->pgd, first, &access) == writable &&
+              access == (VM_READ | PGD_COW) && page_ref_count(writable) == 2 &&
+              arch_pgd_user_page(parent->pgd, first, &access) == writable &&
+              access == (VM_READ | PGD_COW),
+              "fork paging: both writable mappings become COW");
+        check(arch_pgd_user_page(child->pgd, second, &access) == readonly &&
+              access == VM_READ && page_ref_count(readonly) == 2,
+              "fork paging: share a read-only page without marking it COW");
+    }
+out:
+    if (partial)
+        arch_pgd_free(partial);
+    mm_destroy(child);
+    mm_destroy(parent);
+    check(buddy_free_pages() == baseline, "fork paging: all duplicated tables and pages returned");
 }
 
 void x86_run_memory_tests(void)
@@ -213,6 +280,7 @@ void x86_run_memory_tests(void)
     pr_info("[ RUN      ] x86 user paging\n");
     test_x86_user_paging();
     test_user_paging_oom();
+    test_user_fork_oom();
     report_suite("x86 user paging");
 
     if (total_failures)
