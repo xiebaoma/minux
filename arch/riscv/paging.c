@@ -1,17 +1,18 @@
 #include <asm/sv39.h>
 #include <asm/trap.h>
+#include <minux/init.h>
 #include <minux/memblock.h>
 #include <minux/page.h>
 #include <minux/paging.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
+#include "paging.h"
 
 extern char _kernel_start[], _kernel_rodata[], _kernel_data[], _kernel_end[];
 
 static struct sv39_table *kernel_root;
 
-extern void riscv_enter_high_half(u64 root_pa, void (*next)(void),
-				  uintptr_t offset) __noreturn;
+extern void riscv_enter_high_half(u64 root_pa, uintptr_t offset) __noreturn;
 
 struct boot_paging {
 	struct sv39_table *root;
@@ -86,8 +87,8 @@ static bool map_ram(u64 start_pfn, u64 end_pfn, void *data)
 	return true;
 }
 
-void paging_init(struct memblock *map, const struct memblock_region *mmio,
-		 size_t nr_mmio, void (*next)(void))
+void riscv_paging_init(struct memblock *map, const struct memblock_region *mmio,
+		       size_t nr_mmio)
 {
 	/* 快照保留页表分配前的空闲区间，使新页表也落在可访问的 RAM 内。 */
 	static struct memblock usable_ram;
@@ -121,16 +122,15 @@ void paging_init(struct memblock *map, const struct memblock_region *mmio,
 	root_pa = (uintptr_t)paging.root;
 	if (!sv39_enable(root_pa))
 		panic("cannot enable Sv39 paging");
-	riscv_enter_high_half(root_pa, next, SV39_HIGH_START);
+	riscv_enter_high_half(root_pa, SV39_HIGH_START);
 }
 
 /* 由汇编在高地址栈上进入，此时可以撤销启动恒等映射。 */
-__noreturn void riscv_paging_finish(u64 root_pa, void (*next)(void))
+__noreturn void riscv_paging_finish(u64 root_pa)
 {
 	kernel_root = (struct sv39_table *)(uintptr_t)(SV39_HIGH_START + root_pa);
 	trap_init();
 	sv39_clear_low_half(kernel_root);
 	pr_info("paging: Sv39 enabled with high-half kernel mappings\n");
-	next();
-	panic("kernel continuation returned");
+	start_kernel();
 }

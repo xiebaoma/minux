@@ -3,13 +3,12 @@
 #include <minux/console.h>
 #include <minux/fdt.h>
 #include <minux/hwinfo.h>
-#include <minux/init.h>
 #include <minux/limits.h>
 #include <minux/memblock.h>
-#include <minux/paging.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
 #include <minux/string.h>
+#include "paging.h"
 
 /* 设备树规范规定：父节点没有写这两个属性时，默认分别为 2 和 1。 */
 static u32 root_address_cells = 2;
@@ -318,6 +317,6 @@ void riscv_boot_kernel(unsigned long hartid, unsigned long dtb_pa,
 	if (!hwinfo_collect_early_mmio(&boot_hwinfo, early_mmio,
 				       sizeof(early_mmio) / sizeof(early_mmio[0]),
 				       &nr_early_mmio))
-		panic("too many early MMIO regions for paging_init");
-	paging_init(&boot_memblock, early_mmio, nr_early_mmio, start_kernel);
+		panic("too many early MMIO regions for riscv_paging_init");
+	riscv_paging_init(&boot_memblock, early_mmio, nr_early_mmio);
 }

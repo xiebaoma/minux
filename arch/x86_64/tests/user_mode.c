@@ -467,15 +467,6 @@ static void observe_elf_io(void *arg)
     u64 kernel_cr3 = *(const u64 *)arg;
     unsigned long flags = arch_local_irq_save();
     struct exit_record record = {0};
-    struct inode *inode = NULL;
-
-    check(rootfs_init(NULL) == 0, "mount embedded initramfs and /dev/console");
-    /* Pre-warm persistent VFS dentries so per-run checks verify exact file/task reclamation. */
-    check(!vfs_lookup(root_inode, "/init", &inode) &&
-          !vfs_lookup(root_inode, "/dev/console", &inode) &&
-          !vfs_lookup(root_inode, "/test/c-probe", &inode) &&
-          !vfs_lookup(root_inode, "/test/input.txt", &inode),
-          "locate /init, /dev/console, /test/c-probe and /test/input.txt in initramfs");
 
     task_set_user_exit_observer(record_user_exit, &record);
 
@@ -545,11 +536,6 @@ static void observe_elf_io(void *arg)
           "failed ELF load and stdin open returned expected errors with zero leaks");
 
     task_set_user_exit_observer(NULL, NULL);
-
-    struct vfsmount *mnt = vfs_root.mnt;
-
-    vfs_set_root(NULL);
-    vfs_umount_tree(mnt);
     arch_local_irq_restore(flags);
     pr_info("[       OK ] x86 initramfs C ELF, libc I/O and fault isolation\n");
 }
@@ -557,6 +543,16 @@ static void observe_elf_io(void *arg)
 void x86_run_user_tests(void)
 {
     unsigned long flags = arch_local_irq_save();
+    struct inode *inode = NULL;
+
+    check(root_inode && vfs_root.mnt, "mount embedded initramfs and /dev/console");
+    /* Warm the shared rootfs dentries before measuring any test allocations. */
+    check(!vfs_lookup(root_inode, "/init", &inode) &&
+          !vfs_lookup(root_inode, "/dev/console", &inode) &&
+          !vfs_lookup(root_inode, "/test/c-probe", &inode) &&
+          !vfs_lookup(root_inode, "/test/input.txt", &inode),
+          "locate /init, /dev/console, /test/c-probe and /test/input.txt in initramfs");
+
     u64 free_before = buddy_free_pages();
     size_t objects_before = slab_allocated_objects();
     struct preempt_test test = { .kernel_cr3 = x86_read_cr3() };

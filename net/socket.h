@@ -29,7 +29,7 @@ struct inet_dgram_ops {
 	int (*send)(struct inet_dgram *sock, struct sk_buff *skb, struct inet_endpoint dest);
 };
 
-extern const struct inet_dgram_ops udp_dgram_ops, icmp_dgram_ops;
+extern struct inet_dgram_ops udp_dgram_ops, icmp_dgram_ops;
 
 /* 关本地中断时调用。队列接管 skb，无法入队时直接释放。 */
 void inet_dgram_enqueue(struct inet_dgram *sock, struct sk_buff *skb, struct inet_endpoint peer);

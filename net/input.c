@@ -6,8 +6,13 @@
 #include <minux/timer.h>
 #include "internal.h"
 
-static struct wait_queue net_wait = WAIT_QUEUE_INIT(net_wait);
+static struct wait_queue net_wait;
 static bool work_pending;
+
+void net_rx_init(void)
+{
+	init_wait_queue(&net_wait);
+}
 
 void net_rx_wake(void)
 {

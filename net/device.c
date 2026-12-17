@@ -5,10 +5,22 @@
 #include <minux/string.h>
 #include "internal.h"
 
-static LIST_HEAD(devices);
-static LIST_HEAD(rx_queue);
+static struct list_head devices;
+static struct list_head rx_queue;
 static struct spinlock net_lock = SPINLOCK_INIT;
 static unsigned int rx_queued;
+
+int net_init(void)
+{
+	/* 在启动时填充地址字段，兼容由固件直接加载的 PIE 内核。 */
+	INIT_LIST_HEAD(&devices);
+	INIT_LIST_HEAD(&rx_queue);
+	net_rx_init();
+	icmp_init();
+	udp_init();
+	net_socket_init();
+	return loopback_init();
+}
 
 static struct net_device *find_device(const char *name)
 {

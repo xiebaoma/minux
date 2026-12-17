@@ -30,13 +30,12 @@ _start:
     wfi
     j       3b
 
-    /* a0 = 根页表 PA，a1 = 后续 C 入口的低地址，a2 = 高地址偏移。 */
+    /* a0 = 根页表 PA，a1 = 高地址偏移。 */
     .section .text
     .globl riscv_enter_high_half
 riscv_enter_high_half:
     lla     t0, .Lhigh_entry
-    add     t0, t0, a2
-    add     a1, a1, a2
+    add     t0, t0, a1
     jr      t0
 
 .Lhigh_entry:

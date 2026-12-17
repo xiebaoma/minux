@@ -6,12 +6,12 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 
 1. **架构早期发现层（`arch/*`）**：
    - RISC-V：由 [arch/riscv/boot.c](../arch/riscv/boot.c) 与 [arch/riscv/virt.c](../arch/riscv/virt.c) 在分页前解析 DTB。
-   - x86-64：`BOOTX64.EFI` 在 `ExitBootServices()` 前记录原始 UEFI 内存图、ACPI RSDP、内核和引导数据占用的物理区间，通过 [x86_boot_info](../arch/x86_64/boot.h) 传给早期内核。内核按固件给出的描述符步长读取内存图，校验 RSDP 签名与 ACPI 1.0 校验和，再经 COM1 输出。统一硬件信息、命令行和 ACPI 子表解析由后续里程碑接入。
+   - x86-64：`BOOTX64.EFI` 在 `ExitBootServices()` 前记录原始 UEFI 内存图、ACPI RSDP、内核和引导数据占用的物理区间，通过 [x86_boot_info](../arch/x86_64/boot.h) 传给早期内核。内核按固件给出的描述符步长读取内存图，建立分页映射后校验 RSDP、发现 MADT 和 HPET，并在进入 `start_kernel()` 前登记通用硬件信息。
 2. **统一硬件信息层（`boot_memblock` + `boot_hwinfo`）**：
    - 物理内存与保留区继续由 [memblock.h](../include/minux/memblock.h) 的 `boot_memblock` 承载（`MEMBLOCK_MAX_REGIONS` 已扩容至 128，适配实机 UEFI 内存图）。
    - 平台标识、命令行、CPU 拓扑、主控制台资源、平台设备资源与 PCIe 主桥窗口由 [hwinfo.h](../include/minux/hwinfo.h) 与 [hwinfo.c](../kernel/hwinfo.c) 中的 `boot_hwinfo` 承载。
 
-`boot_hwinfo` 位于内核 `.bss`，在开启分页前填写完毕，字段只保存数值、定长字符串与物理区间，不持有指向 DTB 或固件内存的裸指针，切换至高半地址并撤销低地址恒等映射后仍可直接读取。
+`boot_hwinfo` 位于内核 `.bss`，在进入通用 `start_kernel()` 前填写完毕。字段只保存数值、定长字符串与物理区间，切换分页映射后仍可直接读取。RISC-V 在开启分页前解析 DTB，x86-64 在建立内核页表后解析 ACPI。
 
 ## 边界取舍与 Linux 对照
 
@@ -28,23 +28,23 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 
 **不放入 `boot_hwinfo` 的部分**：中断控制器与时钟硬件的架构私有细节（如 RISC-V PLIC 的 `s_context`/`ndev`、`timebase-frequency`，以及未来 x86-64 ACPI `MADT` 中的 LAPIC/IOAPIC 地址与中断覆盖项）。这些细节保留在 `arch/*` 私有结构中，仅通过行为接口（如 [timer.h](../include/minux/timer.h) 与 [irq.h](../include/minux/irq.h)）向通用内核暴露能力。
 
-## FDT 与未来 UEFI/ACPI 的字段映射
+## FDT 与 UEFI/ACPI 的字段映射
 
-| `boot_hwinfo` 字段 | RISC-V（QEMU `virt` FDT） | x86-64（UEFI + ACPI，后续） |
+| `boot_hwinfo` 字段 | RISC-V（QEMU `virt` FDT） | x86-64（UEFI + ACPI） |
 |---|---|---|
 | `fw_type` | `HW_FW_FDT` | `HW_FW_UEFI_ACPI` |
-| `model` | 根节点 `model`（`"riscv-virtio,qemu"`） | ACPI / SMBIOS 平台标识 |
-| `cmdline` | `/chosen/bootargs` | UEFI `LoadOptions` / 引导配置 |
-| `kernel` / `firmware_blob` | 内核镜像物理区间 / DTB 物理区间 | ELF 加载区间 / ACPI RSDP 物理位置 |
-| `initramfs` | `/chosen/linux,initrd-start..end`（可选） | 引导器加载的外部 initramfs（可选） |
-| `cpus[]` / `boot_cpu` | `/cpus/cpu@*`（`hw_id` 为 `hartid`） | ACPI `MADT` Local APIC 表项（`hw_id` 为 `APIC ID`） |
-| `console` | `/soc/serial@10000000`（`ns16550a`，MMIO，IRQ 10） | COM1（`ns16550`，PIO `0x3f8`，IRQ 4）或 ACPI `SPCR` |
-| `devices[]` | UART、8 个 `virtio-mmio` 槽、`goldfish-rtc` | 非 PCI 平台设备（串口、HPET 等） |
-| `pci_hosts[]` | `/soc/pci@30000000`（ECAM `seg=0`, `bus 0..255`） | ACPI `MCFG` 表（或传统 `0xCF8/0xCFC` 兜底） |
+| `model` | 根节点 `model`（`"riscv-virtio,qemu"`） | ACPI 根表的 OEM Table ID |
+| `cmdline` | `/chosen/bootargs` | 尚未接入 UEFI `LoadOptions` |
+| `kernel` / `firmware_blob` | 内核镜像物理区间 / DTB 物理区间 | ELF 加载区间 / 已校验的 ACPI RSDP 物理区间 |
+| `initramfs` | `/chosen/linux,initrd-start..end`（可选） | 内置 initramfs 随内核镜像加载，外部 initramfs 未设置 |
+| `cpus[]` / `boot_cpu` | `/cpus/cpu@*`（`hw_id` 为 `hartid`） | 目前登记启动 CPU 的 Local APIC ID |
+| `console` | `/soc/serial@10000000`（`ns16550a`，MMIO，IRQ 10） | COM1（`ns16550`，PIO `0x3f8`，轮询输出） |
+| `devices[]` | UART、8 个 `virtio-mmio` 槽、`goldfish-rtc` | COM1 |
+| `pci_hosts[]` | `/soc/pci@30000000`（ECAM `seg=0`, `bus 0..255`） | PCIe 枚举阶段接入 ACPI `MCFG` 等配置空间信息 |
 
 ## 早期 MMIO 映射策略
 
-每个 `hw_device_info` 带 `early_map` 标记。开启分页前，架构代码通过 `hwinfo_collect_early_mmio()` 仅收集启动期立即可用的设备 MMIO（例如 RISC-V 上的 UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），不会提前映射 `rtc` 或 256 MiB 的 PCIe ECAM 窗口；后者留待后续按需映射（`ioremap`）阶段使用。
+每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口留待后续按需映射（`ioremap`）阶段使用。x86-64 在建立内核页表后由 ACPI 解析代码按需映射 LAPIC 与 HPET，COM1 通过 PIO 访问。
 
 ## 验证
 

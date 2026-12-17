@@ -26,12 +26,6 @@ struct poll_table {
 	int error;
 };
 
-struct poll_request {
-	struct pollfd *fds;
-	size_t count;
-	int ready;
-};
-
 void poll_wait(struct poll_table *table, struct wait_queue *queue)
 {
 	struct poll_waiter *waiter;
@@ -53,6 +47,13 @@ void poll_wait(struct poll_table *table, struct wait_queue *queue)
 	list_add_tail(&waiter->wait.node, &queue->entries);
 	table->waiters = waiter;
 }
+
+#ifdef CONFIG_USER_TASKS
+struct poll_request {
+	struct pollfd *fds;
+	size_t count;
+	int ready;
+};
 
 static void poll_free_waiters(struct poll_table *table)
 {
@@ -181,3 +182,4 @@ long sys_ppoll(uintptr_t ufds, size_t nfds, uintptr_t utimeout,
 	}
 	return result;
 }
+#endif

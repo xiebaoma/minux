@@ -3,6 +3,8 @@
 
 struct x86_acpi_platform;
 
+/* Prepare the discovered platform clock, leaving the LAPIC timer masked. */
+void x86_platform_prepare_timer(void);
 /* Calibrate the clock with local interrupts disabled and leave the LAPIC timer masked. */
 const char *x86_timer_init(const struct x86_acpi_platform *platform);
 /* Arm the first tick after the scheduler is ready, with local interrupts disabled. */
