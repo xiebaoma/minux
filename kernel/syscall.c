@@ -2,19 +2,16 @@
 #include <minux/mm.h>
 #include <minux/mman.h>
 #include <minux/printk.h>
-#include <minux/syscall.h>
-#ifdef CONFIG_USER_TASKS
 #include <minux/signal.h>
-#include <minux/uaccess.h>
-#endif
+#include <minux/syscall.h>
 #include <minux/task.h>
+#include <minux/uaccess.h>
 
 long sys_getpid(void)
 {
 	return task_current()->pid;
 }
 
-#ifdef CONFIG_USER_TASKS
 long sys_setpgid(int pid, int pgid)
 {
 	return task_setpgid(pid, pgid);
@@ -24,7 +21,6 @@ long sys_getpgid(int pid)
 {
 	return task_getpgid(pid);
 }
-#endif
 
 void sys_exit(int code)
 {
@@ -32,7 +28,6 @@ void sys_exit(int code)
 	task_exit_current((code & 0xff) << 8);
 }
 
-#ifdef CONFIG_USER_TASKS
 long sys_clone(unsigned long flags, uintptr_t stack, const struct pt_regs *regs)
 {
 	if (flags != SIGCHLD || stack)
@@ -53,7 +48,6 @@ long sys_wait4(int pid, uintptr_t status_addr, int options, uintptr_t rusage_add
 		return -EFAULT;
 	return child_pid;
 }
-#endif
 
 long sys_mmap(uintptr_t addr, size_t len, int prot, int flags, int fd, long offset)
 {

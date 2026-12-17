@@ -2,6 +2,8 @@
 
 本文档说明在 macOS / Linux 与 Windows x64 宿主机上构建、运行和调试 Minux 的方法。
 
+`make` 默认构建 RISC-V 内核，`make ARCH=x86_64` 构建 x86-64 内核及 UEFI 启动镜像。两种内核均包含用户态支持和带有 shell 的内置 initramfs，可通过对应的 `run` 目标启动。
+
 ## 构建依赖
 
 macOS 与 Linux 使用 RISC-V 交叉编译工具链和宿主机 `e2fsprogs` 构建：
@@ -30,7 +32,7 @@ macOS 与 Linux 使用 RISC-V 交叉编译工具链和宿主机 `e2fsprogs` 构�
 ### 制作启动镜像
 
 ```sh
-make ARCH=x86_64 all
+make ARCH=x86_64
 file build-x86_64/BOOTX64.EFI build-x86_64/minux.elf
 mdir -i build-x86_64/boot-fat32.img ::/EFI/BOOT
 make ARCH=x86_64 run

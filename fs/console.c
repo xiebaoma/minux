@@ -1,16 +1,14 @@
 #include <minux/console.h>
 #include <minux/errno.h>
-#include <minux/fs.h>
-#include <minux/irq.h>
-#include <minux/uaccess.h>
-#ifdef CONFIG_USER_TASKS
 #include <minux/fcntl.h>
+#include <minux/fs.h>
 #include <minux/ioctl.h>
+#include <minux/irq.h>
 #include <minux/poll.h>
 #include <minux/signal.h>
 #include <minux/task.h>
+#include <minux/uaccess.h>
 #include <minux/wait.h>
-#endif
 
 static int tty_fg_pgrp;
 static struct stream_operations console_ops;
@@ -55,7 +53,6 @@ static ssize_t console_write(struct file *file, uintptr_t addr, size_t count)
 	return done ? (ssize_t)done : -EFAULT;
 }
 
-#ifdef CONFIG_USER_TASKS
 #define TTY_BUF_SIZE 512
 #define TTY_HISTORY_SIZE 16
 #define TTY_HISTORY_MAX (TTY_BUF_SIZE - 1)
@@ -725,26 +722,15 @@ static long console_ioctl(struct file *file, unsigned int cmd, uintptr_t arg)
 		return -ENOTTY;
 	}
 }
-#else
-static ssize_t console_read(struct file *file, uintptr_t addr, size_t count)
-{
-	(void)file;
-	(void)addr;
-	(void)count;
-	return 0;
-}
-#endif
 
 /* 启动期填充函数表和等待队列，避免在无重定位 PIE 内核中产生动态重定位。 */
 static void ensure_console_ready(void)
 {
 	if (console_ready)
 		return;
-#ifdef CONFIG_USER_TASKS
 	init_wait_queue(&readers);
 	console_ops.poll = console_poll;
 	console_ops.ioctl = console_ioctl;
-#endif
 	console_ops.read = console_read;
 	console_ops.write = console_write;
 	console_ready = true;

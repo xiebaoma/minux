@@ -3,9 +3,7 @@
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/paging.h>
-#ifdef CONFIG_USER_TASKS
 #include <minux/signal.h>
-#endif
 #include <minux/string.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
@@ -203,12 +201,10 @@ int wait_event_interruptible_until(struct wait_queue *queue, bool (*ready)(void 
 
 	INIT_LIST_HEAD(&wait.node);
 	for (;;) {
-#ifdef CONFIG_USER_TASKS
 		if (signal_has_pending(task)) {
 			err = -EINTR;
 			break;
 		}
-#endif
 		if (ready && ready(arg))
 			break;
 		if (timed && monotonic_time_ns() >= deadline) {

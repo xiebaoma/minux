@@ -2,12 +2,10 @@
 #include <minux/errno.h>
 #include <minux/irq.h>
 #include <minux/printk.h>
-#ifdef CONFIG_USER_TASKS
 #include <minux/signal.h>
-#include <minux/time.h>
-#endif
 #include <minux/slab.h>
 #include <minux/task.h>
+#include <minux/time.h>
 #include <minux/timer.h>
 #include <minux/wait.h>
 #include "test.h"
@@ -83,7 +81,6 @@ static void test_deadline_order(void)
 		earlier.woke_at - now, later.woke_at - now, tick_ns);
 }
 
-#ifdef CONFIG_USER_TASKS
 struct interrupted_sleep {
 	struct task_struct *sleeper;
 	struct minux_timespec remaining;
@@ -142,7 +139,6 @@ static void test_sleep_interruption(void)
 	      (u64)probe.remaining.tv_nsec < NSEC_PER_SEC,
 	      "nanosleep: interrupted sleep supplies normalized remaining time");
 }
-#endif
 
 void test_time(void)
 {
@@ -150,9 +146,7 @@ void test_time(void)
 	size_t slab_before = slab_allocated_objects();
 
 	test_deadline_order();
-#ifdef CONFIG_USER_TASKS
 	test_sleep_interruption();
-#endif
 	check(buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
 	      "timer: reclaim tasks after timed waits");
 }

@@ -1,9 +1,7 @@
 #include <minux/buddy.h>
-#include <minux/irq.h>
-#ifdef CONFIG_USER_TASKS
 #include <minux/errno.h>
+#include <minux/irq.h>
 #include <minux/signal.h>
-#endif
 #include <minux/task.h>
 #include <minux/wait.h>
 #include "test.h"
@@ -224,7 +222,6 @@ static void test_wait_queue(void)
 	check(buddy_free_pages() == free_before, "wait: exiting waiters return their stack pages");
 }
 
-#ifdef CONFIG_USER_TASKS
 struct intr_wait_probe {
 	struct wait_queue queue;
 	bool ready;
@@ -340,7 +337,6 @@ static void test_wait_interruptible(void)
 	check(buddy_free_pages() == free_before,
 	      "wait: interruptible test reclaims all task stacks");
 }
-#endif
 
 void test_sched(void)
 {
@@ -381,7 +377,5 @@ void test_sched(void)
 	/* 启动任务从这里开始承担 idle 角色。 */
 	test_idle_dispatch();
 	test_wait_queue();
-#ifdef CONFIG_USER_TASKS
 	test_wait_interruptible();
-#endif
 }
