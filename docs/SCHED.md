@@ -8,7 +8,7 @@
 
 RISC-V 用 `wfi` 等待中断。x86-64 在关中断检查就绪队列后，相邻执行 `sti` 和 `hlt`。唤醒后重新关闭本地中断，由 `task_idle_once()` 恢复调用时的 IF。 [Intel STI 指令说明](https://intel.github.io/SDM/instruction/STI.html)
 
-x86-64 的 `arch_switch_to()` 在关中断时设置下一用户任务的 `TSS.RSP0`，然后保存 SysV 要求保留的整数寄存器并切换内核栈。`arch_init_thread()` 构造对应的初始现场，首次调度通过 `retq` 进入公共线程入口。`CONFIG_USER_MODE` 启用用户地址空间、首次进入用户态和退出回收。`CONFIG_USER_TASKS` 启用父子进程、写时复制、信号及 VFS 任务路径。`CONFIG_TIMED_WAITS` 控制定时等待。
+x86-64 的 `arch_switch_to()` 在关中断时设置下一用户任务的 `TSS.RSP0`，然后保存 SysV 要求保留的整数寄存器并切换内核栈。`arch_init_thread()` 构造对应的初始现场，首次调度通过 `retq` 进入公共线程入口。RISC-V 和 x86-64 均默认支持用户地址空间、首次进入用户态、退出回收和定时等待。`CONFIG_USER_TASKS` 启用父子进程、写时复制、信号及 VFS 任务路径。
 
 ## 时钟抢占
 

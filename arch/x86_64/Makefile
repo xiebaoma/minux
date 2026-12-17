@@ -66,7 +66,7 @@ X86_FREESTANDING_CFLAGS := -ffreestanding -fno-builtin -fno-stack-protector \
 X86_BOOT_CFLAGS := -std=c11 -pedantic $(X86_FREESTANDING_CFLAGS)
 # The EFI loader loads the PIE without applying dynamic relocations.
 X86_KERNEL_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
-    -fdirect-access-external-data -DCONFIG_USER_MODE -DCONFIG_TIMED_WAITS -Iinclude -I$(ARCH_DIR)/include -MMD -MP
+    -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -MMD -MP
 # First-edition x86-64 user C programs are integer-only; FP/SIMD trap into the kernel.
 X86_USER_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -fno-asynchronous-unwind-tables \
     -fdirect-access-external-data -nostdinc -Iuser/libc/include -Iinclude/uapi -MMD -MP
