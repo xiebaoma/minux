@@ -38,19 +38,31 @@
 #define S_IXOTH 00001
 
 #ifndef __ASSEMBLER__
-/* 与 Linux RV64 asm-generic/stat.h 的 128 字节布局一致。 */
+/* 对应各架构 Linux 系统调用的 stat 布局。 */
 struct minux_stat {
 	unsigned long st_dev;
 	unsigned long st_ino;
+#ifdef __x86_64__
+	unsigned long st_nlink;
+	unsigned int st_mode;
+#else
 	unsigned int st_mode;
 	unsigned int st_nlink;
+#endif
 	unsigned int st_uid;
 	unsigned int st_gid;
+#ifdef __x86_64__
+	unsigned int __pad0;
+	unsigned long st_rdev;
+	long st_size;
+	long st_blksize;
+#else
 	unsigned long st_rdev;
 	unsigned long __pad1;
 	long st_size;
 	int st_blksize;
 	int __pad2;
+#endif
 	long st_blocks;
 	long st_atime;
 	unsigned long st_atime_nsec;
@@ -58,8 +70,12 @@ struct minux_stat {
 	unsigned long st_mtime_nsec;
 	long st_ctime;
 	unsigned long st_ctime_nsec;
+#ifdef __x86_64__
+	long __unused[3];
+#else
 	unsigned int __unused4;
 	unsigned int __unused5;
+#endif
 };
 #endif
 

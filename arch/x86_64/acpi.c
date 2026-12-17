@@ -6,10 +6,14 @@
 #include "boot.h"
 #include "cpu.h"
 #include "hpet.h"
+#include "ioapic.h"
 #include "paging.h"
+#include "serial.h"
 
 #define ACPI_SYSTEM_MEMORY 0
 #define MADT_PCAT_COMPAT 1U
+#define MADT_IOAPIC 1
+#define MADT_INTERRUPT_OVERRIDE 2
 #define MADT_LAPIC_ADDRESS_OVERRIDE 5
 
 #define CPUID_APIC (1U << 9)
@@ -192,25 +196,89 @@ static const char *find_tables(const struct x86_boot_info *info, const struct ac
     return *madt ? "HPET table missing" : "MADT missing";
 }
 
-static uint64_t madt_lapic_address(const struct acpi_madt *madt)
+static bool madt_routes(const struct acpi_madt *madt, struct x86_acpi_platform *platform)
 {
-    uint64_t address = madt->lapic_address;
-    bool overridden = false;
+    bool lapic_override = false, com1_override = false;
+
+    platform->lapic_base = madt->lapic_address;
+    /* ISA interrupts default to identity GSI, active high and edge triggered. */
+    platform->com1_gsi = X86_COM1_IRQ;
+    platform->com1_irq_flags = HW_IRQ_FLAG_EDGE;
 
     for (size_t offset = sizeof(*madt); offset < madt->header.length;) {
         const uint8_t *record = (const uint8_t *)madt + offset;
 
         if (madt->header.length - offset < 2 || record[1] < 2 || record[1] > madt->header.length - offset)
-            return 0;
+            return false;
         if (record[0] == MADT_LAPIC_ADDRESS_OVERRIDE) {
-            if (overridden || record[1] != 12)
-                return 0;
-            memcpy(&address, record + 4, sizeof(address));
-            overridden = true;
+            if (lapic_override || record[1] != 12)
+                return false;
+            memcpy(&platform->lapic_base, record + 4, sizeof(platform->lapic_base));
+            lapic_override = true;
+        } else if (record[0] == MADT_IOAPIC) {
+            if (record[1] != 12)
+                return false;
+        } else if (record[0] == MADT_INTERRUPT_OVERRIDE) {
+            if (record[1] != 10)
+                return false;
+            if (record[2] == 0 && record[3] == X86_COM1_IRQ) {
+                uint16_t flags;
+
+                if (com1_override)
+                    return false;
+                memcpy(&platform->com1_gsi, record + 4, sizeof(platform->com1_gsi));
+                memcpy(&flags, record + 8, sizeof(flags));
+                unsigned int polarity = flags & 3;
+                unsigned int trigger = (flags >> 2) & 3;
+
+                if ((flags & ~0xfU) || polarity == 2 || trigger == 2)
+                    return false;
+                platform->com1_irq_flags = trigger == 3 ? HW_IRQ_FLAG_LEVEL : HW_IRQ_FLAG_EDGE;
+                if (polarity == 3)
+                    platform->com1_irq_flags |= HW_IRQ_FLAG_ACTIVE_LO;
+                com1_override = true;
+            }
         }
         offset += record[1];
     }
-    return address;
+    return true;
+}
+
+static const char *map_ioapics(const struct x86_boot_info *info, const struct acpi_madt *madt,
+                                uint64_t hpet_size, struct x86_acpi_platform *platform)
+{
+    for (size_t offset = sizeof(*madt); offset < madt->header.length;) {
+        const uint8_t *record = (const uint8_t *)madt + offset;
+
+        offset += record[1]; /* Lengths were validated by madt_routes(). */
+        if (record[0] != MADT_IOAPIC)
+            continue;
+
+        uint32_t address, gsi_base;
+
+        memcpy(&address, record + 4, sizeof(address));
+        memcpy(&gsi_base, record + 8, sizeof(gsi_base));
+        if (!address || address % PAGE_SIZE || address == platform->lapic_base ||
+            ((uint64_t)address < platform->hpet_base + hpet_size &&
+             platform->hpet_base < (uint64_t)address + PAGE_SIZE))
+            return "invalid MADT I/O APIC address";
+
+        volatile void *mmio = x86_map_boot_mmio(info, address, PAGE_SIZE);
+
+        if (!mmio)
+            return "cannot map I/O APIC registers as UC";
+        unsigned int count = x86_ioapic_mask_all(mmio);
+
+        if (!count)
+            return "invalid I/O APIC redirection count";
+        if (platform->com1_gsi >= gsi_base && platform->com1_gsi - gsi_base < count) {
+            if (platform->com1_ioapic_base)
+                return "multiple I/O APICs claim the COM1 GSI";
+            platform->com1_ioapic_base = address;
+            platform->com1_pin = platform->com1_gsi - gsi_base;
+        }
+    }
+    return platform->com1_ioapic_base ? NULL : "no I/O APIC route for COM1";
 }
 
 const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
@@ -224,7 +292,14 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
 
     const struct acpi_madt *madt = (const void *)madt_header;
     const struct acpi_hpet *hpet = (const void *)hpet_header;
-    uint64_t lapic_base = madt_lapic_address(madt);
+    struct x86_acpi_platform discovered = {
+        .legacy_pic = (madt->flags & MADT_PCAT_COMPAT) != 0,
+        .hpet_base = hpet->address,
+    };
+
+    if (!madt_routes(madt, &discovered))
+        return "invalid MADT interrupt records";
+    uint64_t lapic_base = discovered.lapic_base;
     uint64_t hpet_base = hpet->address;
 
     if (!lapic_base || lapic_base % PAGE_SIZE)
@@ -278,12 +353,12 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
             return "cannot map all HPET comparator registers";
     }
 
-    *platform = (struct x86_acpi_platform){
-        .lapic_base = lapic_base,
-        .hpet_base = hpet_base,
-        .apic_id = apic_id,
-        .hpet_period_fs = period,
-        .legacy_pic = (madt->flags & MADT_PCAT_COMPAT) != 0,
-    };
+    error = map_ioapics(info, madt, config_end > HPET_REGISTER_SPACE ? config_end : HPET_REGISTER_SPACE,
+                        &discovered);
+    if (error)
+        return error;
+    discovered.apic_id = apic_id;
+    discovered.hpet_period_fs = period;
+    *platform = discovered;
     return NULL;
 }

@@ -168,10 +168,7 @@ static unsigned int pipe_poll(struct file *file, struct poll_table *table)
 	return events;
 }
 
-static const struct stream_operations pipe_ops = {
-	.read = pipe_read, .write = pipe_write, .poll = pipe_poll,
-	.stat = pipe_stat, .release = pipe_release,
-};
+static struct stream_operations pipe_ops;
 
 long sys_pipe2(uintptr_t pipefd, int flags)
 {
@@ -197,6 +194,14 @@ long sys_pipe2(uintptr_t pipefd, int flags)
 	}
 	init_wait_queue(&p->readers);
 	init_wait_queue(&p->writers);
+	/* 系统调用在关中断时执行，首次创建管道时填充无重定位的函数表。 */
+	if (!pipe_ops.read) {
+		pipe_ops.read = pipe_read;
+		pipe_ops.write = pipe_write;
+		pipe_ops.poll = pipe_poll;
+		pipe_ops.stat = pipe_stat;
+		pipe_ops.release = pipe_release;
+	}
 	p->ino = __atomic_add_fetch(&next_pipe_ino, 1, __ATOMIC_RELAXED);
 	p->read_open = p->write_open = true;
 	*reader = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1,

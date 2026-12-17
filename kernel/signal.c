@@ -10,11 +10,19 @@
 #include "task_internal.h"
 
 _Static_assert(sizeof(minux_sigset_t) == 8, "minux_sigset_t ABI size");
-_Static_assert(sizeof(struct minux_sigaction) == 24, "minux_sigaction ABI size");
 _Static_assert(offsetof(struct minux_sigaction, sa_handler) == 0 &&
-	       offsetof(struct minux_sigaction, sa_flags) == 8 &&
-	       offsetof(struct minux_sigaction, sa_mask) == 16,
+	       offsetof(struct minux_sigaction, sa_flags) == 8,
 	       "minux_sigaction ABI layout");
+#ifdef __x86_64__
+_Static_assert(sizeof(struct minux_sigaction) == 32 &&
+	       offsetof(struct minux_sigaction, sa_restorer) == 16 &&
+	       offsetof(struct minux_sigaction, sa_mask) == 24,
+	       "x86-64 sigaction ABI layout");
+#else
+_Static_assert(sizeof(struct minux_sigaction) == 24 &&
+	       offsetof(struct minux_sigaction, sa_mask) == 16,
+	       "RV64 sigaction ABI layout");
+#endif
 
 static inline u64 sig_bit(int sig)
 {

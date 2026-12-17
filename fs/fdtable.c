@@ -12,7 +12,15 @@
 #include <minux/uaccess.h>
 
 _Static_assert(offsetof(struct minux_dirent64, d_name) == 19, "minux_dirent64 ABI layout");
+#ifdef __x86_64__
+_Static_assert(sizeof(struct minux_stat) == 144, "x86-64 stat ABI size");
+_Static_assert(offsetof(struct minux_stat, st_nlink) == 16 &&
+	       offsetof(struct minux_stat, st_mode) == 24 &&
+	       offsetof(struct minux_stat, st_rdev) == 40,
+	       "x86-64 stat ABI layout");
+#else
 _Static_assert(sizeof(struct minux_stat) == 128, "minux_stat ABI size");
+#endif
 _Static_assert(offsetof(struct minux_stat, st_size) == 48, "minux_stat st_size offset");
 _Static_assert(offsetof(struct minux_stat, st_blocks) == 64, "minux_stat st_blocks offset");
 _Static_assert(offsetof(struct minux_stat, st_atime) == 72, "minux_stat st_atime offset");

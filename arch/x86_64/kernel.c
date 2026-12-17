@@ -1,4 +1,3 @@
-#include <minux/console.h>
 #include <minux/hwinfo.h>
 #include <minux/init.h>
 #include <minux/memblock.h>
@@ -8,23 +7,11 @@
 #include <minux/reboot.h>
 #include "acpi.h"
 #include "boot.h"
-#include "cpu.h"
 #include "paging.h"
+#include "serial.h"
 #include "timer.h"
 #include "trap.h"
 
-#define COM1 0x3f8
-#define UART_DATA 0
-#define UART_INTERRUPT_ENABLE 1
-#define UART_FIFO_CONTROL 2
-#define UART_LINE_CONTROL 3
-#define UART_MODEM_CONTROL 4
-#define UART_LINE_STATUS 5
-#define UART_DLAB 0x80
-#define UART_8N1 0x03
-#define UART_TX_EMPTY 0x20
-#define UART_CLOCK_HZ 1843200U
-#define UART_REGISTER_COUNT 8
 #define EFI_MEMORY_DESCRIPTOR_VERSION 1
 #define EFI_MEMORY_RUNTIME (UINT64_C(1) << 63)
 
@@ -32,40 +19,6 @@ _Static_assert(PAGE_SIZE == X86_BOOT_PAGE_SIZE, "x86 boot page size");
 
 static struct x86_acpi_platform acpi_platform;
 static const char *acpi_error;
-
-static void serial_init(void)
-{
-    x86_outb(COM1 + UART_LINE_CONTROL, UART_8N1);
-    x86_outb(COM1 + UART_INTERRUPT_ENABLE, 0);
-    x86_outb(COM1 + UART_LINE_CONTROL, UART_DLAB);
-    x86_outb(COM1 + UART_DATA, 1); /* 115200 baud with a standard UART clock. */
-    x86_outb(COM1 + UART_INTERRUPT_ENABLE, 0);
-    x86_outb(COM1 + UART_LINE_CONTROL, UART_8N1);
-    x86_outb(COM1 + UART_FIFO_CONTROL, 0x07); /* Enable and clear the FIFOs. */
-    x86_outb(COM1 + UART_MODEM_CONTROL, 0x03); /* DTR and RTS, no UART IRQ. */
-}
-
-static void serial_putc(char byte)
-{
-    while (!(x86_inb(COM1 + UART_LINE_STATUS) & UART_TX_EMPTY))
-        __asm__ volatile("pause");
-    x86_outb(COM1 + UART_DATA, (uint8_t)byte);
-}
-
-static void serial_write(const char *message)
-{
-    while (*message)
-        serial_putc(*message++);
-}
-
-void early_console_write(const char *message, size_t size)
-{
-    while (size--) {
-        if (*message == '\n')
-            serial_putc('\r');
-        serial_putc(*message++);
-    }
-}
 
 static void serial_hex(uint64_t value)
 {
@@ -76,7 +29,7 @@ static void serial_hex(uint64_t value)
         number[i] = digits[value >> 60];
         value <<= 4;
     }
-    serial_write(number);
+    x86_serial_write(number);
 }
 
 void machine_halt(void)
@@ -93,17 +46,17 @@ void machine_power_off(void)
 
 _Noreturn void x86_kernel_exception(const struct pt_regs *frame, uint64_t cr2)
 {
-    serial_write("Minux: x86 exception vector=");
+    x86_serial_write("Minux: x86 exception vector=");
     serial_hex(frame->vector);
-    serial_write(" error=");
+    x86_serial_write(" error=");
     serial_hex(frame->error_code);
-    serial_write(" RIP=");
+    x86_serial_write(" RIP=");
     serial_hex(frame->rip);
     if (frame->vector == X86_VECTOR_PAGE_FAULT) {
-        serial_write(" CR2=");
+        x86_serial_write(" CR2=");
         serial_hex(cr2);
     }
-    serial_write("\r\n");
+    x86_serial_write("\r\n");
     machine_halt();
 }
 
@@ -162,33 +115,35 @@ static const char *init_boot_memblock(const struct x86_boot_info *info)
     return NULL;
 }
 
-static void init_boot_hwinfo(const struct x86_boot_info *info)
+static struct hw_device_info *init_boot_hwinfo(const struct x86_boot_info *info)
 {
     hwinfo_init(&boot_hwinfo, HW_FW_UEFI_ACPI);
     boot_hwinfo.kernel = (struct hw_mem_range){info->kernel.base, info->kernel.base + info->kernel.size};
 
-    /* COM1 is configured for output by polling a standard UART. */
+    /* Conventional PC COM1 resources; the GSI is resolved from the MADT. */
     boot_hwinfo.console = (struct hw_console_info){
         .type = HW_CONSOLE_NS16550,
-        .regs = { .type = HW_RES_PIO, .start = COM1, .size = UART_REGISTER_COUNT },
-        .clock_hz = UART_CLOCK_HZ,
+        .regs = { .type = HW_RES_PIO, .start = X86_COM1_PORT, .size = X86_UART_REGISTER_COUNT },
+        .clock_hz = X86_COM1_CLOCK_HZ,
         .reg_width = 1,
     };
     struct hw_device_info *uart = hwinfo_add_device(&boot_hwinfo, HW_DEV_UART, "COM1", "ns16550", false);
 
-    if (!uart || !hwinfo_device_add_resource(uart, HW_RES_PIO, COM1, UART_REGISTER_COUNT, 0))
+    if (!uart || !hwinfo_device_add_resource(uart, HW_RES_PIO, X86_COM1_PORT,
+                                           X86_UART_REGISTER_COUNT, 0))
         panic("cannot record COM1 hardware information");
+    return uart;
 }
 
 static void print_range(const char *name, u64 start, u64 end)
 {
-    serial_write("Minux: ");
-    serial_write(name);
-    serial_write(" [");
+    x86_serial_write("Minux: ");
+    x86_serial_write(name);
+    x86_serial_write(" [");
     serial_hex(start);
-    serial_write(", ");
+    x86_serial_write(", ");
     serial_hex(end);
-    serial_write(")\r\n");
+    x86_serial_write(")\r\n");
 }
 
 static bool print_free_range(u64 start_pfn, u64 end_pfn, void *data)
@@ -206,15 +161,15 @@ static void print_boot_memblock(const struct x86_boot_info *info)
     const struct memblock_type *reserved = &boot_memblock.reserved;
     u64 free_pages = 0;
 
-    serial_write("Minux: UEFI descriptors=");
+    x86_serial_write("Minux: UEFI descriptors=");
     serial_hex(info->memory_map_size / info->descriptor_size);
-    serial_write(" stride=");
+    x86_serial_write(" stride=");
     serial_hex(info->descriptor_size);
-    serial_write(" conventional pages=");
+    x86_serial_write(" conventional pages=");
     serial_hex(memblock_memory_pages(&boot_memblock));
-    serial_write(" ACPI RSDP=");
+    x86_serial_write(" ACPI RSDP=");
     serial_hex(info->rsdp);
-    serial_write("\r\n");
+    x86_serial_write("\r\n");
 
     print_range("boot kernel", info->kernel.base, info->kernel.base + info->kernel.size);
     print_range("boot storage", info->bootstrap.base, info->bootstrap.base + info->bootstrap.size);
@@ -226,9 +181,9 @@ static void print_boot_memblock(const struct x86_boot_info *info)
     for (unsigned int i = 0; i < reserved->count; i++)
         print_range("memblock reserved", reserved->regions[i].start, reserved->regions[i].end);
     memblock_for_each_free_range(&boot_memblock, print_free_range, &free_pages);
-    serial_write("Minux: memblock free pages=");
+    x86_serial_write("Minux: memblock free pages=");
     serial_hex(free_pages);
-    serial_write("\r\n");
+    x86_serial_write("\r\n");
 }
 
 struct block_device *platform_probe_boot_disk(void)
@@ -251,15 +206,16 @@ void x86_platform_prepare_timer(void)
 void platform_init_irqs(void)
 {
     x86_platform_prepare_timer();
+    x86_com1_enable_rx(&acpi_platform);
     x86_timer_start();
 }
 
 _Noreturn void x86_64_boot_kernel(const struct x86_boot_info *info)
 {
-    serial_init();
-    serial_write("Minux v4.3 x86-64 kernel entered\r\n");
+    x86_serial_init();
+    x86_serial_write("Minux v4.3 x86-64 kernel entered\r\n");
     x86_trap_init();
-    serial_write("Minux: GDT and IDT loaded\r\n");
+    x86_serial_write("Minux: GDT and IDT loaded\r\n");
     const char *error = valid_boot_info(info) ? init_boot_memblock(info) : "invalid UEFI handoff";
     uint64_t loader_cr3 = x86_read_cr3();
 
@@ -268,28 +224,37 @@ _Noreturn void x86_64_boot_kernel(const struct x86_boot_info *info)
     if (!error)
         error = x86_syscall_init();
     if (error) {
-        serial_write("Minux: ");
-        serial_write(error);
-        serial_write("\r\n");
+        x86_serial_write("Minux: ");
+        x86_serial_write(error);
+        x86_serial_write("\r\n");
         machine_halt();
     }
 
-    serial_write("Minux: kernel paging CR3=");
+    x86_serial_write("Minux: kernel paging CR3=");
     serial_hex(x86_read_cr3());
-    serial_write(" loader CR3=");
+    x86_serial_write(" loader CR3=");
     serial_hex(loader_cr3);
-    serial_write(" direct map=");
+    x86_serial_write(" direct map=");
     serial_hex(X86_DIRECT_MAP_BASE);
-    serial_write("\r\n");
+    x86_serial_write("\r\n");
 
-    init_boot_hwinfo(info);
+    struct hw_device_info *uart = init_boot_hwinfo(info);
+
     acpi_error = x86_acpi_init(info, &acpi_platform, &boot_hwinfo);
     if (acpi_error)
         pr_warn("Minux: ACPI discovery failed: %s\n", acpi_error);
-    else
+    else {
+        boot_hwinfo.console.irq = (struct hw_resource){
+            .type = HW_RES_IRQ, .start = acpi_platform.com1_gsi, .size = 1,
+            .flags = acpi_platform.com1_irq_flags,
+        };
+        if (!hwinfo_device_add_resource(uart, HW_RES_IRQ, acpi_platform.com1_gsi,
+                                       1, acpi_platform.com1_irq_flags))
+            panic("cannot record COM1 interrupt");
         pr_info("Minux: ACPI APIC ID=%u LAPIC=0x%016llx HPET=0x%016llx HPET period=%u fs\n",
                 acpi_platform.apic_id, (unsigned long long)acpi_platform.lapic_base,
                 (unsigned long long)acpi_platform.hpet_base, acpi_platform.hpet_period_fs);
+    }
     print_boot_memblock(info);
 
     start_kernel();

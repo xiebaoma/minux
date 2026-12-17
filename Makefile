@@ -5,6 +5,8 @@ MINUX_WINDOWS_BUILD ?= 0
 .DEFAULT_GOAL := all
 ARCH_DIR := arch/$(ARCH)
 ARCH_CONFIG := $(ARCH_DIR)/Makefile
+USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps ping udpcat
+LIBC_SOURCES := errno sys ctype string stdlib libgen regex malloc env dirent signal write_all stdio exit
 ifeq ($(filter $(ARCH_CONFIG),$(wildcard arch/*/Makefile)),)
 $(error Unsupported ARCH '$(ARCH)': missing $(ARCH_CONFIG))
 endif
@@ -151,7 +153,6 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
-USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps ping udpcat
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) disk/bin/child
 ROOT_DIRS := bin tmp dev disk disk/bin proc
 ifeq ($(TEST),1)
@@ -182,12 +183,7 @@ USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
                        $(BUILD)/tests/user/poll.o $(BUILD)/tests/user/proc.o \
                        $(BUILD)/tests/user/ps_race.o $(BUILD)/tests/user/udp.o $(BUILD)/tests/user/icmp.o \
                        $(BUILD)/tests/user/udp-network.o
-LIBC_OBJS := $(USER_SYSCALLS) $(USER_LIBDIR)/errno.o $(USER_LIBDIR)/sys.o \
-             $(USER_LIBDIR)/ctype.o $(USER_LIBDIR)/string.o $(USER_LIBDIR)/stdlib.o \
-             $(USER_LIBDIR)/libgen.o $(USER_LIBDIR)/regex.o $(USER_LIBDIR)/malloc.o \
-             $(USER_LIBDIR)/env.o $(USER_LIBDIR)/dirent.o \
-             $(USER_LIBDIR)/signal.o $(USER_LIBDIR)/write_all.o \
-             $(USER_LIBDIR)/stdio.o $(USER_LIBDIR)/exit.o
+LIBC_OBJS := $(USER_SYSCALLS) $(addprefix $(USER_LIBDIR)/,$(addsuffix .o,$(LIBC_SOURCES)))
 
 $(USER_OBJS) $(USER_CRT) $(LIBC_OBJS) $(USER_TEST_LIBC_OBJS): CFLAGS := $(USER_CFLAGS)
 $(USER_SYSCALLS) $(USER_LIBDIR)/sys.o $(USER_LIBDIR)/signal.o: CPPFLAGS += -I$(ARCH_DIR)/include

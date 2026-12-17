@@ -19,6 +19,7 @@
 #define __NR_recvfrom       45
 #define __NR_bind           49
 #define __NR_clone          56
+#define __NR_fork           57
 #define __NR_execve         59
 #define __NR_exit           60
 #define __NR_wait4          61

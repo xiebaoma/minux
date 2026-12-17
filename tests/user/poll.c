@@ -179,6 +179,8 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 
+	/* The pipe timeout case deliberately uses fd 0, including when launched with stdin. */
+	close(STDIN_FILENO);
 	test_pipe_events();
 	test_multiple_waits();
 	test_timeout_and_errors();

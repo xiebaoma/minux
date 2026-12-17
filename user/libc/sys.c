@@ -16,6 +16,10 @@
 #include "syscall_internal.h"
 
 _Static_assert(sizeof(struct stat) == sizeof(struct minux_stat), "stat size");
+_Static_assert(offsetof(struct stat, st_mode) == offsetof(struct minux_stat, st_mode) &&
+	       offsetof(struct stat, st_nlink) == offsetof(struct minux_stat, st_nlink) &&
+	       offsetof(struct stat, st_blksize) == offsetof(struct minux_stat, st_blksize),
+	       "stat mode, nlink and blksize offsets");
 _Static_assert(offsetof(struct stat, st_size) == offsetof(struct minux_stat, st_size),
 	       "stat st_size offset");
 _Static_assert(offsetof(struct stat, st_blocks) == offsetof(struct minux_stat, st_blocks),

@@ -10,5 +10,6 @@ const char *x86_timer_init(const struct x86_acpi_platform *platform);
 /* Arm the first tick after the scheduler is ready, with local interrupts disabled. */
 void x86_timer_start(void);
 void x86_timer_interrupt(void);
+void x86_lapic_eoi(void);
 
 #endif

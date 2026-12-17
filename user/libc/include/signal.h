@@ -11,6 +11,9 @@ typedef minux_sighandler_t sighandler_t;
 struct sigaction {
 	sighandler_t sa_handler;
 	unsigned long sa_flags;
+#ifdef __x86_64__
+	void (*sa_restorer)(void);
+#endif
 	sigset_t sa_mask;
 };
 

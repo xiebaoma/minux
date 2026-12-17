@@ -24,6 +24,7 @@
 #define PTE_DIRTY (UINT64_C(1) << 6)
 #define PTE_LARGE (UINT64_C(1) << 7)
 #define PTE_PAT_4K (UINT64_C(1) << 7)
+#define PTE_COW (UINT64_C(1) << 9) /* Available to software. */
 #define PTE_NX (UINT64_C(1) << 63)
 #define PTE_ADDRESS_MASK UINT64_C(0x000ffffffffff000)
 
@@ -418,8 +419,8 @@ bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
     return true;
 }
 
-struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
-                               unsigned int *access)
+static const uint64_t *find_user_leaf(const struct arch_pgd *pgd, uintptr_t va,
+                                      unsigned int *access)
 {
     if (!pgd || !user_address(va))
         return NULL;
@@ -428,7 +429,8 @@ struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
     unsigned int permissions = VM_ACCESS_MASK;
 
     for (unsigned int shift = X86_PML4_SHIFT;; shift -= PT_INDEX_BITS) {
-        uint64_t entry = table->entries[table_index(va, shift)];
+        const uint64_t *slot = &table->entries[table_index(va, shift)];
+        uint64_t entry = *slot;
 
         if ((entry & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER))
             return NULL;
@@ -438,13 +440,97 @@ struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
             permissions &= ~VM_EXEC;
         if (shift == PAGE_SHIFT) {
             if (access)
-                *access = permissions;
-            return virt_to_page(arch_phys_to_virt(entry & PTE_ADDRESS_MASK));
+                *access = permissions | ((entry & PTE_COW) ? PGD_COW : 0);
+            return slot;
         }
         if (entry & PTE_LARGE)
             return NULL;
         table = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
     }
+}
+
+struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
+                               unsigned int *access)
+{
+    const uint64_t *entry = find_user_leaf(pgd, va, access);
+
+    return entry ? virt_to_page(arch_phys_to_virt(*entry & PTE_ADDRESS_MASK)) : NULL;
+}
+
+static uint64_t write_protect(uint64_t entry)
+{
+    return (entry & PTE_WRITABLE) ? (entry & ~PTE_WRITABLE) | PTE_COW : entry;
+}
+
+static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
+{
+    if (!(entry & PTE_PRESENT))
+        return true;
+    BUG_ON(!(entry & PTE_USER));
+    void *mapped = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+
+    if (shift == PAGE_SHIFT) {
+        if (!get_page(virt_to_page(mapped)))
+            return false;
+        *dst = write_protect(entry);
+        return true;
+    }
+    BUG_ON(entry & PTE_LARGE);
+    struct page *page = alloc_pages(0);
+
+    if (!page)
+        return false;
+    struct x86_page_table *child = memset(page_address(page), 0, PAGE_SIZE);
+    const struct x86_page_table *source = mapped;
+
+    /* Attach the child table before copying so a failed fork can free it. */
+    *dst = page_to_phys(page) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    for (unsigned int i = 0; i < PT_ENTRIES; i++) {
+        if (!clone_user_entry(&child->entries[i], source->entries[i], shift - PT_INDEX_BITS))
+            return false;
+    }
+    return true;
+}
+
+static void protect_user_entry(uint64_t *slot, unsigned int shift)
+{
+    uint64_t entry = *slot;
+
+    if (!(entry & PTE_PRESENT))
+        return;
+    if (shift == PAGE_SHIFT) {
+        *slot = write_protect(entry);
+        return;
+    }
+    struct x86_page_table *child = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+
+    for (unsigned int i = 0; i < PT_ENTRIES; i++)
+        protect_user_entry(&child->entries[i], shift - PT_INDEX_BITS);
+}
+
+bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
+{
+    unsigned int index = table_index(X86_USER_BASE, X86_PML4_SHIFT);
+
+    /* The user slot is private; the other root entries share the kernel. */
+    BUG_ON(dst->root.entries[index]);
+    if (!clone_user_entry(&dst->root.entries[index], src->root.entries[index], X86_PML4_SHIFT))
+        return false;
+    /* Commit the parent's write protection only after cloning succeeds. */
+    protect_user_entry(&src->root.entries[index], X86_PML4_SHIFT);
+    if (pgd_active(src))
+        write_cr3(pgd_phys(src));
+    return true;
+}
+
+void arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
+{
+    uint64_t *entry = (uint64_t *)find_user_leaf(pgd, va, NULL);
+
+    BUG_ON(!entry || !(*entry & PTE_COW));
+    *entry = page_to_phys(page) | (*entry & ~(PTE_ADDRESS_MASK | PTE_COW)) | PTE_WRITABLE;
+    if (pgd_active(pgd))
+        invalidate_page(va);
 }
 
 static bool table_empty(const struct x86_page_table *table)
