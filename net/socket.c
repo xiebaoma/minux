@@ -169,10 +169,16 @@ static void dgram_release(struct file *file)
 	kfree(sock);
 }
 
-static const struct stream_operations dgram_file_ops = {
-	.read = dgram_read, .write = dgram_write,
-	.poll = dgram_poll, .stat = dgram_stat, .release = dgram_release,
-};
+static struct stream_operations dgram_file_ops;
+
+void net_socket_init(void)
+{
+	dgram_file_ops.read = dgram_read;
+	dgram_file_ops.write = dgram_write;
+	dgram_file_ops.poll = dgram_poll;
+	dgram_file_ops.stat = dgram_stat;
+	dgram_file_ops.release = dgram_release;
+}
 
 static int get_dgram_file(int fd, struct file **out)
 {

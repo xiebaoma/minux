@@ -23,6 +23,7 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertEqual(default, plan("ARCH=riscv").stdout)
         self.assertIn("-kernel build/minux.elf", default)
         self.assertNotIn("-DCONFIG_SELFTEST", default)
+        self.assertNotIn("tests/runner.c", default)
 
     def test_x86_64_builds_loader_and_kernel(self):
         build = plan("ARCH=x86_64", goal="all").stdout
@@ -35,7 +36,11 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("build-x86_64/initramfs.cpio", build)
         self.assertIn("mm/buddy.c", build)
         self.assertIn("mm/slab.c", build)
+        self.assertIn('"init/main.c"', build)
+        self.assertIn('"kernel/hwinfo.c"', build)
+        self.assertIn('"net/device.c"', build)
         self.assertIn("::/EFI/BOOT/MINUX.ELF", build)
+        self.assertNotIn("-DCONFIG_SELFTEST", build)
         self.assertNotIn("CONFIG_X86_USER_TEST", build)
         self.assertNotIn("arch/riscv/", build)
         self.assertNotIn("disk.ext2", build)
@@ -63,7 +68,11 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("arch/x86_64/trap_entry.S", normal)
         self.assertNotIn("CONFIG_X86_PAGE_FAULT_TEST", normal)
         self.assertNotIn("page_fault.o", normal)
+        self.assertNotIn("arch/x86_64/tests/start.c", normal)
         self.assertIn("CONFIG_X86_PAGE_FAULT_TEST", fault)
+        self.assertIn("-DCONFIG_SELFTEST", fault)
+        self.assertIn('"init/main.c"', fault)
+        self.assertIn("arch/x86_64/tests/start.c", fault)
         self.assertIn("build-x86_64/fault-test/minux.elf", fault)
         self.assertIn("build-x86_64/fault-test/boot-fat32.img", fault)
         self.assertNotIn('"build-x86_64/minux.elf"', fault)
@@ -104,6 +113,7 @@ class BuildSelectionTest(unittest.TestCase):
         selftest = plan("ARCH=riscv", "TEST=1").stdout
         self.assertIn("-kernel build/test/minux.elf", selftest)
         self.assertIn("-DCONFIG_SELFTEST", selftest)
+        self.assertIn("tests/runner.c", selftest)
         for name in ("test_hwinfo_riscv", "test_sv39", "sv39_probe", "user_probe",
                      "user_fault_probe", "user_wait_probe"):
             obj = f"arch/riscv/tests/{name}.o"

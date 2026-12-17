@@ -1,3 +1,4 @@
+#include <minux/hwinfo.h>
 #include <minux/page.h>
 #include <minux/stddef.h>
 #include <minux/string.h>
@@ -137,12 +138,16 @@ static const struct acpi_header *map_sdt(const struct x86_boot_info *info, uint6
 }
 
 static const char *find_tables(const struct x86_boot_info *info, const struct acpi_header **madt,
-                               const struct acpi_header **hpet)
+                               const struct acpi_header **hpet, struct hw_info *hw)
 {
     const struct acpi_rsdp *rsdp = map_rsdp(info);
 
     if (!rsdp)
         return "invalid RSDP";
+
+    size_t rsdp_size = rsdp->revision >= 2 ? rsdp->length : X86_BOOT_RSDP_SIZE;
+
+    hw->firmware_blob = (struct hw_mem_range){info->rsdp, info->rsdp + rsdp_size};
 
     bool use_xsdt = rsdp->revision >= 2 && rsdp->xsdt_address;
     uint64_t address = use_xsdt ? rsdp->xsdt_address : rsdp->rsdt_address;
@@ -154,6 +159,13 @@ static const char *find_tables(const struct x86_boot_info *info, const struct ac
     root = map_sdt(info, address, root->length);
     if (!root || (root->length - sizeof(*root)) % entry_size)
         return "invalid ACPI root table length or checksum";
+
+    /* The root table's OEM table ID is the available ACPI platform identifier. */
+    size_t model_len = sizeof(root->oem_table_id);
+
+    while (model_len && root->oem_table_id[model_len - 1] == ' ')
+        model_len--;
+    hwinfo_set_model(hw, root->oem_table_id, model_len);
 
     for (size_t offset = sizeof(*root); offset < root->length; offset += entry_size) {
         uint64_t table_address = 0;
@@ -201,10 +213,11 @@ static uint64_t madt_lapic_address(const struct acpi_madt *madt)
     return address;
 }
 
-const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform)
+const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
+                          struct hw_info *hw)
 {
     const struct acpi_header *madt_header = NULL, *hpet_header = NULL;
-    const char *error = find_tables(info, &madt_header, &hpet_header);
+    const char *error = find_tables(info, &madt_header, &hpet_header, hw);
 
     if (error)
         return error;
@@ -239,6 +252,11 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
     if (!lapic_mmio)
         return "cannot map local APIC registers as UC";
 
+    uint32_t apic_id = *(const volatile uint32_t *)(lapic_mmio + LAPIC_ID) >> 24;
+
+    if (!hwinfo_add_cpu(hw, apic_id, true, true))
+        return "cannot record boot CPU APIC ID";
+
     const volatile uint64_t *hpet_mmio = x86_map_boot_mmio(info, hpet_base, HPET_REGISTER_SPACE);
 
     if (!hpet_mmio)
@@ -263,7 +281,7 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
     *platform = (struct x86_acpi_platform){
         .lapic_base = lapic_base,
         .hpet_base = hpet_base,
-        .apic_id = *(const volatile uint32_t *)(lapic_mmio + LAPIC_ID) >> 24,
+        .apic_id = apic_id,
         .hpet_period_fs = period,
         .legacy_pic = (madt->flags & MADT_PCAT_COMPAT) != 0,
     };

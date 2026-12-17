@@ -19,7 +19,7 @@ struct echo_waiter {
 	bool received;
 };
 
-static LIST_HEAD(echo_waiters);
+static struct list_head echo_waiters;
 static struct inet_dgram *ping_sockets[PING_ID_BUCKETS];
 static u16 next_ping_id = 1;
 
@@ -128,9 +128,15 @@ static int ping_send(struct inet_dgram *sock, struct sk_buff *skb, struct inet_e
 	return ipv4_output_route(skb, &route, dest.addr, IPPROTO_ICMP, 0);
 }
 
-const struct inet_dgram_ops icmp_dgram_ops = {
-	.bind = ping_bind, .unbind = ping_unbind, .send = ping_send,
-};
+struct inet_dgram_ops icmp_dgram_ops;
+
+void icmp_init(void)
+{
+	INIT_LIST_HEAD(&echo_waiters);
+	icmp_dgram_ops.bind = ping_bind;
+	icmp_dgram_ops.unbind = ping_unbind;
+	icmp_dgram_ops.send = ping_send;
+}
 
 static struct echo_waiter *find_echo(u32 peer, u16 id, u16 seq)
 {

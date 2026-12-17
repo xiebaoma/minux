@@ -2,7 +2,6 @@
 #include <minux/memblock.h>
 #include <minux/page.h>
 #include <minux/printk.h>
-#include <minux/selftest.h>
 #include <minux/string.h>
 #include "test.h"
 

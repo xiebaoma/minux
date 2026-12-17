@@ -6,7 +6,7 @@
  * 全局 boot_hwinfo（配合 boot_memblock 描述物理内存与保留区）。
  *
  * 约定：
- * - boot_hwinfo 位于内核 BSS，在开启分页前填充完毕。
+ * - boot_hwinfo 位于内核 BSS，在进入通用 start_kernel 前填充完毕。
  * - 字段仅保存数值、定长字符串与物理区间，不保存指向 DTB 或固件内存的裸指针。
  * - 架构私有控制器细节（如 PLIC 上下文、LAPIC/IOAPIC 覆盖表等）不进入此结构。
  */

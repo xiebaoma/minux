@@ -6,9 +6,13 @@
 #include <minux/console.h>
 #include <minux/fs.h>
 #include <minux/hwinfo.h>
+#include <minux/init.h>
+#include <minux/irq.h>
 #include <minux/printk.h>
 #include <minux/reboot.h>
 #include <minux/string.h>
+#include <minux/task.h>
+#include <minux/timer.h>
 #include "test.h"
 
 struct test_suite {
@@ -50,12 +54,7 @@ static enum {
 	EXT2_PERSIST_SHELL,
 } ext2_persistence;
 
-bool selftest_ext2_shell_mode(void)
-{
-	return ext2_persistence == EXT2_PERSIST_SHELL;
-}
-
-void selftest_parse_bootargs(void)
+static void parse_bootargs(void)
 {
 	char mode[32];
 
@@ -124,7 +123,7 @@ static void run_suite(const char *name, void (*run)(void))
 	all_failures += failures;
 }
 
-void run_selftests(void)
+static void run_early_tests(void)
 {
 	if (ext2_persistence == EXT2_PERSIST_SHELL)
 		return;
@@ -133,7 +132,7 @@ void run_selftests(void)
 		run_suite(suites[i].name, suites[i].run);
 }
 
-void run_rootfs_selftests(void)
+static void run_rootfs_tests(void)
 {
 	if (ext2_persistence == EXT2_PERSIST_SHELL || test_user_network)
 		return;
@@ -161,7 +160,7 @@ void run_rootfs_selftests(void)
 	run_suite("user wait", test_user_wait);
 }
 
-void run_runtime_selftests(void)
+static void run_runtime_tests(void)
 {
 	if (test_user_network)
 		return;
@@ -181,7 +180,7 @@ void run_runtime_selftests(void)
 		run_suite("virtio-net", test_virtio_net);
 }
 
-void run_network_selftests(void)
+static void run_network_tests(void)
 {
 	if (ext2_persistence == EXT2_PERSIST_SHELL)
 		return;
@@ -203,4 +202,54 @@ void run_network_selftests(void)
 	test_puts(all_failures ? " passed, FAILED ====\n" : " passed, all OK ====\n");
 	/* 串口集成测试依赖 exec 和 exit 的进程跟踪日志。 */
 	console_loglevel = CONSOLE_LOGLEVEL_ALL;
+}
+
+__noreturn void run_selftests(void)
+{
+	parse_bootargs();
+	selftest_report_boot_reservations();
+
+	kernel_init_memory();
+	kernel_init_tasks();
+	run_early_tests();
+	kernel_init_rootfs();
+	run_rootfs_tests();
+	kernel_init_irqs();
+	run_runtime_tests();
+	kernel_start_network();
+	run_network_tests();
+
+	/* 串口回归的计时窗口从 /init 启动开始。 */
+	unsigned long flags = arch_local_irq_save();
+	unsigned long shell_start = timer_ticks();
+
+	kernel_start_init();
+	arch_local_irq_restore(flags);
+
+	bool reported_tick = false;
+
+	for (;;) {
+		unsigned long current;
+
+		task_idle_once();
+		if (ext2_persistence == EXT2_PERSIST_SHELL && !task_has_user_tasks()) {
+			struct vfsmount *mnt = vfs_root.mnt;
+
+			vfs_set_root(NULL);
+			vfs_umount_tree(mnt);
+			machine_power_off();
+		}
+		current = timer_ticks() - shell_start;
+		if (!reported_tick && current >= TIMER_HZ) {
+			pr_info("timer: %u ticks\n", TIMER_HZ);
+			reported_tick = true;
+		}
+		/* 保留第二次定时器检查，让完整的串口脚本先执行到 shell 退出。 */
+		if (current >= 2 * TIMER_HZ && !task_has_user_tasks()) {
+			pr_info("timer: %lu ticks\n", current);
+			machine_power_off();
+		}
+		if (current >= 15 * TIMER_HZ)
+			machine_power_off();
+	}
 }

@@ -150,7 +150,12 @@ static int udp_send(struct inet_dgram *sock, struct sk_buff *skb, struct inet_en
 	return ipv4_output_route(skb, &route, dst.addr, IPPROTO_UDP, 0);
 }
 
-const struct inet_dgram_ops udp_dgram_ops = {
-	.header_len = UDP_HEADER_LEN,
-	.bind = udp_bind, .unbind = udp_unbind, .send = udp_send,
-};
+struct inet_dgram_ops udp_dgram_ops;
+
+void udp_init(void)
+{
+	udp_dgram_ops.header_len = UDP_HEADER_LEN;
+	udp_dgram_ops.bind = udp_bind;
+	udp_dgram_ops.unbind = udp_unbind;
+	udp_dgram_ops.send = udp_send;
+}

@@ -64,7 +64,7 @@ OpenSBI (a0=hartid, a1=dtb_pa)
   ▼  arch/riscv/virt.c :: virt_probe_devices()
 4. 第 2 次 fdt_walk()：扫描 /soc 外设与 /chosen/stdout-path，填充外设、控制台与 PLIC
   │
-  ▼  paging_init() → start_kernel()
+  ▼  riscv_paging_init() → riscv_paging_finish() → start_kernel()
 5. 收集早期 MMIO 并建立 Sv39 页表、切到高半地址；此后内核不再访问 DTB
 ```
 

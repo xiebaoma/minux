@@ -26,7 +26,7 @@ Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网
 
 启动顺序在 [init/main.c](../init/main.c) 中固定为三步：
 
-1. `loopback_init()` 在 buddy/slab 与任务系统就绪后注册 `lo`。
+1. `net_init()` 在 buddy/slab 与任务系统就绪后初始化网络子系统并注册 `lo`。
 2. `platform_init_irqs()` 扫描 DTB 探测 `virtio-net` 设备，完成特性协商（`VIRTIO_NET_F_MAC`）、读取设备 MAC、投递 16 个 RX 缓冲区、注册 `eth0`，并向 PLIC 打开该设备中断；若启动未启用网络设备，则不存在 `eth0`，仅 `lo` 可用。
 3. `net_start()` 选定 `lo` 和 `eth0`，从启动命令行读取 IPv4 配置，再创建内核收包线程 `net_worker`。
 

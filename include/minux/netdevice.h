@@ -30,7 +30,8 @@ struct net_device {
 /* 注册后的设备及名称在内核运行期间有效。按名称查找返回借用指针。 */
 int netdev_register(struct net_device *dev);
 struct net_device *netdev_get_by_name(const char *name);
-int loopback_init(void);
+/* 启动时初始化网络子系统，注册回环设备；在设备探测和中断之前调用一次。 */
+int net_init(void);
 /* 读取静态 IPv4 配置并启动收包线程，调用者关闭本地中断。 */
 int net_start(void);
 

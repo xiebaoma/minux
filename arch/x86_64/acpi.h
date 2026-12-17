@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct x86_boot_info;
+struct hw_info;
 
 struct x86_acpi_platform {
     uint64_t lapic_base;
@@ -14,7 +15,8 @@ struct x86_acpi_platform {
     bool legacy_pic;
 };
 
-/* Discover and map the boot CPU's xAPIC and the first HPET block. */
-const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform);
+/* Discover and map the boot CPU's xAPIC and the first HPET block. Record common firmware data. */
+const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
+                          struct hw_info *hw);
 
 #endif

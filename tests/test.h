@@ -16,6 +16,7 @@ void check(bool ok, const char *what);
 
 /* 自测输出直接使用早期控制台。 */
 void test_puts(const char *s);
+void selftest_report_boot_reservations(void);
 
 /* 用物理页本身记录分配，以便在真实内存耗尽条件下测试回滚。 */
 struct test_held_page;

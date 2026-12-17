@@ -41,6 +41,11 @@ static inline bool ipv4_on_link(const struct ipv4_config *config, u32 addr)
 	return (addr & config->netmask) == (config->addr & config->netmask);
 }
 
+int loopback_init(void);
+void net_rx_init(void);
+void icmp_init(void);
+void udp_init(void);
+void net_socket_init(void);
 void net_rx_wake(void);
 bool net_rx_ready(void);
 void ethernet_input(struct sk_buff *skb);

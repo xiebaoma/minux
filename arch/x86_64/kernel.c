@@ -1,15 +1,11 @@
-#include <minux/buddy.h>
 #include <minux/console.h>
-#include <minux/elf.h>
-#include <minux/fs.h>
-#include <minux/irq.h>
+#include <minux/hwinfo.h>
+#include <minux/init.h>
 #include <minux/memblock.h>
 #include <minux/page.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
 #include <minux/reboot.h>
-#include <minux/slab.h>
-#include <minux/task.h>
 #include "acpi.h"
 #include "boot.h"
 #include "cpu.h"
@@ -27,10 +23,15 @@
 #define UART_DLAB 0x80
 #define UART_8N1 0x03
 #define UART_TX_EMPTY 0x20
+#define UART_CLOCK_HZ 1843200U
+#define UART_REGISTER_COUNT 8
 #define EFI_MEMORY_DESCRIPTOR_VERSION 1
 #define EFI_MEMORY_RUNTIME (UINT64_C(1) << 63)
 
 _Static_assert(PAGE_SIZE == X86_BOOT_PAGE_SIZE, "x86 boot page size");
+
+static struct x86_acpi_platform acpi_platform;
+static const char *acpi_error;
 
 static void serial_init(void)
 {
@@ -106,40 +107,6 @@ _Noreturn void x86_kernel_exception(const struct pt_regs *frame, uint64_t cr2)
     machine_halt();
 }
 
-#ifdef CONFIG_X86_MEMORY_TEST
-void x86_run_memory_tests(void);
-#endif
-
-#ifdef CONFIG_X86_TIMER_TEST
-void x86_run_timer_tests(void);
-#endif
-
-#ifdef CONFIG_X86_SCHED_TEST
-void x86_run_sched_tests(void);
-#endif
-
-#ifdef CONFIG_X86_USER_TEST
-void x86_run_user_tests(void);
-#endif
-
-#ifdef CONFIG_X86_PAGE_FAULT_TEST
-void x86_page_fault_probe(uint64_t address) __attribute__((visibility("hidden")));
-
-static void run_page_fault_test(void)
-{
-    /* A canonical address above the kernel's RAM direct map. */
-    const uint64_t address = X86_DIRECT_MAP_BASE + X86_DIRECT_MAP_SIZE + PAGE_SIZE;
-
-    serial_write("Minux: page fault selftest expected RIP=");
-    serial_hex((uintptr_t)x86_page_fault_probe);
-    serial_write(" CR2=");
-    serial_hex(address);
-    serial_write("\r\n");
-    x86_page_fault_probe(address);
-    serial_write("Minux: page fault selftest failed: write returned\r\n");
-}
-#endif
-
 static bool valid_boot_range(struct x86_boot_range range)
 {
     return range.size && range.base <= UINT64_MAX - range.size &&
@@ -195,6 +162,24 @@ static const char *init_boot_memblock(const struct x86_boot_info *info)
     return NULL;
 }
 
+static void init_boot_hwinfo(const struct x86_boot_info *info)
+{
+    hwinfo_init(&boot_hwinfo, HW_FW_UEFI_ACPI);
+    boot_hwinfo.kernel = (struct hw_mem_range){info->kernel.base, info->kernel.base + info->kernel.size};
+
+    /* COM1 is configured for output by polling a standard UART. */
+    boot_hwinfo.console = (struct hw_console_info){
+        .type = HW_CONSOLE_NS16550,
+        .regs = { .type = HW_RES_PIO, .start = COM1, .size = UART_REGISTER_COUNT },
+        .clock_hz = UART_CLOCK_HZ,
+        .reg_width = 1,
+    };
+    struct hw_device_info *uart = hwinfo_add_device(&boot_hwinfo, HW_DEV_UART, "COM1", "ns16550", false);
+
+    if (!uart || !hwinfo_device_add_resource(uart, HW_RES_PIO, COM1, UART_REGISTER_COUNT, 0))
+        panic("cannot record COM1 hardware information");
+}
+
 static void print_range(const char *name, u64 start, u64 end)
 {
     serial_write("Minux: ");
@@ -246,7 +231,30 @@ static void print_boot_memblock(const struct x86_boot_info *info)
     serial_write("\r\n");
 }
 
-_Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
+struct block_device *platform_probe_boot_disk(void)
+{
+    /* The current x86 platform boots from the embedded initramfs. */
+    return NULL;
+}
+
+void x86_platform_prepare_timer(void)
+{
+    if (acpi_error)
+        panic("cannot initialize interrupts: %s", acpi_error);
+
+    const char *timer_error = x86_timer_init(&acpi_platform);
+
+    if (timer_error)
+        panic("Minux: timer setup failed: %s", timer_error);
+}
+
+void platform_init_irqs(void)
+{
+    x86_platform_prepare_timer();
+    x86_timer_start();
+}
+
+_Noreturn void x86_64_boot_kernel(const struct x86_boot_info *info)
 {
     serial_init();
     serial_write("Minux v4.3 x86-64 kernel entered\r\n");
@@ -274,63 +282,15 @@ _Noreturn void x86_64_kernel_main(const struct x86_boot_info *info)
     serial_hex(X86_DIRECT_MAP_BASE);
     serial_write("\r\n");
 
-    struct x86_acpi_platform platform;
-
-    const char *acpi_error = x86_acpi_init(info, &platform);
+    init_boot_hwinfo(info);
+    acpi_error = x86_acpi_init(info, &acpi_platform, &boot_hwinfo);
     if (acpi_error)
         pr_warn("Minux: ACPI discovery failed: %s\n", acpi_error);
     else
         pr_info("Minux: ACPI APIC ID=%u LAPIC=0x%016llx HPET=0x%016llx HPET period=%u fs\n",
-                platform.apic_id, (unsigned long long)platform.lapic_base,
-                (unsigned long long)platform.hpet_base, platform.hpet_period_fs);
+                acpi_platform.apic_id, (unsigned long long)acpi_platform.lapic_base,
+                (unsigned long long)acpi_platform.hpet_base, acpi_platform.hpet_period_fs);
     print_boot_memblock(info);
 
-    if (!buddy_init(&boot_memblock))
-        panic("cannot initialize buddy allocator");
-    slab_init();
-    pr_info("Minux: buddy managed=%llu free=%llu slab ready\n",
-            buddy_managed_pages(), buddy_free_pages());
-
-#ifdef CONFIG_X86_MEMORY_TEST
-    x86_run_memory_tests();
-#elif defined(CONFIG_X86_PAGE_FAULT_TEST)
-    run_page_fault_test();
-#else
-    if (!acpi_error) {
-        const char *timer_error = x86_timer_init(&platform);
-
-        if (timer_error) {
-            pr_warn("Minux: timer setup failed: %s\n", timer_error);
-        } else {
-            task_init();
-#ifdef CONFIG_X86_SCHED_TEST
-            x86_run_sched_tests();
-#else
-            x86_timer_start();
-            arch_local_irq_enable();
-#ifdef CONFIG_X86_TIMER_TEST
-            x86_run_timer_tests();
-#elif defined(CONFIG_X86_USER_TEST)
-            x86_run_user_tests();
-#else
-            int root_err = rootfs_init(NULL);
-
-            if (root_err)
-                panic("cannot initialize root filesystem: %d", root_err);
-            unsigned long init_flags = arch_local_irq_save();
-            int init_err = start_init_process();
-
-            if (init_err)
-                panic("cannot start /init: %d", init_err);
-            task_idle_once();
-            arch_local_irq_restore(init_flags);
-            pr_info("Minux: x86 scheduler entering idle\n");
-            for (;;)
-                task_idle_once();
-#endif
-#endif
-        }
-    }
-#endif
-    machine_halt();
+    start_kernel();
 }
