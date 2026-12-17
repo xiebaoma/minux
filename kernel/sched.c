@@ -15,11 +15,11 @@
 
 struct task_struct boot_task;
 static struct task_struct *current_task;
-/* 启动任务进入 idle 循环后，仅在没有其他任务可运行时接手。 */
+/* Fallback task run only when run_queue is empty. */
 static struct task_struct *idle_task;
-/* 本地中断关闭时访问，按 FIFO 排列等待运行的普通任务。 */
+/* FIFO queue of runnable tasks; accessed with local IRQs disabled. */
 static struct list_head run_queue;
-/* 独立于 run_list，任务可以同时等待 I/O 和定时器。 */
+/* Deadline-sorted list, separate from run_list so tasks can wait on I/O and timers. */
 static struct list_head timed_waits;
 struct timed_wait {
 	struct list_head node;
@@ -27,7 +27,7 @@ struct timed_wait {
 	u64 deadline;
 };
 
-/* 单 hart 上，接手的任务会在再次调度前回收这个已退出的任务。 */
+/* Exited task deferred for reaping by the next scheduled task. */
 static struct task_struct *dead_task;
 
 void task_init(void)
@@ -63,6 +63,7 @@ void task_enqueue_runnable_locked(struct task_struct *task)
 	list_add_tail(&task->run_list, &run_queue);
 }
 
+/* Wake only if still in interruptible sleep to prevent duplicate enqueues. */
 void task_wake_interruptible_locked(struct task_struct *task)
 {
 	if (task && task->state == TASK_INTERRUPTIBLE) {
@@ -79,6 +80,7 @@ void task_wake_interruptible(struct task_struct *task)
 	arch_local_irq_restore(flags);
 }
 
+/* Context switch to next; caller must have local IRQs disabled. */
 void task_switch(struct task_struct *next)
 {
 	struct task_struct *prev = current_task;
@@ -106,6 +108,7 @@ void task_switch(struct task_struct *next)
 	finish_task_switch();
 }
 
+/* Pick head of FIFO run_queue, or fall back to idle if current cannot run. */
 static void schedule_irq_disabled(void)
 {
 	if (!list_empty(&run_queue)) {
@@ -130,7 +133,7 @@ void task_idle_once(void)
 
 	BUG_ON(current_task != &boot_task);
 	idle_task = &boot_task;
-	/* 关中断检查队列，由架构等待入口接收随后到达的中断。 */
+	/* Check run_queue with IRQs disabled so wakeup interrupts are not missed. */
 	if (list_empty(&run_queue))
 		arch_wait_for_interrupt();
 	else
@@ -138,6 +141,7 @@ void task_idle_once(void)
 	arch_local_irq_restore(flags);
 }
 
+/* Uninterruptible wait; check condition and enqueue atomically with IRQs disabled. */
 void wait_event(struct wait_queue *queue, bool (*ready)(void *), void *arg)
 {
 	unsigned long flags = arch_local_irq_save();
@@ -159,6 +163,7 @@ static u64 next_wait_deadline(void)
 	return list_first_entry(&timed_waits, struct timed_wait, node)->deadline;
 }
 
+/* Insert sorted by deadline; reprogram timer if this becomes the earliest. */
 static void add_timed_wait(struct timed_wait *wait)
 {
 	struct list_head *pos;
@@ -172,6 +177,7 @@ static void add_timed_wait(struct timed_wait *wait)
 		timer_set_wakeup(wait->deadline);
 }
 
+/* Wake expired waiters and return the next upcoming deadline. */
 u64 expire_timed_waits(u64 now)
 {
 	while (!list_empty(&timed_waits)) {
@@ -185,6 +191,7 @@ u64 expire_timed_waits(u64 now)
 	return TIMER_NO_DEADLINE;
 }
 
+/* Interruptible wait with optional deadline; queue may be NULL for poll waiters. */
 int wait_event_interruptible_until(struct wait_queue *queue, bool (*ready)(void *),
 				   void *arg, u64 deadline)
 {
@@ -216,6 +223,7 @@ int wait_event_interruptible_until(struct wait_queue *queue, bool (*ready)(void 
 			add_timed_wait(&wait);
 		schedule_irq_disabled();
 	}
+	/* Cancel timer entry if woken early by an event or signal. */
 	if (!list_empty(&wait.node)) {
 		bool first = timed_waits.next == &wait.node;
 
@@ -238,10 +246,12 @@ void wake_up_all(struct wait_queue *queue)
 	struct task_struct *task, *next;
 	struct wait_queue_entry *entry;
 
+	/* Wake direct single-queue waiters linked via task->run_list. */
 	list_for_each_entry_safe(task, next, &queue->tasks, run_list) {
 		list_del_init(&task->run_list);
 		task_enqueue_runnable_locked(task);
 	}
+	/* Wake indirect multi-queue waiters (e.g., poll) linked via wait_queue_entry. */
 	list_for_each_entry(entry, &queue->entries, node)
 		task_wake_interruptible_locked(entry->task);
 	arch_local_irq_restore(flags);
