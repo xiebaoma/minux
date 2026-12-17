@@ -48,7 +48,6 @@ void poll_wait(struct poll_table *table, struct wait_queue *queue)
 	table->waiters = waiter;
 }
 
-#ifdef CONFIG_USER_TASKS
 struct poll_request {
 	struct pollfd *fds;
 	size_t count;
@@ -182,4 +181,3 @@ long sys_ppoll(uintptr_t ufds, size_t nfds, uintptr_t utimeout,
 	}
 	return result;
 }
-#endif
