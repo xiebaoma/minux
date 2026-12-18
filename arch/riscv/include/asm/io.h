@@ -4,7 +4,7 @@
 #include <asm/page.h>
 
 //告诉设备缓冲区在哪
-/* QEMU virt 的 DMA 一致且与 RAM 物理地址相同。缓冲区由驱动连续分配。 */
+/* QEMU virt 的 DMA 一致且与 RAM 物理地址相同。调用者保证缓冲区有效且物理连续。 */
 static inline bool dma_address(const void *ptr, u64 *address)
 {
 	return arch_virt_to_phys(ptr, address);

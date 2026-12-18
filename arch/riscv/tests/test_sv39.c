@@ -1,6 +1,7 @@
 #include <asm/selftest.h>
 #include <asm/sv39.h>
 #include <minux/buddy.h>
+#include <minux/hwinfo.h>
 #include <minux/memblock.h>
 #include <minux/mm.h>
 #include <minux/paging.h>
@@ -138,13 +139,17 @@ static void test_active_paging(void)
 {
 	const uintptr_t hole = SV39_HIGH_START + PAGE_SIZE;
 	const uintptr_t old_text = 0x80200000;
+	const u64 dtb_pa = boot_hwinfo.firmware_blob.start;
+	const uintptr_t dtb = SV39_HIGH_START + dtb_pa;
 	const uintptr_t rodata = (uintptr_t)&rodata_word;
 	const uintptr_t data = (uintptr_t)&data_word;
 	const uintptr_t text = (uintptr_t)_kernel_start;
+	const struct sv39_table *active_root;
+	struct page *dtb_page;
 	struct probe_result result;
 	unsigned long satp;
 	uintptr_t pc, sp, stvec;
-	u64 root, phys;
+	u64 root_pa, phys;
 
 	asm volatile("csrr %0, satp" : "=r"(satp));
 	check(satp >> 60 == 8, "Sv39: hardware is using Sv39");
@@ -156,17 +161,33 @@ static void test_active_paging(void)
 	      "Sv39: execution and the kernel stack use high addresses");
 	check(stvec >= SV39_HIGH_START && stvec == (uintptr_t)riscv_trap_entry,
 	      "Sv39: the active trap entry uses its high address");
+	root_pa = (satp & ((1UL << 44) - 1)) << PAGE_SHIFT;
+	active_root = root_pa ? arch_phys_to_virt(root_pa) : NULL;
 	check(text >= SV39_HIGH_START && arch_virt_to_phys((const void *)text, &phys) &&
-	      phys == old_text,
+	      phys == old_text && resolves(active_root, text, old_text, SV39_READ | SV39_EXEC),
 	      "Sv39: high kernel text maps to the physical boot address");
-	root = (satp & ((1UL << 44) - 1)) << PAGE_SHIFT;
-	check(root && arch_virt_to_phys(arch_phys_to_virt(root), &phys) &&
-	      phys == root && boot_page_reserved(root),
+	check(active_root && arch_virt_to_phys(active_root, &phys) && phys == root_pa &&
+	      resolves(active_root, (uintptr_t)active_root, root_pa, SV39_READ | SV39_WRITE) &&
+	      boot_page_reserved(root_pa),
 	      "Sv39: root is accessible at a high address and reserved from buddy");
-	check(!arch_virt_to_phys((void *)old_text, &phys),
+	check(!sv39_lookup(active_root, old_text, NULL, NULL),
 	      "Sv39: the boot identity mapping is gone");
-	check(!arch_virt_to_phys((void *)hole, &phys),
-	      "Sv39: a hole does not translate through the kernel mapping");
+	check(!arch_virt_to_phys((void *)old_text, &phys) &&
+	      !arch_virt_to_phys((void *)SV39_LOW_END, &phys) &&
+	      !arch_virt_to_phys((void *)(SV39_HIGH_START - 1), &phys) &&
+	      !virt_to_page((void *)old_text),
+	      "Sv39: low and noncanonical addresses are outside the linear window");
+	check(arch_virt_to_phys((void *)SV39_HIGH_START, &phys) && phys == 0 &&
+	      arch_virt_to_phys((void *)~(uintptr_t)0, &phys) && phys == SV39_LOW_END - 1,
+	      "Sv39: linear conversion accepts the first and last bytes of the high half");
+	check(arch_virt_to_phys((void *)hole, &phys) && phys == PAGE_SIZE &&
+	      !virt_to_page((void *)hole) && !sv39_lookup(active_root, hole, NULL, NULL),
+	      "Sv39: an unmapped non-RAM hole has a linear offset and no page descriptor");
+	dtb_page = virt_to_page((void *)dtb);
+	check(arch_virt_to_phys((void *)dtb, &phys) && phys == dtb_pa &&
+	      !sv39_lookup(active_root, dtb, NULL, NULL) && dtb_page &&
+	      page_to_phys(dtb_page) == dtb_pa - dtb_pa % PAGE_SIZE && !free_pages(dtb_page, 0),
+	      "Sv39: an unmapped DTB RAM page has a reserved descriptor");
 
 	result = sv39_probe_read(hole);
 	check(result.cause == 13 && result.address == hole,
