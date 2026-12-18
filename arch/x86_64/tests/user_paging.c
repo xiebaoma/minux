@@ -92,11 +92,11 @@ static void test_root_isolation(void)
 
     uintptr_t kernel_va = (uintptr_t)page_address(a_page);
 
-    check(arch_user_limit() == X86_USER_LIMIT &&
+    check(arch_user_base() == PAGE_SIZE && arch_user_limit() == X86_USER_LIMIT &&
           !arch_pgd_user_page(a, X86_USER_BASE - PAGE_SIZE, NULL) &&
           !arch_pgd_user_page(a, arch_user_limit(), NULL) &&
           !arch_pgd_user_page(a, kernel_va, NULL),
-          "user paging: lookup rejects addresses outside the reserved slot");
+          "user paging: lookup rejects page zero, noncanonical and kernel addresses");
     test_rejected_maps(a, va, a_page);
 
     unsigned long flags = arch_local_irq_save();
@@ -118,7 +118,7 @@ static void test_root_isolation(void)
 
     check(a_cr3 != b_cr3 && a_cr3 != boot_cr3 && b_cr3 != boot_cr3 &&
           x86_read_cr3() == boot_cr3 && !boot_entries[va >> X86_PML4_SHIFT],
-          "user paging: CR3 switches between private roots and restores the empty kernel slot");
+          "user paging: CR3 switches between private roots and restores the kernel root");
     check(first == 0x11 && second == 0x22 && restored == 0xa1 &&
           *(const u64 *)page_address(a_page) == 0xa1 && *(const u64 *)page_address(b_page) == 0xb2,
           "user paging: hardware reads and writes at the same VA remain independent");
@@ -130,9 +130,8 @@ out:
     check(buddy_free_pages() == baseline, "user paging: destroy both roots, private tables and data");
 }
 
-static void test_unmap(void)
+static void test_unmap(uintptr_t va, unsigned int empty_tables)
 {
-    const uintptr_t va = X86_USER_BASE + (1UL << 21);
     const uintptr_t last = arch_user_limit() - PAGE_SIZE;
     const u64 baseline = buddy_free_pages();
     struct arch_pgd *pgd = arch_pgd_alloc();
@@ -188,13 +187,14 @@ static void test_unmap(void)
     before = buddy_free_pages();
     arch_pgd_unmap_range(pgd, va, va + 2 * PAGE_SIZE);
     check(!arch_pgd_user_page(pgd, va, NULL) && !arch_pgd_user_page(pgd, va + PAGE_SIZE, NULL) &&
-          buddy_free_pages() == before + 3 && arch_pgd_user_page(pgd, va - PAGE_SIZE, NULL) == left,
-          "user paging: removing the last two leaves reclaims their empty table");
+          buddy_free_pages() == before + 2 + empty_tables &&
+          arch_pgd_user_page(pgd, va - PAGE_SIZE, NULL) == left,
+          "user paging: removing the last two leaves reclaims their empty tables");
 
-    arch_pgd_unmap_range(pgd, PAGE_SIZE, arch_user_limit());
+    arch_pgd_unmap_range(pgd, 0, arch_user_limit());
     check(!arch_pgd_user_page(pgd, va - PAGE_SIZE, NULL) && !arch_pgd_user_page(pgd, last, NULL) &&
           buddy_free_pages() == baseline - 1,
-          "user paging: a sparse unmap across the user slot reclaims every private sub-table");
+          "user paging: a sparse unmap across the user half reclaims every private sub-table");
 out:
     arch_pgd_free(pgd);
     check(buddy_free_pages() == baseline, "user paging: unmap test restores the free-page count");
@@ -203,5 +203,6 @@ out:
 void test_x86_user_paging(void)
 {
     test_root_isolation();
-    test_unmap();
+    test_unmap(UINT64_C(1) << 21, 1);
+    test_unmap(UINT64_C(1) << X86_PML4_SHIFT, 3);
 }

@@ -11,7 +11,8 @@
 #include "syscall_internal.h"
 
 #define PAGE_BYTES 4096UL
-#define UNMAPPED_LOW UINT64_C(0x00007f8000000000)
+#define UNMAPPED_LOW PAGE_BYTES
+#define PML4_SPAN (UINT64_C(1) << 39)
 #define KERNEL_DIRECT UINT64_C(0xffff800000000000)
 
 static const char expected_input[] = "minux v4.5 initramfs read ok\n";
@@ -192,27 +193,46 @@ static int run_shell_abi_probe(void)
         errno != EINVAL)
         return 9;
 
-    /* A kernel read into a shared data page must resolve COW just like a user store. */
-    char *shared = mmap(NULL, PAGE_BYTES, PROT_READ | PROT_WRITE,
+    /* Place shared pages on both sides of the first PML4 boundary. */
+    const size_t length = 3 * PAGE_BYTES;
+    char *hint = (void *)(uintptr_t)(PML4_SPAN - PAGE_BYTES);
+    char *shared = mmap(hint, length, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     int fds[2], status;
 
-    if (shared == MAP_FAILED || pipe(fds) != 0)
+    if (shared != hint || pipe(fds) != 0)
         return 5;
-    shared[0] = 'A';
+    char *cross = shared + PAGE_BYTES - 1;
+    volatile char *parent_page = shared + 2 * PAGE_BYTES;
+
+    cross[0] = 'A';
+    cross[1] = 'a';
+    *parent_page = 'C';
     long child = __syscall0(__NR_fork);
 
     if (child < 0)
         return 6;
     if (!child) {
-        if (close(fds[1]) || read(fds[0], shared, 1) != 1 || shared[0] != 'B')
+        /* A kernel read must resolve COW in both root slots. */
+        if (close(fds[1]) || read(fds[0], cross, 2) != 2 ||
+            cross[0] != 'B' || cross[1] != 'b' || *parent_page != 'C')
             _exit(7);
         _exit(37);
     }
-    if (close(fds[0]) || write(fds[1], "B", 1) != 1 || close(fds[1]) ||
+    /* Resolve COW in the parent's later slot before waking the child. */
+    *parent_page = 'D';
+    if (close(fds[0]) || write(fds[1], "Bb", 2) != 2 || close(fds[1]) ||
         waitpid((pid_t)child, &status, 0) != child || !WIFEXITED(status) ||
-        WEXITSTATUS(status) != 37 || shared[0] != 'A' || munmap(shared, PAGE_BYTES))
+        WEXITSTATUS(status) != 37 || cross[0] != 'A' || cross[1] != 'a' ||
+        *parent_page != 'D' || munmap(shared, length))
         return 8;
+
+    char *replacement = mmap(hint, length, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (replacement != hint || replacement[PAGE_BYTES - 1] || replacement[PAGE_BYTES] ||
+        replacement[2 * PAGE_BYTES] || munmap(replacement, length))
+        return 10;
     return 0;
 }
 
