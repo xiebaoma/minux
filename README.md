@@ -6,6 +6,10 @@ Minux is a small Unix-like operating system with a monolithic kernel. It began a
 
 The RISC-V port runs in QEMU with an interactive shell, its own libc, persistent ext2 storage, and IPv4 networking with UDP and ICMP Echo. The x86-64 port boots through UEFI into the COM1 shell with an embedded RAM filesystem, validated in QEMU and on the G31XC-N100. [Roadmap](docs/ROADMAP.md)
 
+![Minux x86-64 running on the G31XC-N100 via COM1 serial console](docs/images/g31xc-n100-serial-shell.jpg)
+
+*Minux x86-64 booting via UEFI on the G31XC-N100, with the COM1 interactive shell connected to macOS.*
+
 ## Quick start
 
 Install the build tools for your host, then run the default RISC-V target in QEMU. [Build guide](docs/BUILD.md)

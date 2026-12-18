@@ -6,6 +6,10 @@ Minux 是一个采用宏内核设计的小型类 Unix 操作系统。项目最�
 
 RISC-V 版本可以在 QEMU 中进入交互式 shell，提供自带的 libc、ext2 持久存储，以及支持 UDP 和 ICMP Echo 的 IPv4 网络。x86-64 版本已在 QEMU 和 G31XC-N100 实机上通过 UEFI 启动内存根文件系统和 COM1 交互式 shell 验收。 [路线图](docs/ROADMAP.md)
 
+![Minux x86-64 在 G31XC-N100 实机上运行并通过 COM1 串口连接 macOS](docs/images/g31xc-n100-serial-shell.jpg)
+
+*Minux x86-64 通过 UEFI 在 G31XC-N100 实机启动，并在 macOS 串口终端运行 COM1 交互式 shell。*
+
 ## 快速开始
 
 准备好宿主机的构建工具后，在 QEMU 中运行默认的 RISC-V 版本。 [构建与运行指南](docs/BUILD.md)
