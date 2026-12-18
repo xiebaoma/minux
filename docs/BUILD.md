@@ -1,6 +1,6 @@
 # 构建与运行
 
-本文档说明在 macOS / Linux 与 Windows x64 宿主机上构建、运行和调试 Minux 的方法。
+本文档说明在 macOS / Linux 宿主机上构建、运行和调试 Minux 的方法。
 
 `make` 默认构建 RISC-V 内核，`make ARCH=x86_64` 构建 x86-64 内核及 UEFI 启动镜像。两种内核均包含用户态支持和带有 shell 的内置 initramfs，可通过对应的 `run` 目标启动。
 
@@ -199,87 +199,3 @@ cat /disk/note | cksum
 `lo` 使用 `127.0.0.1`。在 Minux shell 中运行 `ping -c 1 127.0.0.1` 测回环，启用 `NET=1` 后可运行 `ping -c 2 -W 1 10.0.2.2` 测网关。`-c` 指定发包次数，省略时持续发送，按 Ctrl-C 返回 shell。`-W` 指定每包等待秒数，默认 1 秒。命令接受数字 IPv4 地址，以单调时钟计算 RTT。有限次数运行全部收到应答时返回 0，有超时返回 1，参数或系统错误返回 2。
 
 `make test-network` 检查内核 ICMP Echo、shell 中 `ping` 和 `udpcat` 的收发、超时与 Ctrl-C，以及 UDP 双向收发、内存回收和 `eth0` 抓包。`udpcat` 测试还会把收到的数据经 `tee` 写入临时 ext2 镜像，重启后核对文件字节和 `cksum`。 [收发路径与抓包步骤](NET.md)
-
-### 用 `udpcat` 和宿主机交换数据报
-
-`udpcat IPv4 port` 从标准输入读到 EOF 后发送一个 UDP 数据报，负载可以是任意二进制数据，长度为 0 至 1472 字节。`udpcat -l [-W seconds] IPv4 port` 绑定本地地址和端口，收到一个数据报后原样写到标准输出并退出。端口范围为 1 至 65535，接收超时以正整数秒指定，省略 `-W` 会一直等待，可按 Ctrl-C 返回 shell。退出码 0 表示成功，1 表示接收超时，2 表示参数或 I/O 错误。
-
-在宿主机执行 `make run UDP_PORT=42001` 后，用下面的命令在 Minux 中接收并保存数据报。
-
-```sh
-udpcat -l -W 30 10.0.2.15 42001 | tee /disk/udp-note | cksum
-```
-
-另开一个宿主机终端，发送数据报并计算原始负载的校验值。
-
-```sh
-python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.sendto(b"minux udp\n", ("127.0.0.1", 42001))'
-printf 'minux udp\n' | cksum
-```
-
-两端会得到相同的校验值和字节数。重启 Minux 后执行 `cat /disk/udp-note` 和 `cksum /disk/udp-note` 可检查持久化结果。
-
-反向发送时，先在宿主机运行监听程序，绑定 `127.0.0.1:42002`。
-
-```sh
-python3 -c 'import socket, sys; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 42002)); s.settimeout(30); sys.stdout.buffer.write(s.recvfrom(1472)[0])'
-```
-
-在 Minux 中将同一文件发到宿主机网关地址。
-
-```sh
-udpcat 10.0.2.2 42002 < /disk/udp-note
-```
-
-发布验收可使用空的 `ARCH_BUILD_DIR`。例如，`make test all ARCH_BUILD_DIR=build/release-check PCAP=build/release-check/network.pcap V=1` 在单独目录构建自测和正式镜像，磁盘回归使用测试镜像副本。 [v4.0 发布基线与复现步骤](BASELINE-v4.0.md)
-
-### 在 CLion 中调试内核
-
-以 Makefile 项目打开仓库。在工具栏选中 **Minux QEMU (Debug Server)**，点 **Run**。也可以在项目终端运行 `make -f tools/clion-debug.mk debug`。QEMU 会暂停并在 `127.0.0.1:1234` 等待连接，串口输出和 Minux shell 都在启动它的终端里。
-
-在 `init/main.c` 的 `start_kernel()` 内打断点，选中 **Minux Kernel Debug**。在 CLion 2026.3 的工具栏上选择 **Minux RISC-V GDB**，再点 **Debug**。连接刚建立时，CPU 可能停在固件入口，点 **Resume** 可运行到内核断点。结束后在 QEMU 终端按 Ctrl-A 再按 `x` 退出。
-
-调试配置读取用 `-g -Og` 构建的 `build/debug/minux.elf`，默认挂载 `build/debug/disk.ext2`。
-
-调试 ICMP 时，可以在 `net/icmp.c` 的 `ping_send()` 中对 `set_checksum(icmp, len)` 这一行打断点，然后在 Minux shell 执行 `ping -c 1 127.0.0.1`。停住后可在 **Threads & Variables** 里查看调用栈和 `icmp`、`len` 等变量。
-
-#### 调试用户态程序
-
-在宿主机的项目目录生成目标程序的调试 ELF。例如，`make -f tools/clion-debug.mk user-symbols PROGRAM=cat` 生成 `build/debug/symbols/bin/cat`。省略 `PROGRAM` 会为所有自带命令生成符号，也会生成 `/init` 对应的 `build/debug/symbols/init.elf` 和 `/disk/bin/child` 对应的 `build/debug/symbols/child.elf`。符号文件须来自当前 QEMU 启动镜像所用的同一套构建产物。
-
-等 Minux 显示 `minux$`，暂停 CPU，在 CLion 的 **Debug → GDB** 标签页运行 `add-symbol-file /项目绝对路径/build/debug/symbols/bin/cat`，并在 `user/cat.c` 中打断点。恢复运行后，在 Minux shell 执行 `cat /proc/uptime`。每个新的 GDB 会话都要重新加载目标程序的符号。切换程序前，禁用上一程序的断点，并用 `remove-symbol-file` 加上符号文件的绝对路径卸载它。
-
-各用户程序复用同一段虚拟地址。要避免其他进程误触发断点，可先禁用用户态断点，用下面的 GDB 命令在 `cat` 的页表生效后停住。设置断点后恢复运行，再从 Minux shell 启动 `cat`。
-
-```gdb
-tbreak kernel/exec.c:208 if $_streq('kernel/sched.c'::current_task->comm, "cat")
-```
-
-停住后加载 `cat` 的符号，用 `satp` 寄存器的值将源码断点限制到该次启动的地址空间，再恢复运行。
-
-```gdb
-set $program_satp = $satp
-tbreak user/cat.c:main if $satp == $program_satp
-```
-
-## Windows x64 原生启动
-
-Windows 同样运行 `make run`。启动脚本用 Zig 交叉编译 `build/windows/minux.elf`，用 Windows 自带的 `tar.exe` 打包 initramfs，再用原生 QEMU 启动。首次启动创建 `build/disk.ext2` 并挂载到 `/disk`，后续启动直接复用这个文件。
-
-首次使用需要 [Zig 0.15.2](https://ziglang.org/download/0.15.2/zig-x86_64-windows-0.15.2.zip)、[Windows 版 QEMU](https://www.qemu.org/download/#windows)、[Git for Windows](https://gitforwindows.org/) 的 `sh.exe`、GNU Make 和 [Python 3](https://www.python.org/downloads/windows/)。把这些工具加入 `PATH`，或用 `MINUX_ZIG_DIR`、`MINUX_QEMU_DIR`、`MINUX_SH_DIR` 指定工具目录，用 `MINUX_MAKE`、`MINUX_PYTHON` 指定可执行文件。Python 只在创建默认镜像时使用。
-
-在仓库目录打开 PowerShell：
-
-```powershell
-make run
-```
-
-如果 GNU Make 的命令叫 `mingw32-make`，也可以运行 `mingw32-make run` 或 `.\tools\windows.cmd`。出现 `minux$` 后即可输入命令。按 `Ctrl+A`，再按 `X` 退出 QEMU。运行 `.\tools\windows.cmd --build-only` 只编译内核，运行 `.\tools\windows.cmd --no-disk` 使用内存文件系统。
-
-要继续使用 macOS 上的数据，退出两边的 QEMU 后复制 Mac 上实际挂载的镜像。可以用 `--disk` 挂载复制过来的文件；默认的 `build/disk.ext2` 也可以在首次启动前从 Mac 复制过来：
-
-```powershell
-.\tools\windows.cmd --disk '.\build\mac-disk.ext2'
-```
-
-Minux 把镜像挂载到 `/disk`。每次启动使用同一个可写镜像即可保留内容。清理 `build/` 前先备份其中的 `disk.ext2`。
