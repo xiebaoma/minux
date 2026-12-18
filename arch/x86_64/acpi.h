@@ -7,6 +7,11 @@
 struct x86_boot_info;
 struct hw_info;
 
+/* 
+ * ACPI = Advanced Configuration and Power Interface 
+ * like FDT/DTB in riscv    
+ */
+
 struct x86_acpi_platform {
     uint64_t lapic_base;
     uint64_t hpet_base;
