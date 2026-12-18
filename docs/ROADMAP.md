@@ -44,64 +44,6 @@
 | v4.9 | 实机 IPv4、ICMP 与 UDP | 接入 `net_device`，配置静态 IPv4，联调 ARP、`ping` 和 `udpcat`。 | Mac 与工控机双向 ICMP 和 UDP 通过，抓包与负载核对一致。 | 待开始 |
 | v5.0 | x86-64 实机发布 | 固化启动盘、支持范围、双架构回归和实机发布基线。 | 从空目录构建，通过 RISC-V 完整回归、x86 QEMU 回归和 G31XC-N100 冷启动网络验收。 | 待开始 |
 
-## 4.0 网络范围与后续计划
-
-4.0 以单机 QEMU 下的 `lo` 和静态配置的 `eth0` 为验收环境，沿用当前 IPv4 单播、MTU 1500 和 UDP 数据报接口。v3.4 先用现有的 `ping` 读懂收发路径，再跟着 UDP 报文看队列和唤醒。v3.5 把同一条路径接到日常的 shell 工具。
-
-v5.0 用现有 IPv4、ICMP 和 UDP 做实机互通验收。TCP 与流式套接字从 v5.1 开始，先在 `lo` 上验证阻塞建连、短数据双向传输和正常关闭，再用 QEMU 验证重传、流控与 Linux 互通，最后跑实机用例。HTTP、DNS 和 DHCP 的版本另定。
-
-## v4.1 到 v5.0 开发计划
-
-目标机器是倍控 G31XC-N100，预装 Ubuntu 24.04 LTS，配板载 DB9 COM1 和四个 Intel i226 网口。Mac 负责交叉构建、QEMU、串口终端和抓包。工控机的 SSD 用于 Ubuntu 硬件对照，Minux 由 U 盘启动并使用内置 initramfs。v4.1–v4.6 的 QEMU 验收已通过。2026-12-18，v4.2–v4.6 完成实机冷启动和串口交互验收，Ubuntu 对照确认了四颗 I226-V（`8086:125c`）、COM1 I/O `0x3f8`、IRQ 4 和 BIOS 5.27。 [实机联合验收](BASELINE-v4.6.md#实机联合验收)
-
-每个阶段先在可用环境跑通验收用例，依序推进开发和实机验收。v5.0 的实机支持范围为这一款机器、单核、串口控制台、内存根文件系统和一个有线网口。多核、Minux 原生 USB 与 SSD 驱动、多网口和网卡性能优化留给后续里程碑。通用代码改动按现有用例检查受影响的 RISC-V 路径。 [v4.0 回归基线](BASELINE-v4.0.md)
-
-### v4.1 · x86-64 构建与 UEFI 探针
-
-1. 沿用 `ARCH` 构建入口，规划 `ARCH=x86_64` 的交叉工具链、链接规则和独立产物目录。先让最小 EFI 程序从空目录可重复构建，记录实际用到的工具和版本。
-2. 在 Mac 上用 `qemu-system-x86_64`、`q35` 和 OVMF 做启动验证。准备 FAT32 启动介质，将最小程序放到 `EFI/BOOT/BOOTX64.EFI`，让它用固件控制台输出版本或构建标识。 [QEMU x86 文档](https://www.qemu.org/docs/master/system/target-i386.html) · [UEFI 可移动介质启动](https://uefi.org/specs/UEFI/2.10/03_Boot_Manager.html#removable-media-boot-behavior)
-3. 从空构建目录跑完一次构建和启动，记录制作启动盘、替换文件和进入 QEMU 调试的步骤。核对新目标的产物与 RISC-V 分开，RISC-V 仍可用默认入口启动。
-
-### v4.2 · 固件交接与第一条实机日志
-
-1. 到货后用 Ubuntu 核对 `lspci -nnk`、网口 MAC、COM1 的 I/O 资源和串口线接法，记下启动菜单按键与 BIOS 版本。先用 Ubuntu 经 COM1 向 Mac 发一行已知文本，确认日志链路，再从 Minux U 盘运行 v4.1 的 EFI 探针。
-2. 将最小 EFI 程序扩展为引导器，约定传给内核的启动参数。加载 ELF 的可加载段，记录已占用区域与 ACPI RSDP，取得最终 UEFI 内存图并完成 `ExitBootServices()` 交接。处理内存图键值失效时重新获取内存图的情况。 [UEFI Boot Services](https://uefi.org/specs/UEFI/2.10/07_Services_Boot_Services.html)
-3. 建立能够进入内核的过渡映射和启动栈，引导程序跳到 x86-64 内核入口。由内核直接初始化 COM1 并输出阶段标记。用同一份启动文件在 QEMU 和 G31XC-N100 上复现该日志。
-
-QEMU 已从 FAT32 镜像冷启动并经 COM1 打印内核入口、UEFI 描述符数量和 ACPI RSDP。2026-12-18，G31XC-N100 的 Ubuntu 到 Mac 串口链路通过对照，工控机使用 v4.2 固定的 EFI 和 ELF 从 U 盘冷启动，Mac 收到内核入口、74 个 UEFI 内存描述符及 ACPI RSDP。 [v4.2 实机验收](BASELINE-v4.2.md#实机冷启动) · [实机步骤](BUILD.md#从工控机的-u-盘启动)
-
-### v4.3 · 物理内存、页表与异常入口
-
-1. 将 UEFI 内存描述符整理成 memblock 的可用区间与保留区。保留内核镜像、仍在使用的启动数据、页表和固件区域，考虑实机内存空洞以及 4 GiB 以上的地址。
-2. 建立内核自己的四级页表、RAM 线性映射与内核段权限，接通 buddy、slab 和页地址转换。建立 GDT、IDT 和异常现场，串口记录异常向量、错误码和 `RIP`，缺页时记录 `CR2`。 [现有内存管理](MM.md) · [Intel 架构手册](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html)
-3. 在 QEMU 和实机分别核对物理内存统计、页分配与归还、slab 自测及页表权限。用单独的故障自测镜像验证缺页诊断，普通镜像继续启动。
-
-2026-12-18，G31XC-N100 通过当前累积实现的 151 项内存自测，验证了 4 GiB 以上的 RAM 块读写。独立缺页镜像的向量、错误码、RIP 和 CR2 均与自测预期匹配。 [实机联合验收](BASELINE-v4.6.md#实机联合验收)
-
-### v4.4 · 单核中断、时间与调度
-
-1. 读取 ACPI MADT 中所需信息，初始化本地 APIC 和调度所需的时钟中断。确认 QEMU 与实机的计时来源及其频率，给公共层提供单调时间和下一次唤醒能力。 [ACPI MADT](https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/05_ACPI_Software_Programming_Model/ACPI_Software_Programming_Model.html#multiple-apic-description-table-madt)
-2. 移植本地中断状态保存与恢复、任务内核栈和 `switch_to`，接入现有调度器与等待队列。从定时器计数开始，再依次跑通主动让出、阻塞唤醒和时钟抢占。 [现有调度与等待](SCHED.md)
-3. 在两个 x86 环境记录单调时间、周期计数和定时唤醒结果。用两个内核线程验证其中一个持续执行时，另一个仍能获得运行机会。
-
-2026-12-18，实机 HPET 与 LAPIC 时钟自测通过，10 个 tick 间隔累计 999,999,837 ns。随后 102 项调度自测通过，10 ms 和 40 ms 截止时间唤醒正确，两条忙跑线程在 2 个 tick 内轮转，空闲页计数恢复。 [实机联合验收](BASELINE-v4.6.md#实机联合验收)
-
-### v4.5 · 最小用户态与系统调用
-
-1. 实现用户页表、初始用户栈和进入 Ring 3 后返回内核的路径，设置异常和中断所需的 TSS 内核栈。在内置 initramfs 中放一个静态 x86-64 ELF 探针。
-2. 按 Linux x86-64 ABI 建立调用号表和 `syscall` 入口，连通适用的通用实现。先移植 libc 启动代码和 `read`、`write`、`exit` 等最低限度的调用。检查 C 调用与系统调用的寄存器约定、栈对齐和用户指针校验，明确首版编译产物的浮点与 SIMD 使用范围及对应的上下文保存策略。 [现有 ABI 基线](TRAP.md#系统调用与用户异常)
-3. 运行用户 ELF，让它经 `write` 打印并以已知状态退出，由测试检查回收结果。再验证未知调用、越界指针和非法用户访存，确认错误进程退出后其余任务仍能运行。
-
-2026-12-18，实机 Ring 3、系统调用、用户态异常隔离、静态 C ELF 与 libc ABI 共 297 项检查通过，私有测试 ramfs 卸载后空闲页计数恢复。 [实机联合验收](BASELINE-v4.6.md#实机联合验收)
-
-### v4.6 · 内置 initramfs 与串口 shell
-
-1. 配置 COM1 的外部中断路由，把接收数据交给现有 TTY。先验证回显、退格、换行与阻塞读，再启动正式 `/init`。无盘构建从 initramfs 取程序与配置，验收程序也放在 initramfs 中。
-2. 补齐 shell 与现有命令所需的 libc 调用和 x86-64 ABI。分步验证匿名映射、`fork` 写时复制、`execve`、`wait4`、管道和前台进程组。检查系统调用编号、参数和用户可见结构的布局，例如 `stat`。 [用户空间与 COW](MM.md) · [TTY 和文件操作](FS.md)
-3. 在 QEMU 与工控机冷启动进入 `minux$`。从 Mac 串口终端运行 `ls`、`echo ok | wc -l` 和一次文件重定向，再用 Ctrl-C 中断等待输入的前台管道，确认 shell 收回终端且下一条命令可执行。
-
-QEMU 在 256 MiB 和 5 GiB 两档均通过完整冷启动和串口回归，COW、进程组、信号、文件 ABI 和历史自测全部通过。RISC-V 双盘、网络及 ext2 持久化回归通过。2026-12-18，G31XC-N100 从正式镜像冷启动进入 `minux$`，Mac 经 COM1 通过命令、管道、重定向、TTY 输入和 Ctrl-C 验收，并核对 `/proc` 命令和回环 ICMP。 [v4.6 实机验收](BASELINE-v4.6.md#实机联合验收)
-
 ### v4.7 · PCIe 枚举和目标网口识别
 
 1. 按固件提供的配置空间信息实现 PCI 访问，先在 QEMU 验证总线、设备、功能和桥的枚举。读取厂商 ID、设备 ID、类代码、BAR 及所需能力。 [ACPI 数据表](https://uefi.org/specs/ACPI/6.6/21_ACPI_Data_Tables.html)
