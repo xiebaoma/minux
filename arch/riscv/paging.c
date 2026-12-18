@@ -31,9 +31,16 @@ void *arch_phys_to_virt(u64 phys)
 
 bool arch_virt_to_phys(const void *addr, u64 *phys)
 {
-	if (kernel_root)
-		return sv39_lookup(kernel_root, (uintptr_t)addr, phys, NULL);
-	*phys = (uintptr_t)addr;
+	u64 offset;
+
+	if (!kernel_root) {
+		*phys = (uintptr_t)addr;
+		return true;
+	}
+	offset = (uintptr_t)addr - SV39_HIGH_START;
+	if (offset >= SV39_LOW_END)
+		return false;
+	*phys = offset;
 	return true;
 }
 

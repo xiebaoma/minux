@@ -40,6 +40,12 @@ static void test_direct_map_bounds(void)
           !arch_virt_to_phys((void *)(uintptr_t)(X86_DIRECT_MAP_BASE + X86_DIRECT_MAP_SIZE), &phys) &&
           !arch_phys_to_virt(X86_DIRECT_MAP_SIZE),
           "x86 direct map: addresses outside the window are rejected");
+    check(arch_virt_to_phys(arch_phys_to_virt(0), &phys) && phys == 0 &&
+          arch_virt_to_phys(arch_phys_to_virt(X86_DIRECT_MAP_SIZE - 1), &phys) &&
+          phys == X86_DIRECT_MAP_SIZE - 1,
+          "x86 direct map: the first and last bytes of the window round-trip");
+    check(!virt_to_page(arch_phys_to_virt(X86_DIRECT_MAP_SIZE - 1)),
+          "x86 direct map: a non-RAM offset has no page descriptor");
 }
 
 static bool find_high_ram(u64 start, u64 end, void *data)

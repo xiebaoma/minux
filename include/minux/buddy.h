@@ -22,9 +22,9 @@ void put_page(struct page *page);
 unsigned int page_ref_count(const struct page *page);
 u64 page_to_phys(const struct page *page);
 
-/* 返回 RAM 线性映射中的页首地址。 */
+/* 按页的物理地址计算线性映射窗口中的页首地址。 */
 void *page_address(const struct page *page);
-/* 查找地址所在的单页。线性映射或 RAM 范围之外返回 NULL。 */
+/* 查找 RAM 页描述符（含保留页）。线性映射窗口或 RAM 范围之外返回 NULL。 */
 struct page *virt_to_page(const void *addr);
 
 u64 buddy_managed_pages(void);
