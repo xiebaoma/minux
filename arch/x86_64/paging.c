@@ -73,9 +73,10 @@ _Static_assert(sizeof(struct x86_page_table) == PAGE_SIZE, "x86 page table size"
 _Alignas(PAGE_SIZE) static struct x86_page_table boot_tables[BOOT_TABLE_COUNT];
 
 struct boot_paging {
-    struct x86_page_table *root;
-    unsigned int tables_used;
+    uint64_t root_pa;
+    uintptr_t va_offset; /* Zero until the high-half jump is complete. */
     uint64_t physical_limit;
+    unsigned int tables_used;
     bool ram_mapped;
 };
 
@@ -101,10 +102,15 @@ static struct x86_page_table *allocate_table(struct boot_paging *paging)
     return table;
 }
 
+static struct x86_page_table *boot_table_virt(const struct boot_paging *paging, uint64_t pa)
+{
+    return (void *)(uintptr_t)(pa + paging->va_offset);
+}
+
 static bool map_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
                      unsigned int shift, uint64_t flags)
 {
-    struct x86_page_table *table = paging->root;
+    struct x86_page_table *table = boot_table_virt(paging, paging->root_pa);
 
     for (unsigned int level = X86_PML4_SHIFT; level > shift; level -= PT_INDEX_BITS) {
         uint64_t *entry = &table->entries[table_index(va, level)];
@@ -115,10 +121,9 @@ static bool map_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
             table = allocate_table(paging);
             if (!table)
                 return false;
-            *entry = (uintptr_t)table | PTE_PRESENT | PTE_WRITABLE;
+            *entry = ((uintptr_t)table - paging->va_offset) | PTE_PRESENT | PTE_WRITABLE;
         } else {
-            /* Boot tables live in the identity-mapped kernel image. */
-            table = (void *)(uintptr_t)(*entry & PTE_ADDRESS_MASK);
+            table = boot_table_virt(paging, *entry & PTE_ADDRESS_MASK);
         }
     }
 
@@ -155,10 +160,17 @@ static bool map_range(struct boot_paging *paging, uint64_t va, uint64_t pa,
     return true;
 }
 
-static bool map_identity(struct boot_paging *paging, struct x86_boot_range range, uint64_t flags)
+static bool map_direct_range(struct boot_paging *paging, uint64_t pa, uint64_t size, uint64_t flags)
 {
-    return range.base < X86_USER_LIMIT && range.size <= X86_USER_LIMIT - range.base &&
-           map_range(paging, range.base, range.base, range.size, flags);
+    return pa < X86_DIRECT_MAP_SIZE && size <= X86_DIRECT_MAP_SIZE - pa &&
+           map_range(paging, X86_DIRECT_MAP_BASE + pa, pa, size, flags);
+}
+
+static bool map_boot_aliases(struct boot_paging *paging, uint64_t pa, uint64_t size, uint64_t flags)
+{
+    /* The identity alias is temporary. Both aliases use the same permissions. */
+    return map_direct_range(paging, pa, size, flags) &&
+           map_range(paging, pa, pa, size, flags);
 }
 
 static void *map_boot_range(uint64_t phys, uint64_t size, uint64_t flags)
@@ -191,10 +203,11 @@ volatile void *x86_map_boot_mmio(const struct x86_boot_info *info, uint64_t phys
         return NULL;
     uint64_t start = phys & ~(PAGE_SIZE - 1);
     uint64_t end = pfn_up(phys + size) * PAGE_SIZE;
+    const uint8_t *memory_map = arch_phys_to_virt(info->memory_map.base);
 
     /* Device windows may be absent from the EFI map. Reject any overlap with RAM. */
     for (uint64_t offset = 0; offset < info->memory_map_size; offset += info->descriptor_size) {
-        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(info, offset);
+        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(memory_map, offset);
 
         if (entry->type == X86_EFI_MEMORY_MAPPED_IO || entry->type == X86_EFI_RESERVED_MEMORY)
             continue;
@@ -224,23 +237,13 @@ volatile void *x86_map_boot_mmio(const struct x86_boot_info *info, uint64_t phys
     return NULL;
 }
 
-static bool map_kernel_segment(struct boot_paging *paging, uint64_t start, uint64_t end,
-                               uint64_t flags)
-{
-    /* Keep the high alias non-executable and give it the same write protection. */
-    return map_range(paging, start, start, end - start, flags) &&
-           map_range(paging, X86_DIRECT_MAP_BASE + start, start, end - start, flags | PTE_NX);
-}
-
 static bool map_ram(u64 start_pfn, u64 end_pfn, void *data)
 {
     struct boot_paging *paging = data;
     uint64_t start = start_pfn * PAGE_SIZE;
     uint64_t end = end_pfn * PAGE_SIZE;
 
-    paging->ram_mapped = end <= X86_DIRECT_MAP_SIZE &&
-                         map_range(paging, X86_DIRECT_MAP_BASE + start, start, end - start,
-                                   PTE_WRITABLE | PTE_NX);
+    paging->ram_mapped = map_direct_range(paging, start, end - start, PTE_WRITABLE | PTE_NX);
     return paging->ram_mapped;
 }
 
@@ -288,28 +291,40 @@ const char *x86_paging_init(const struct x86_boot_info *info)
         .physical_limit = UINT64_C(1) << physical_bits,
         .ram_mapped = true,
     };
-    paging.root = allocate_table(&paging);
-    if (!map_kernel_segment(&paging, start, rodata, 0) ||
-        !map_kernel_segment(&paging, rodata, data, PTE_NX) ||
-        !map_kernel_segment(&paging, data, end, PTE_WRITABLE | PTE_NX))
+    struct x86_page_table *root = allocate_table(&paging);
+
+    if (!root)
+        return "cannot allocate kernel root page table";
+    paging.root_pa = (uintptr_t)root;
+    if (!map_boot_aliases(&paging, start, rodata - start, 0) ||
+        !map_boot_aliases(&paging, rodata, data - rodata, PTE_NX) ||
+        !map_boot_aliases(&paging, data, end - data, PTE_WRITABLE | PTE_NX))
         return "cannot map kernel segments";
 
-    //恒等映射早期启动数据
-    if (!map_identity(&paging, info->bootstrap, PTE_WRITABLE | PTE_NX) ||
-        !map_identity(&paging, info->memory_map, PTE_NX))
+    /* The loader stack, boot info and EFI map remain in use across the jump. */
+    if (!map_boot_aliases(&paging, info->bootstrap.base, info->bootstrap.size, PTE_WRITABLE | PTE_NX) ||
+        !map_boot_aliases(&paging, info->memory_map.base, info->memory_map.size, PTE_NX))
         return "cannot map early boot data";
-    if (paging.root->entries[table_index(X86_USER_BASE, X86_PML4_SHIFT)])
-        return "boot identity mapping overlaps the user address space";
 
     //把空闲 RAM 映射到直接映射区
     memblock_for_each_free_range(&boot_memblock, map_ram, &paging);
     if (!paging.ram_mapped)
         return "RAM layout does not fit the boot page tables";
 
-    //激活新页表
-    activate_tables((uintptr_t)paging.root);
+    /* Continue briefly on the identity aliases until the trampoline runs. */
     kernel_paging = paging;
+    activate_tables(paging.root_pa);
     return NULL;
+}
+
+void x86_paging_finish(void)
+{
+    kernel_paging.va_offset = X86_DIRECT_MAP_BASE;
+    struct x86_page_table *root = arch_phys_to_virt(kernel_paging.root_pa);
+
+    /* The boot processor is now executing entirely on the high aliases. */
+    memset(root->entries, 0, sizeof(root->entries) / 2);
+    write_cr3(kernel_paging.root_pa);
 }
 
 static bool user_address(uintptr_t va)
@@ -329,14 +344,16 @@ uintptr_t arch_user_limit(void)
 
 struct arch_pgd *arch_pgd_alloc(void)
 {
+    const unsigned int half = PT_ENTRIES / 2;
     struct page *page = alloc_pages(0);
 
     if (!page)
         return NULL;
-    struct arch_pgd *pgd = page_address(page);
+    struct arch_pgd *pgd = memset(page_address(page), 0, PAGE_SIZE);
+    const struct x86_page_table *root = arch_phys_to_virt(kernel_paging.root_pa);
 
-    /* The boot mappings, including the low identity maps, stay supervisor-only. */
-    memcpy(&pgd->root, kernel_paging.root, sizeof(pgd->root));
+    /* Share only the supervisor mappings in the high half. */
+    memcpy(pgd->root.entries + half, root->entries + half, half * sizeof(uint64_t));
     return pgd;
 }
 
@@ -356,7 +373,7 @@ static bool pgd_active(const struct arch_pgd *pgd)
 void arch_pgd_activate(struct arch_pgd *pgd)
 {
     /* Every root uses PCID zero and a flushing CR3 write. */
-    write_cr3(pgd ? pgd_phys(pgd) : (uintptr_t)kernel_paging.root);
+    write_cr3(pgd ? pgd_phys(pgd) : kernel_paging.root_pa);
 }
 
 static void invalidate_page(uintptr_t va)
@@ -512,7 +529,7 @@ bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
 {
     unsigned int index = table_index(X86_USER_BASE, X86_PML4_SHIFT);
 
-    /* The user slot is private; the other root entries share the kernel. */
+    /* User mappings still occupy a single private root entry. */
     BUG_ON(dst->root.entries[index]);
     if (!clone_user_entry(&dst->root.entries[index], src->root.entries[index], X86_PML4_SHIFT))
         return false;
@@ -577,7 +594,7 @@ static void unmap_user_range(struct x86_page_table *table, unsigned int shift,
 
 void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
 {
-    /* The low identity mappings may be covered by this range, but are shared. */
+    /* Only the user slot can contain private mappings. */
     if (start < X86_USER_BASE)
         start = X86_USER_BASE;
     if (start >= end)

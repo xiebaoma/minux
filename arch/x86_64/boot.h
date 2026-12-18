@@ -49,10 +49,11 @@ enum x86_efi_memory_type {
     X86_EFI_MEMORY_MAPPED_IO = 11,
 };
 
+/* The caller supplies the mapped address of the descriptor buffer. */
 static inline const struct x86_efi_memory_descriptor *
-x86_efi_descriptor(const struct x86_boot_info *info, uint64_t offset)
+x86_efi_descriptor(const uint8_t *memory_map, uint64_t offset)
 {
-    return (const void *)(uintptr_t)(info->memory_map.base + offset);
+    return (const void *)(memory_map + offset);
 }
 
 #endif

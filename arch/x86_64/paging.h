@@ -13,8 +13,12 @@
 
 struct x86_boot_info;
 
-/* Install the kernel page tables, or return a diagnostic on the loader's tables. */
+/* Install temporary identity and high mappings, or return an early boot diagnostic. */
 const char *x86_paging_init(const struct x86_boot_info *info);
+_Noreturn void x86_enter_high_half(uint64_t info_pa, uint64_t stack_top_pa,
+                                  uint64_t loader_cr3, uintptr_t offset);
+/* Called from the high half after reloading the trap tables. */
+void x86_paging_finish(void);
 
 /* Map firmware and MMIO in the boot tables before creating user roots. */
 const void *x86_map_boot_firmware(uint64_t phys, uint64_t size);

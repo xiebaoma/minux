@@ -1,3 +1,4 @@
+#include <minux/hwinfo.h>
 #include <minux/init.h>
 #include <minux/page.h>
 #include <minux/panic.h>
@@ -30,8 +31,8 @@ __noreturn void run_selftests(void)
 #if defined(CONFIG_X86_MEMORY_TEST)
     x86_run_memory_tests();
 #elif defined(CONFIG_X86_PAGE_FAULT_TEST)
-    /* A canonical address above the kernel's RAM direct map. */
-    const uint64_t address = X86_DIRECT_MAP_BASE + X86_DIRECT_MAP_SIZE + PAGE_SIZE;
+    /* The old identity-mapped kernel address must fault after the high-half jump. */
+    const uint64_t address = boot_hwinfo.kernel.start;
 
     pr_info("Minux: page fault selftest expected RIP=0x%016llx CR2=0x%016llx\n",
             (unsigned long long)(uintptr_t)x86_page_fault_probe, (unsigned long long)address);

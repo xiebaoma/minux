@@ -61,6 +61,19 @@ static void test_root_isolation(void)
     if (!a || !b)
         goto out;
 
+    const uint64_t *boot_entries = arch_phys_to_virt(boot_cr3);
+    const uint64_t *a_entries = (const void *)a;
+    const uint64_t *b_entries = (const void *)b;
+    const uint64_t entry_mask = ~(UINT64_C(1) << 5); /* Ignore hardware's accessed bit. */
+    bool root_layout = true;
+
+    for (unsigned int i = 0; i < 256; i++)
+        root_layout &= !a_entries[i] && !b_entries[i];
+    for (unsigned int i = 256; i < 512; i++)
+        root_layout &= (a_entries[i] & entry_mask) == (boot_entries[i] & entry_mask) &&
+                       (b_entries[i] & entry_mask) == (boot_entries[i] & entry_mask);
+    check(root_layout, "user paging: new roots share only the high-half kernel mappings");
+
     struct page *a_page = map_test_page(a, va, VM_READ | VM_WRITE, 0x11);
 
     check(a_page && !arch_pgd_user_page(b, va, NULL),
@@ -102,8 +115,6 @@ static void test_root_isolation(void)
     u64 restored = *data;
     arch_pgd_activate(NULL);
     arch_local_irq_restore(flags);
-
-    const uint64_t *boot_entries = arch_phys_to_virt(boot_cr3);
 
     check(a_cr3 != b_cr3 && a_cr3 != boot_cr3 && b_cr3 != boot_cr3 &&
           x86_read_cr3() == boot_cr3 && !boot_entries[va >> X86_PML4_SHIFT],
