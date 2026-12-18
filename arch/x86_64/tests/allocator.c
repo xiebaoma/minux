@@ -301,43 +301,61 @@ static void test_user_paging_oom(void)
 
 static void test_user_fork_oom(void)
 {
-    const uintptr_t first = X86_USER_BASE, second = first + (1UL << 21);
+    const uintptr_t first = X86_USER_BASE, second = UINT64_C(1) << 21;
+    const uintptr_t last = X86_USER_LIMIT - PAGE_SIZE;
+    const u64 free_cases[] = {3, 5};
     u64 baseline = buddy_free_pages();
     struct mm_struct *parent = mm_alloc(), *child = NULL;
-    struct arch_pgd *partial = arch_pgd_alloc();
+    unsigned int access = 0;
 
-    check(parent && partial, "fork paging: allocate two roots");
-    if (!parent || !partial)
+    check(parent != NULL, "fork paging: allocate a parent root");
+    if (!parent)
         goto out;
     if (!mm_add_vma(parent, first, first + PAGE_SIZE, VM_READ | VM_WRITE) ||
-        !mm_add_vma(parent, second, second + PAGE_SIZE, VM_READ)) {
-        check(false, "fork paging: reserve pages in separate leaf tables");
+        !mm_add_vma(parent, second, second + PAGE_SIZE, VM_READ) ||
+        !mm_add_vma(parent, last, last + PAGE_SIZE, VM_READ | VM_WRITE)) {
+        check(false, "fork paging: reserve pages across user root slots");
         goto out;
     }
     struct page *writable = mm_populate_page(parent, first);
     struct page *readonly = mm_populate_page(parent, second);
+    struct page *upper_writable = mm_populate_page(parent, last);
 
-    check(writable && readonly, "fork paging: populate writable and read-only pages");
-    if (!writable || !readonly)
+    check(writable && readonly && upper_writable, "fork paging: populate writable and read-only pages");
+    if (!writable || !readonly || !upper_writable)
         goto out;
+    *(u64 *)page_address(upper_writable) = 0xa5;
 
-    u64 before = buddy_free_pages();
-    struct held_block *held = hold_pages_except(3);
-    unsigned int access = 0;
+    /* Fail first within slot zero, then partway through cloning the last root slot. */
+    for (size_t i = 0; i < sizeof(free_cases) / sizeof(free_cases[0]); i++) {
+        const u64 keep = free_cases[i];
+        struct arch_pgd *partial = arch_pgd_alloc();
 
-    check(buddy_free_pages() == 3, "fork paging: allow the first branch but not the second");
-    bool cloned = arch_pgd_fork(partial, parent->pgd);
+        check(partial != NULL, "fork paging: allocate a root for a partial clone");
+        if (!partial)
+            goto out;
+        u64 before = buddy_free_pages();
+        struct held_block *held = hold_pages_except(keep);
 
-    check(!cloned && arch_pgd_user_page(parent->pgd, first, &access) == writable &&
-          access == (VM_READ | VM_WRITE) && page_ref_count(writable) == 2 &&
-          page_ref_count(readonly) == 1,
-          "fork paging: partial clone retains parent write permission");
-    arch_pgd_free(partial);
-    partial = NULL;
-    check(page_ref_count(writable) == 1 && page_ref_count(readonly) == 1 &&
-          buddy_free_pages() == 4, "fork paging: destroying the partial clone restores the references");
-    check(release_blocks(held) && buddy_free_pages() == before + 1,
-          "fork paging: release memory held for OOM");
+        check(buddy_free_pages() == keep, "fork paging: limit memory for a partial clone");
+        bool cloned = arch_pgd_fork(partial, parent->pgd);
+
+        check(!cloned && arch_pgd_user_page(parent->pgd, first, &access) == writable &&
+              access == (VM_READ | VM_WRITE) &&
+              arch_pgd_user_page(parent->pgd, last, &access) == upper_writable &&
+              access == (VM_READ | VM_WRITE) &&
+              arch_pgd_user_page(parent->pgd, second, &access) == readonly && access == VM_READ,
+              "fork paging: a failed clone retains permissions throughout the parent user half");
+        check(page_ref_count(writable) == 2 && page_ref_count(readonly) == (keep == 3 ? 1 : 2) &&
+              page_ref_count(upper_writable) == 1 && !arch_pgd_user_page(partial, last, NULL),
+              "fork paging: the partial clone holds only the references it acquired");
+        arch_pgd_free(partial);
+        check(page_ref_count(writable) == 1 && page_ref_count(readonly) == 1 &&
+              page_ref_count(upper_writable) == 1 && buddy_free_pages() == keep + 1,
+              "fork paging: destroying the partial clone reclaims every acquired page and table");
+        check(release_blocks(held) && buddy_free_pages() == before + 1,
+              "fork paging: release memory held for OOM");
+    }
 
     child = mm_dup(parent);
     check(child != NULL, "fork paging: clone succeeds with sufficient memory");
@@ -346,14 +364,26 @@ static void test_user_fork_oom(void)
               access == (VM_READ | PGD_COW) && page_ref_count(writable) == 2 &&
               arch_pgd_user_page(parent->pgd, first, &access) == writable &&
               access == (VM_READ | PGD_COW),
-              "fork paging: both writable mappings become COW");
+              "fork paging: writable mappings in the first root slot become COW");
+        check(arch_pgd_user_page(child->pgd, last, &access) == upper_writable &&
+              access == (VM_READ | PGD_COW) && page_ref_count(upper_writable) == 2 &&
+              arch_pgd_user_page(parent->pgd, last, &access) == upper_writable &&
+              access == (VM_READ | PGD_COW),
+              "fork paging: writable mappings in the last root slot become COW");
         check(arch_pgd_user_page(child->pgd, second, &access) == readonly &&
-              access == VM_READ && page_ref_count(readonly) == 2,
+              access == VM_READ && page_ref_count(readonly) == 2 &&
+              arch_pgd_user_page(parent->pgd, second, &access) == readonly && access == VM_READ,
               "fork paging: share a read-only page without marking it COW");
+
+        struct page *private = mm_user_page(child, last, VM_WRITE);
+
+        check(private && private != upper_writable && page_ref_count(upper_writable) == 1 &&
+              *(u64 *)page_address(private) == 0xa5 &&
+              arch_pgd_user_page(child->pgd, last, &access) == private &&
+              access == (VM_READ | VM_WRITE),
+              "fork paging: resolve COW at the final user page into a private writable copy");
     }
 out:
-    if (partial)
-        arch_pgd_free(partial);
     mm_destroy(child);
     mm_destroy(parent);
     check(buddy_free_pages() == baseline, "fork paging: all duplicated tables and pages returned");

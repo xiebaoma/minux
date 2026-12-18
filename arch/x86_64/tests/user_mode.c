@@ -249,6 +249,8 @@ static void observe_faults(void *arg)
     struct user_probe survivor = start_probe(x86_user_busy_probe, 83, USER_GAP, 0);
 
     wait_for_reply(&survivor, 1);
+    test_fatal_fault(&survivor, &record, x86_user_read_probe, 0, 0, SIGSEGV,
+                     "reading the reserved null page kills just the offender");
     test_fatal_fault(&survivor, &record, x86_user_read_probe, USER_GAP, 0, SIGSEGV,
                      "an unmapped read kills just the offender");
     test_fatal_fault(&survivor, &record, x86_user_write_probe, USER_PROTECTED, VM_READ, SIGSEGV,

@@ -2,14 +2,15 @@
 #define MINUX_X86_64_PAGING_H
 
 #include <stdint.h>
+#include <minux/page.h>
 
 #define X86_DIRECT_MAP_BASE UINT64_C(0xffff800000000000)
 #define X86_DIRECT_MAP_SIZE (UINT64_C(1) << 46)
 
 #define X86_PML4_SHIFT 39
-/* The last PML4 slot in the low canonical half is private to each user root. */
+/* Each user root owns the low canonical half, with page zero reserved. */
+#define X86_USER_BASE PAGE_SIZE
 #define X86_USER_LIMIT (UINT64_C(1) << 47)
-#define X86_USER_BASE (X86_USER_LIMIT - (UINT64_C(1) << X86_PML4_SHIFT))
 
 struct x86_boot_info;
 

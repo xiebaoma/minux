@@ -9,7 +9,7 @@ PHDRS
 }
 
 SECTIONS {
-    . = 0x00007f8000010000;
+    . = 0x10000;
     .text : { *(.text .text.*) } :text
     . = ALIGN(4096);
     .rodata : { *(.rodata .rodata.*) *(.got .got.*) } :rodata

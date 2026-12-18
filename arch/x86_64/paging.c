@@ -527,14 +527,16 @@ static void protect_user_entry(uint64_t *slot, unsigned int shift)
 
 bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
 {
-    unsigned int index = table_index(X86_USER_BASE, X86_PML4_SHIFT);
+    const unsigned int half = PT_ENTRIES / 2;
 
-    /* User mappings still occupy a single private root entry. */
-    BUG_ON(dst->root.entries[index]);
-    if (!clone_user_entry(&dst->root.entries[index], src->root.entries[index], X86_PML4_SHIFT))
-        return false;
-    /* Commit the parent's write protection only after cloning succeeds. */
-    protect_user_entry(&src->root.entries[index], X86_PML4_SHIFT);
+    for (unsigned int i = 0; i < half; i++) {
+        BUG_ON(dst->root.entries[i]);
+        if (!clone_user_entry(&dst->root.entries[i], src->root.entries[i], X86_PML4_SHIFT))
+            return false;
+    }
+    /* Commit the parent's write protection after the entire user half is cloned. */
+    for (unsigned int i = 0; i < half; i++)
+        protect_user_entry(&src->root.entries[i], X86_PML4_SHIFT);
     if (pgd_active(src))
         write_cr3(pgd_phys(src));
     return true;
@@ -594,7 +596,7 @@ static void unmap_user_range(struct x86_page_table *table, unsigned int shift,
 
 void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
 {
-    /* Only the user slot can contain private mappings. */
+    /* Page zero is reserved, even when munmap starts at address zero. */
     if (start < X86_USER_BASE)
         start = X86_USER_BASE;
     if (start >= end)
