@@ -1,6 +1,6 @@
 # Minux v4.2 验收基线
 
-2026-12-14 从源码提交 `b19412c3e1c6d28dd87fd7457e153e12b72376c7` 固定 v4.2 基线。QEMU 冷启动已通过。G31XC-N100 实机冷启动和 Mac 串口验收与 v4.3 一起进行。 [工控机启动步骤](BUILD.md#从工控机的-u-盘启动)
+2026-12-14 从源码提交 `b19412c3e1c6d28dd87fd7457e153e12b72376c7` 固定 v4.2 基线。QEMU 冷启动已通过。2026-12-18，G31XC-N100 使用同一对 EFI 和 ELF 文件完成实机冷启动和 Mac 串口验收。 [工控机启动步骤](BUILD.md#从工控机的-u-盘启动)
 
 ## QEMU 冷启动
 
@@ -25,6 +25,19 @@ Minux: UEFI descriptors=0x0000000000000062 conventional pages=0x000000000000cf51
 | `minux.elf` | `EFI/BOOT/MINUX.ELF` | `823dc7b57bd4858a7d57b5f0f627db0f17d33ef4031f02098b6b745d63ad118a` |
 
 本机在 `build-x86_64/baseline-v4.2/` 保留了这对文件、`boot-fat32.img`、原始 `com1.log`、`SOURCE_COMMIT` 和 `SHA256SUMS`。实机验收时将这对文件复制到 U 盘并核对 SHA-256，再记录 Mac 收到的 COM1 日志。
+
+## 实机冷启动
+
+2026-12-18，G31XC-N100 主板标识 `NUC32R`，BIOS 版本 5.27。Ubuntu 的 `/proc/tty/driver/serial` 确认 COM1 为 16550A UART，端口 `0x3f8`、IRQ 4。Mac 使用 Prolific USB 转串口适配器（`067b:23a3`），在 macOS 15.7.4 启用官方 PL2303 Serial 驱动后出现 `/dev/cu.PL2303G-USBtoUART140`，以 115200 波特、8N1 接收 Ubuntu 的硬件对照输出，确认串口链路。
+
+工控机从 KINGSTON U 盘（MBR 分区、FAT32）以 UEFI 方式启动。启动前核对 `BOOTX64.EFI` 和 `MINUX.ELF` 的 SHA-256，均与本基线相同。COM1 实测输出为：
+
+```text
+Minux v4.2 x86-64 kernel entered
+Minux: UEFI descriptors=0x000000000000004a conventional pages=0x00000000001ea2bd ACPI RSDP=0x0000000075648014
+```
+
+固件交接提供 74 个内存描述符、2,007,741 个常规内存页（约 7.659 GiB）和有效的 ACPI RSDP 地址，随后内核按本版本的入口逻辑停机。原始串口日志保存在 `build-x86_64/hardware-20261218/com1/ubuntu-154752.log` 和 `build-x86_64/hardware-20261218/com1/v4.2-155309.log`。
 
 ## 从固定提交复现
 
