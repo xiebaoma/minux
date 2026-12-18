@@ -87,8 +87,10 @@ static bool checksum_ok(const void *table, size_t size)
 
 static uint64_t acpi_region_end(const struct x86_boot_info *info, uint64_t address)
 {
+    const uint8_t *memory_map = arch_phys_to_virt(info->memory_map.base);
+
     for (uint64_t offset = 0; offset < info->memory_map_size; offset += info->descriptor_size) {
-        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(info, offset);
+        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(memory_map, offset);
 
         if (entry->type != X86_EFI_ACPI_RECLAIM_MEMORY && entry->type != X86_EFI_ACPI_MEMORY_NVS)
             continue;

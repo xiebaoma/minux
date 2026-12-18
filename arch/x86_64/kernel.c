@@ -66,11 +66,15 @@ static bool valid_boot_range(struct x86_boot_range range)
            range.base % PAGE_SIZE == 0 && range.size % PAGE_SIZE == 0;
 }
 
-static bool valid_boot_info(const struct x86_boot_info *info)
+static bool valid_boot_info(const struct x86_boot_info *info, uintptr_t stack_top_pa)
 {
     return info && info->magic == X86_BOOT_MAGIC && info->version == X86_BOOT_VERSION &&
            info->size == sizeof(*info) && valid_boot_range(info->kernel) &&
            valid_boot_range(info->bootstrap) && valid_boot_range(info->memory_map) &&
+           (uintptr_t)info >= info->bootstrap.base &&
+           (uintptr_t)info - info->bootstrap.base <= info->bootstrap.size - sizeof(*info) &&
+           stack_top_pa > info->bootstrap.base &&
+           stack_top_pa - info->bootstrap.base <= info->bootstrap.size &&
            info->memory_map.base && info->memory_map_size &&
            info->memory_map_size <= info->memory_map.size &&
            info->descriptor_version == EFI_MEMORY_DESCRIPTOR_VERSION &&
@@ -83,9 +87,10 @@ static bool valid_boot_info(const struct x86_boot_info *info)
 static const char *init_boot_memblock(const struct x86_boot_info *info)
 {
     struct memblock map = {0};
+    const uint8_t *memory_map = (const void *)(uintptr_t)info->memory_map.base;
 
     for (uint64_t offset = 0; offset < info->memory_map_size; offset += info->descriptor_size) {
-        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(info, offset);
+        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(memory_map, offset);
         uint64_t start = entry->physical_start;
 
         if (start % PAGE_SIZE || !entry->pages || entry->pages > (UINT64_MAX - start) / PAGE_SIZE)
@@ -210,25 +215,38 @@ void platform_init_irqs(void)
     x86_timer_start();
 }
 
-_Noreturn void x86_64_boot_kernel(const struct x86_boot_info *info)
+static void check_boot_error(const char *error)
 {
-    x86_serial_init();
-    x86_serial_write("Minux v4.3 x86-64 kernel entered\r\n");
-    x86_trap_init();
-    x86_serial_write("Minux: GDT and IDT loaded\r\n");
-    const char *error = valid_boot_info(info) ? init_boot_memblock(info) : "invalid UEFI handoff";
-    uint64_t loader_cr3 = x86_read_cr3();
-
-    if (!error)
-        error = x86_paging_init(info);
-    if (!error)
-        error = x86_syscall_init();
     if (error) {
         x86_serial_write("Minux: ");
         x86_serial_write(error);
         x86_serial_write("\r\n");
         machine_halt();
     }
+}
+
+_Noreturn void x86_64_boot_kernel(const struct x86_boot_info *info, uintptr_t stack_top_pa)
+{
+    x86_serial_init();
+    x86_serial_write("Minux v4.3 x86-64 kernel entered\r\n");
+    x86_trap_init();
+    x86_serial_write("Minux: GDT and IDT loaded\r\n");
+    const char *error = valid_boot_info(info, stack_top_pa) ? init_boot_memblock(info) : "invalid UEFI handoff";
+    uint64_t loader_cr3 = x86_read_cr3();
+
+    if (!error)
+        error = x86_paging_init(info);
+    check_boot_error(error);
+    x86_enter_high_half((uintptr_t)info, stack_top_pa, loader_cr3, X86_DIRECT_MAP_BASE);
+}
+
+_Noreturn void x86_64_boot_high(const struct x86_boot_info *info, uint64_t loader_cr3)
+{
+    /* Reload the descriptor tables while both aliases of the image still exist. */
+    x86_trap_init();
+    x86_paging_finish();
+    check_boot_error(x86_syscall_init());
+    x86_serial_write("Minux: x86-64 high-half paging enabled\r\n");
 
     x86_serial_write("Minux: kernel paging CR3=");
     serial_hex(x86_read_cr3());

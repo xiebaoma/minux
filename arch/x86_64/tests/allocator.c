@@ -1,5 +1,6 @@
 #include <asm/selftest.h>
 #include <minux/buddy.h>
+#include <minux/hwinfo.h>
 #include <minux/memblock.h>
 #include <minux/mm.h>
 #include <minux/page.h>
@@ -7,11 +8,24 @@
 #include <minux/panic.h>
 #include <minux/printk.h>
 #include <minux/slab.h>
+#include "../cpu.h"
 #include "../paging.h"
+#include "../trap.h"
 #include "test.h"
 
 #define HIGH_RAM_START (1ULL << 32)
 #define EXHAUST_TEST_MAX_PAGES ((256ULL << 20) / PAGE_SIZE)
+
+#define PTE_PRESENT (1ULL << 0)
+#define PTE_WRITABLE (1ULL << 1)
+#define PTE_USER (1ULL << 2)
+#define PTE_LARGE (1ULL << 7)
+#define PTE_NX (1ULL << 63)
+#define PTE_ADDRESS_MASK UINT64_C(0x000ffffffffff000)
+#define MSR_LSTAR 0xc0000082U
+
+extern char _kernel_start[], _kernel_rodata[], _kernel_data[], _kernel_end[];
+void x86_syscall_entry(void) __attribute__((visibility("hidden")));
 
 static unsigned int checks, failures, total_failures;
 
@@ -30,6 +44,90 @@ static void report_suite(const char *name)
             name, checks - failures, checks);
     total_failures += failures;
     checks = failures = 0;
+}
+
+/* Walk the active hardware tables and check the effective supervisor permissions. */
+static bool direct_mapping_matches(const u64 *table, uintptr_t va, u64 flags)
+{
+    u64 phys, effective = PTE_WRITABLE;
+
+    if (!arch_virt_to_phys((const void *)va, &phys))
+        return false;
+    for (unsigned int shift = X86_PML4_SHIFT; ; shift -= 9) {
+        u64 entry = table[(va >> shift) & 511];
+
+        if (!(entry & PTE_PRESENT) || (entry & PTE_USER))
+            return false;
+        if (!(entry & PTE_WRITABLE))
+            effective &= ~PTE_WRITABLE;
+        effective |= entry & PTE_NX;
+        if (shift == PAGE_SHIFT || (entry & PTE_LARGE)) {
+            u64 mask = (1ULL << shift) - 1;
+            u64 leaf_pa = (entry & PTE_ADDRESS_MASK) & ~mask;
+
+            return shift < X86_PML4_SHIFT && leaf_pa + (va & mask) == phys && effective == flags;
+        }
+        table = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+        if (!table)
+            return false;
+    }
+}
+
+static void test_kernel_paging(void)
+{
+    u64 root_pa = x86_read_cr3(), phys;
+    const u64 *root = arch_phys_to_virt(root_pa);
+    uintptr_t rip, rsp;
+    struct {
+        uint16_t limit;
+        uint64_t base;
+    } __attribute__((packed)) gdtr, idtr;
+    uint16_t tr;
+
+    __asm__ volatile("leaq 0(%%rip), %0\n\tmovq %%rsp, %1" : "=r"(rip), "=r"(rsp));
+    check(root && arch_virt_to_phys(root, &phys) && phys == root_pa &&
+          root_pa >= boot_hwinfo.kernel.start && root_pa < boot_hwinfo.kernel.end,
+          "x86 paging: CR3 points to a physical boot table with a high alias");
+    if (!root)
+        return;
+
+    bool low_empty = true;
+
+    for (unsigned int i = 0; i < 256; i++)
+        low_empty &= root[i] == 0;
+    check(low_empty, "x86 paging: every low-half root entry is empty");
+    check(direct_mapping_matches(root, rip, 0) &&
+          direct_mapping_matches(root, rsp, PTE_WRITABLE | PTE_NX),
+          "x86 paging: execution and the boot stack use high addresses");
+    check(arch_virt_to_phys(_kernel_start, &phys) && phys == boot_hwinfo.kernel.start &&
+          arch_virt_to_phys((const void *)((uintptr_t)_kernel_end - 1), &phys) &&
+          phys == boot_hwinfo.kernel.end - 1,
+          "x86 paging: high kernel symbols resolve to the loaded physical image");
+    check(direct_mapping_matches(root, (uintptr_t)_kernel_start, 0) &&
+          direct_mapping_matches(root, (uintptr_t)_kernel_rodata, PTE_NX) &&
+          direct_mapping_matches(root, (uintptr_t)_kernel_data, PTE_WRITABLE | PTE_NX) &&
+          direct_mapping_matches(root, (uintptr_t)_kernel_end - 1, PTE_WRITABLE | PTE_NX),
+          "x86 paging: text is RX, rodata is read-only NX, data and BSS are RW/NX");
+
+    __asm__ volatile("sgdt %0\n\tsidt %1\n\tstr %2" : "=m"(gdtr), "=m"(idtr), "=r"(tr));
+    bool tables_high = direct_mapping_matches(root, gdtr.base, PTE_WRITABLE | PTE_NX) &&
+                       direct_mapping_matches(root, idtr.base, PTE_WRITABLE | PTE_NX) &&
+                       gdtr.limit >= X86_TSS_SELECTOR + 15 && tr == X86_TSS_SELECTOR;
+
+    check(tables_high, "x86 paging: GDTR, IDTR and TR use the reloaded kernel tables");
+    if (tables_high) {
+        const u64 *descriptor = (const void *)(uintptr_t)(gdtr.base + X86_TSS_SELECTOR);
+        u64 tss_base = ((descriptor[0] >> 16) & 0x00ffffff) |
+                       ((descriptor[0] >> 32) & 0xff000000) |
+                       ((descriptor[1] & UINT32_MAX) << 32);
+
+        check(direct_mapping_matches(root, tss_base, PTE_WRITABLE | PTE_NX),
+              "x86 paging: the TSS descriptor has a high base");
+    }
+    u64 lstar = x86_read_msr(MSR_LSTAR);
+
+    check(lstar == (uintptr_t)x86_syscall_entry && direct_mapping_matches(root, lstar, 0),
+          "x86 paging: SYSCALL enters the high executable mapping");
 }
 
 static void test_direct_map_bounds(void)
@@ -263,6 +361,10 @@ out:
 
 void x86_run_memory_tests(void)
 {
+    pr_info("[ RUN      ] x86 kernel paging\n");
+    test_kernel_paging();
+    report_suite("x86 kernel paging");
+
     pr_info("[ RUN      ] memblock\n");
     test_memblock();
     report_suite("memblock");

@@ -85,15 +85,15 @@ make ARCH=x86_64 run QEMU='qemu-system-x86_64 -d guest_errors -D build-x86_64/qe
 
 ### 内核页表
 
-内核用 ELF `.bss` 中的 2 MiB 工作区建表，UEFI 引导器在交接时已映射这段内存。新页表保留内核装载地址、启动栈与交接数据、UEFI 内存图的恒等映射。物理内存线性映射从 `0xffff800000000000` 开始，覆盖 `memblock free` 区间和内核段别名。空闲 RAM 可读写且不可执行，使用对齐的 2 MiB 大页和边界处的 4 KiB 页。切换页表后，内核按需以 4 KiB 页只读映射 RSDP 和用到的 ACPI 表，再用不可缓存、可读写的 4 KiB 页映射 LAPIC、HPET 和 I/O APIC。表页和设备页均不可执行。
+内核用 ELF `.bss` 中的 2 MiB 工作区建表，UEFI 引导器在交接时已映射这段内存。新页表临时保留内核装载地址、启动栈与交接数据、UEFI 内存图的恒等映射，并将这些区域映射到 `0xffff800000000000 + PA`。切换 CR3 后，内核跳转到高半区，在高地址栈上重载 GDT、IDT 和 TSS，清空低半区根项并刷新 TLB。内核代码和数据在高半区线性映射中运行。线性映射还覆盖 `memblock free` 区间，空闲 RAM 可读写且不可执行，使用对齐的 2 MiB 大页和边界处的 4 KiB 页。进入高半区后，内核按需以 4 KiB 页只读映射 RSDP 和用到的 ACPI 表，再用不可缓存、可读写的 4 KiB 页映射 LAPIC、HPET 和 I/O APIC。表页和设备页均不可执行。
 
-| 内核段 | ELF 装载地址 | RAM 线性映射别名 |
+| 内核段 | 启动阶段的恒等映射 | 高半区线性映射 |
 |---|---|---|
-| `.text` | 只读、可执行 | 只读、不可执行 |
+| `.text` | 只读、可执行 | 只读、可执行 |
 | `.rodata` | 只读、不可执行 | 只读、不可执行 |
 | `.data`、`.bss` | 可读写、不可执行 | 可读写、不可执行 |
 
-`Minux: kernel paging CR3=` 同时打印内核和引导器的页表根。该启动路径要求支持 NX 的 CPU 和四级分页的固件交接。 [Intel 分页与权限说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=109)
+`Minux: x86-64 high-half paging enabled` 表示低半区恒等映射已撤销。`Minux: kernel paging CR3=` 同时打印内核和引导器的物理页表根。该启动路径要求支持 NX 的 CPU 和四级分页的固件交接。 [Intel 分页与权限说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=109)
 
 ### 内存分配器与用户页表自测
 
@@ -104,7 +104,7 @@ make ARCH=x86_64 run-memory-test
 make ARCH=x86_64 run-memory-test X86_QEMU_MEMORY=5G
 ```
 
-内核切换页表后，buddy 先从 `memblock` 保留页描述符，再接管其余空闲页。自测复用 `memblock`、buddy 和 slab 套件，检查可用区间、页地址转换、各阶空闲块以及 `kmalloc/kfree` 的回收。默认 256 MiB 档通过耗尽并归还所有可用页验证拆分与合并。5 GiB 档从 buddy 取得 4 GiB 以上的块，写入并读回，再核对归还后的计数。自测期间本地中断保持关闭。
+内核切换页表后，buddy 先从 `memblock` 保留页描述符，再接管其余空闲页。自测检查内核执行位置、启动栈、描述符表和系统调用入口的高地址映射，低半区根项以及内核段权限。自测复用 `memblock`、buddy 和 slab 套件，检查可用区间、页地址转换、各阶空闲块以及 `kmalloc/kfree` 的回收。默认 256 MiB 档通过耗尽并归还所有可用页验证拆分与合并。5 GiB 档从 buddy 取得 4 GiB 以上的块，写入并读回，再核对归还后的计数。自测期间本地中断保持关闭。
 
 用户页表共享内核映射，并各自拥有低半区最后一个 PML4 槽 `[0x00007f8000000000, 0x0000800000000000)`。自测在 Ring 0 切换两个根表，经同一虚拟地址读写不同的物理页。测试还检查有效页权限、解除映射后重映射、映射与 COW 复制失败回滚，以及用户数据页和页表页的回收。
 
@@ -119,7 +119,7 @@ make ARCH=x86_64 fault-test
 make ARCH=x86_64 run-fault-test 2>&1 | tee build-x86_64/fault-test/com1.log
 ```
 
-自测在切换到内核页表后打印预期的 `RIP` 和 `CR2`，再向线性映射窗口之外的未映射地址 `0xffffc00000001000` 写入。COM1 应报告向量 `0x0e` 和错误码 `0x02`，表示内核态写入一个不在页表中的页。异常行的 `RIP` 应等于测试写指令的运行时地址，`CR2` 应等于预设的目标地址。按 Ctrl-A 再按 `x` 退出 QEMU。 [Intel 缺页错误码说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=244)
+自测进入高半区后打印预期的 `RIP` 和 `CR2`，再向内核镜像此前的低地址恒等映射写入。COM1 应报告向量 `0x0e` 和错误码 `0x02`，表示内核态写入一个不在页表中的页。异常行的 `RIP` 应等于测试写指令的高半区运行时地址，`CR2` 应等于内核镜像的物理装载地址。按 Ctrl-A 再按 `x` 退出 QEMU。 [Intel 缺页错误码说明](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf#page=244)
 
 ### 时钟中断自测
 

@@ -165,13 +165,16 @@ def test_fault(terminal):
     expected = terminal.wait_for(b"Minux: page fault selftest expected RIP=")
     actual = terminal.wait_for(b"Minux: x86 exception vector=0x000000000000000e error=0x0000000000000002 RIP=", expected)
     end = terminal.wait_for(b"\r\n", actual)
-    expected_frame = re.search(rb"expected (RIP=0x[0-9a-f]+ CR2=0x[0-9a-f]+)\r\n",
+    expected_frame = re.search(rb"expected RIP=(0x[0-9a-f]+) CR2=(0x[0-9a-f]+)\r\n",
                                terminal.output[:actual])
-    actual_frame = re.search(rb"(RIP=0x[0-9a-f]+ CR2=0x[0-9a-f]+)\r\n",
+    actual_frame = re.search(rb"RIP=(0x[0-9a-f]+) CR2=(0x[0-9a-f]+)\r\n",
                              terminal.output[actual - len(b"RIP="):end])
-    if not expected_frame or not actual_frame or expected_frame[1] != actual_frame[1]:
+    if not expected_frame or not actual_frame or expected_frame.groups() != actual_frame.groups():
         raise RuntimeError("page fault diagnosis did not match the expected RIP and CR2")
-    print("[       OK ] x86 page fault diagnosis", flush=True)
+    rip, cr2 = (int(value, 16) for value in actual_frame.groups())
+    if not 0xffff800000000000 <= rip < 0xffffc00000000000 or not 0 < cr2 < 0x0000800000000000:
+        raise RuntimeError("expected a high-half kernel fault at its former low address")
+    print("[       OK ] x86 high-half page fault diagnosis", flush=True)
 
 
 def run(args):
