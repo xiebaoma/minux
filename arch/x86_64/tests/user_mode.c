@@ -592,7 +592,7 @@ static void test_shell_abi(void)
         record = (struct exit_record){ .expected_pid = pid };
         unsigned long start = timer_ticks();
 
-        while (task_has_user_tasks() && timer_ticks() - start < 100)
+        while (task_has_user_tasks() && timer_ticks() - start < 10 * TIMER_HZ)
             task_idle_once();
         if (record.status || !record.matches || task_has_user_tasks())
             pr_err("x86 ABI probe %s exit=0x%x matches=%u\n", paths[i], record.status, record.matches);

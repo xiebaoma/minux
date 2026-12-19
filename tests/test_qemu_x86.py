@@ -72,6 +72,9 @@ def boot(args, target, log_dir):
         shutil.copyfile(args.ovmf_vars, variables)
         command = [arg.replace("{vars}", str(variables)).replace("{image}", str(image))
                    for arg in args.qemu]
+        # Instruction-counted time makes sub-millisecond timer checks reproducible.
+        if target in ("timer-test", "sched-test"):
+            command.extend(["-icount", "shift=3,sleep=off"])
         proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT)
         terminal = SerialConsole(proc)
@@ -180,8 +183,10 @@ def test_fault(terminal):
 def run(args):
     log_dir = args.build_dir / "test-logs" / args.memory
     log_dir.mkdir(parents=True, exist_ok=True)
+    timer = f" tick={args.hz} Hz\r\n".encode()
     print(f"[ x86-64 QEMU {args.memory} ]", flush=True)
     with boot(args, "", log_dir) as terminal:
+        terminal.wait_for(timer)
         test_shell(terminal)
     with boot(args, "fault-test", log_dir) as terminal:
         test_fault(terminal)
@@ -192,6 +197,8 @@ def run(args):
         ("user-test", b"Minux: x86 user-mode selftest passed"),
     ):
         with boot(args, target, log_dir) as terminal:
+            if target != "memory-test":
+                terminal.wait_for(timer)
             start = terminal.wait_for(marker, timeout=90)
             terminal.wait_for(b"\r\n", start)
             for line in terminal.output.splitlines():
@@ -204,6 +211,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--memory", required=True)
+    parser.add_argument("--hz", type=int, default=100, help="expected kernel CONFIG_HZ")
     parser.add_argument("--ovmf-vars", type=Path, required=True)
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     options = parser.parse_args()

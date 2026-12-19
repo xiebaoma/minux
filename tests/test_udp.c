@@ -32,6 +32,9 @@ static void interrupt_receive(void *arg)
 	struct udp_interrupt *probe = arg;
 	unsigned long irq = arch_local_irq_save();
 
+	/* 确保读取线程已进入等待，允许它在 recvfrom 之前被抢占。 */
+	while (!probe->done && probe->reader->state == TASK_RUNNABLE)
+		schedule();
 	if (!probe->done) {
 		probe->sleeping = probe->reader->state == TASK_INTERRUPTIBLE;
 		probe->reader->sig_pending |= 1ULL << (SIGINT - 1);

@@ -1,20 +1,26 @@
 """Exercise architecture selection without compiling a second set of images."""
 
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 
-def plan(*options, goal="run", check=True):
-    # Exercise the defaults even when the parent was invoked with ARCH or TEST.
+def run_make(*options, goal="run", check=True, dry_run=False):
+    # Exercise the defaults even when the parent was invoked with ARCH, TEST or CONFIG_HZ.
     env = os.environ.copy()
-    for name in ("ARCH", "TEST", "OS", "MINUX_WINDOWS_BUILD", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
+    for name in ("ARCH", "TEST", "CONFIG_HZ", "OS", "MINUX_WINDOWS_BUILD", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
                  "GNUMAKEFLAGS", "MAKEOVERRIDES"):
         env.pop(name, None)
     return subprocess.run(
-        [env.get("MAKE", "make"), "-Bn", "--no-print-directory", *options, goal],
+        [env.get("MAKE", "make"), *(["-Bn"] if dry_run else []), "--no-print-directory", *options, goal],
         env=env, capture_output=True, text=True, check=check,
     )
+
+
+def plan(*options, **kwargs):
+    return run_make(*options, dry_run=True, **kwargs)
 
 
 class BuildSelectionTest(unittest.TestCase):
@@ -135,6 +141,30 @@ class BuildSelectionTest(unittest.TestCase):
         result = plan("ARCH=missing-arch", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Unsupported ARCH 'missing-arch'", result.stderr)
+
+    def test_config_hz_updates_the_kernel_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for arch in ("riscv", "x86_64"):
+                with self.subTest(arch=arch):
+                    build = Path(directory) / arch
+                    header = build / "include/generated/autoconf.h"
+                    options = (f"ARCH={arch}", f"ARCH_BUILD_DIR={build}")
+
+                    run_make(*options, goal=str(header))
+                    self.assertEqual(header.read_text(), "#define CONFIG_HZ 100U\n")
+                    mtime = header.stat().st_mtime_ns
+                    run_make(*options, goal=str(header))
+                    self.assertEqual(header.stat().st_mtime_ns, mtime)
+
+                    run_make(*options, "CONFIG_HZ=250", goal=str(header))
+                    self.assertEqual(header.read_text(), "#define CONFIG_HZ 250U\n")
+                    run_make(*options, goal=str(header))
+                    self.assertEqual(header.read_text(), "#define CONFIG_HZ 100U\n")
+
+                    result = run_make(*options, "CONFIG_HZ=0", goal=str(header), check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("CONFIG_HZ must be an integer from 1 to 1000", result.stderr)
+                    self.assertEqual(header.read_text(), "#define CONFIG_HZ 100U\n")
 
     def test_windows_run_uses_native_launcher(self):
         launch = plan("OS=Windows_NT").stdout

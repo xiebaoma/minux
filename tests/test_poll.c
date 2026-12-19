@@ -25,6 +25,9 @@ static void interrupt_poll(void *arg)
 	struct poll_interrupt *probe = arg;
 	unsigned long irq = arch_local_irq_save();
 
+	/* 等待线程可能在进入 ppoll 前被时钟抢占。 */
+	while (!probe->done && probe->sleeper->state == TASK_RUNNABLE)
+		schedule();
 	probe->was_waiting = !probe->done && probe->sleeper->state == TASK_INTERRUPTIBLE;
 	if (!probe->done) {
 		probe->sleeper->sig_pending |= 1ULL << (SIGINT - 1);

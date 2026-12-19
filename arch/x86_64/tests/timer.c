@@ -3,7 +3,7 @@
 #include <minux/timer.h>
 
 #define TEST_TICKS (TIMER_HZ + 1)
-#define EXPECTED_INTERVAL_NS (NSEC_PER_SEC / TIMER_HZ)
+#define EXPECTED_INTERVAL_NS TICK_NS
 #define INTERVAL_TOLERANCE_NS (EXPECTED_INTERVAL_NS / 5)
 
 void x86_run_timer_tests(void)

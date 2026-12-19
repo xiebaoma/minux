@@ -14,7 +14,8 @@
 
 struct ordered_wait {
 	u64 deadline, woke_at;
-	unsigned int id, *order, *count;
+	unsigned int id, *order;
+	volatile unsigned int *count;
 	int result;
 };
 
@@ -31,20 +32,19 @@ static void wait_in_order(void *arg)
 
 static void test_deadline_order(void)
 {
-	unsigned int order[2] = { 0 }, count = 0;
+	unsigned int order[2] = { 0 };
+	volatile unsigned int count = 0;
 	unsigned long tick = timer_ticks();
 
-	/* Leave a full tick interval for the two sub-tick waits. */
+	/* Keep the CPU running while measuring sub-tick deadlines. */
 	while (timer_ticks() == tick)
-		task_idle_once();
+		;
 	unsigned long flags = arch_local_irq_save();
 
 	tick = timer_ticks();
-	u64 now = monotonic_time_ns();
-	struct ordered_wait later = { .deadline = now + 40 * NS_PER_MS,
-				      .id = 1, .order = order, .count = &count };
-	struct ordered_wait earlier = { .deadline = now + 10 * NS_PER_MS,
-					.id = 2, .order = order, .count = &count };
+	u64 tick_start = monotonic_time_ns();
+	struct ordered_wait later = { .id = 1, .order = order, .count = &count };
+	struct ordered_wait earlier = { .id = 2, .order = order, .count = &count };
 	struct task_struct *a = task_create(wait_in_order, &later);
 	struct task_struct *b = task_create(wait_in_order, &earlier);
 
@@ -55,13 +55,18 @@ static void test_deadline_order(void)
 		arch_local_irq_restore(flags);
 		return;
 	}
+	/* Both sleep deadlines start from the same point after task setup. */
+	u64 now = monotonic_time_ns();
+	later.deadline = now + TICK_NS / 2;
+	earlier.deadline = now + TICK_NS / 4;
 	task_idle_once();
 	check(count == 0 && a->state == TASK_INTERRUPTIBLE && b->state == TASK_INTERRUPTIBLE,
 	      "timer: both sleepers block and return control to idle");
 	arch_local_irq_restore(flags);
 
+	/* Avoid host idle-wakeup latency while observing the timer IRQs. */
 	while (count < 2)
-		task_idle_once();
+		;
 	check(order[0] == earlier.id && order[1] == later.id,
 	      "timer: tasks resume in deadline order");
 	check(earlier.result == -ETIMEDOUT && later.result == -ETIMEDOUT &&
@@ -71,13 +76,12 @@ static void test_deadline_order(void)
 	check(timer_ticks() == tick, "timer: both sleepers wake within the current periodic tick");
 
 	while (timer_ticks() == tick)
-		task_idle_once();
-	u64 tick_ns = monotonic_time_ns() - now;
-	u64 interval = NSEC_PER_SEC / TIMER_HZ;
+		;
+	u64 tick_ns = monotonic_time_ns() - tick_start;
 
-	check(tick_ns >= interval - interval / 4 && tick_ns <= interval + interval / 4,
+	check(tick_ns >= TICK_NS - TICK_NS / 4 && tick_ns <= TICK_NS + TICK_NS / 4,
 	      "timer: next periodic tick keeps its phase after both wakeups");
-	pr_info("timer: idle wake elapsed_ns 10ms=%llu 40ms=%llu next_tick=%llu\n",
+	pr_info("timer: wake elapsed_ns early=%llu late=%llu next_tick=%llu\n",
 		earlier.woke_at - now, later.woke_at - now, tick_ns);
 }
 
@@ -105,6 +109,8 @@ static void interrupt_sleep(void *arg)
 	nanosleep_interruptible(&delay, NULL);
 	unsigned long flags = arch_local_irq_save();
 
+	while (!probe->done && probe->sleeper->state == TASK_RUNNABLE)
+		schedule();
 	probe->was_asleep = !probe->done && probe->sleeper->state == TASK_INTERRUPTIBLE;
 	if (probe->was_asleep) {
 		probe->sleeper->sig_pending |= 1ULL << (SIGINT - 1);

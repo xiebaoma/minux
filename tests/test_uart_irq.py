@@ -276,7 +276,7 @@ def run(args, net=None, peer=None, reply=None):
         disk = wait_for(b" bytes, read-write\r\n", wait_for(b"virtio-blk: "))
         rootfs = wait_for(b"\n[ RUN      ] rootfs\r\n", disk)
         irq = wait_for(b"PLIC: base=", rootfs)
-        timer = wait_for(b"timer: 10 Hz, timebase: ", irq)
+        timer = wait_for(f"timer: {args.hz} Hz, timebase: ".encode(), irq)
         runtime = wait_for(b"\n[ RUN      ] preempt\r\n", timer)
         if net is not None:
             runtime = wait_for(b"virtio-net test: ready\r\n", runtime)
@@ -392,7 +392,7 @@ def run(args, net=None, peer=None, reply=None):
         send(TYPED)
         first_end = wait_for(TYPED, cat_start)
         # The unfinished line is echoed immediately, while cat stays blocked.
-        tick_end = wait_for(b"timer: 10 ticks\r\n", first_end)
+        tick_end = wait_for(f"timer: {args.hz} ticks\r\n".encode(), first_end)
         send(b"\x7f\be\r")
         echoed = wait_for(b"\b \b\b \be\r\n", tick_end)
         delivered = wait_for(EDITED_LINE, echoed)
@@ -889,7 +889,7 @@ def run(args, net=None, peer=None, reply=None):
 
         if output.count(TYPED) != 1 or output.count(EDITED_LINE) != 1:
             raise RuntimeError("unexpected TTY echo or edited line")
-        if not any(int(ticks) >= 20 for ticks in re.findall(rb"timer: (\d+) ticks", output)):
+        if not any(int(ticks) >= 2 * args.hz for ticks in re.findall(rb"timer: (\d+) ticks", output)):
             raise RuntimeError("timer did not continue after UART interrupts")
         if proc.returncode != 0:
             raise RuntimeError(f"QEMU exited with status {proc.returncode}")
@@ -953,6 +953,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disk", default="QEMU")
+    parser.add_argument("--hz", type=int, default=100, help="expected kernel CONFIG_HZ")
     parser.add_argument("--origin", type=Path, help="unmodified source disk image")
     parser.add_argument("--image", type=Path, help="writable disk image passed to QEMU")
     parser.add_argument("--quiet", action="store_true", help="show one result per suite")
