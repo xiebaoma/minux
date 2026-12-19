@@ -39,7 +39,7 @@ static void preempt_worker_entry(void *arg)
 	arch_local_irq_restore(resumed_flags);
 }
 
-#define PREEMPT_SLEEP_NS (40 * 1000000ULL)
+#define PREEMPT_SLEEP_NS (TICK_NS * 2 / 5)
 
 struct preempt_deadline {
 	volatile bool busy;
@@ -83,7 +83,7 @@ static void test_deadline_preempt(void)
 
 	/* Start just after a tick so the deadline can preempt between ticks. */
 	while (timer_ticks() == tick)
-		task_idle_once();
+		;
 	unsigned long flags = arch_local_irq_save();
 	u64 free_before = buddy_free_pages();
 	struct task_struct *sleeper = task_create(deadline_sleeper, &probe);

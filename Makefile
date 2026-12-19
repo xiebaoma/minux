@@ -1,6 +1,7 @@
 # Minux 构建脚本
 
 ARCH ?= riscv
+CONFIG_HZ ?= 100
 MINUX_WINDOWS_BUILD ?= 0
 .DEFAULT_GOAL := all
 ARCH_DIR := arch/$(ARCH)
@@ -30,13 +31,14 @@ else
 BUILD   := $(ARCH_BUILD_DIR)
 endif
 KERNEL  := $(BUILD)/minux.elf
+KERNEL_CONFIG_HEADER := $(BUILD)/include/generated/autoconf.h
 
 # 固定 C 标准为 gnu11（与 Linux 相同）。GCC 15+ 默认 C23，
 # 那里 bool/true/false 是关键字，会与 types.h 的定义冲突。
 FREESTANDING_CFLAGS := -std=gnu11 -Wall -Wextra -O2 -g $(ARCH_CFLAGS) \
            -ffreestanding -fno-builtin -nostdlib \
            -fno-stack-protector -fno-pie -fno-omit-frame-pointer -MMD -MP
-CFLAGS := $(FREESTANDING_CFLAGS) $(ARCH_KERNEL_CFLAGS) -Iinclude -I$(ARCH_DIR)/include
+CFLAGS := $(FREESTANDING_CFLAGS) $(ARCH_KERNEL_CFLAGS) -Iinclude -I$(ARCH_DIR)/include -I$(BUILD)/include
 USER_CFLAGS := $(FREESTANDING_CFLAGS) $(ARCH_USER_CFLAGS) -nostdinc -Iuser/libc/include -Iinclude/uapi
 LDFLAGS := -T $(KERNEL_LDSCRIPT) -nostdlib $(ARCH_LDFLAGS)
 USER_LDFLAGS := -T $(USER_LDSCRIPT) $(ARCH_LDFLAGS) -s
@@ -116,7 +118,7 @@ $(BUILD)/blkdebug.conf: Makefile
 # 构建带自测的内核，在 QEMU 中验证内核自测和 UART/PLIC 中断
 TEST_STAGE = sh tests/run_stage.sh
 QUIET_TEST = $(if $(filter 1,$(V)),,@)
-SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net $(if $(filter 1,$(V)),,--quiet)
+SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net --hz $(CONFIG_HZ) $(if $(filter 1,$(V)),,--quiet)
 NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter 1,$(V)),--verbose) \
 	$(if $(PCAP_FILE),--pcap "$(PCAP_FILE)") \
 	--disk "$(TEST_BUILD)/disk.ext2" $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) \
@@ -244,6 +246,8 @@ $(BUILD)/%.o: %.S Makefile $(ARCH_CONFIG)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
+$(OBJS): $(KERNEL_CONFIG_HEADER)
+
 ifeq ($(OS):$(MINUX_WINDOWS_BUILD),Windows_NT:0)
 run:
 	@cmd.exe /d /c "tools\windows.cmd"
@@ -270,3 +274,16 @@ clean:
 -include $(BUILD)/tests/user/sh_fork.d
 .SECONDARY: $(USER_INIT:.elf=.o) $(DISK_CHILD:.elf=.o)
 endif
+
+# 生成当前内核的编译期配置；只有内容变化时才更新时间戳，供增量构建使用。
+.PHONY: FORCE
+FORCE:
+
+$(KERNEL_CONFIG_HEADER): FORCE
+	@case '$(CONFIG_HZ)' in \
+	    [1-9]|[1-9][0-9]|[1-9][0-9][0-9]|1000) ;; \
+	    *) echo "CONFIG_HZ must be an integer from 1 to 1000" >&2; exit 1 ;; \
+	esac
+	@mkdir -p "$(@D)"
+	@printf '#define CONFIG_HZ %sU\n' '$(CONFIG_HZ)' > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv "$@.tmp" "$@"; fi

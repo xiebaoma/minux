@@ -43,7 +43,6 @@
 #define PIC_SLAVE_MASK 0xa1
 #define CALIBRATION_NS (NSEC_PER_SEC / 20)
 #define CALIBRATION_MAX_POLLS 10000000U
-#define TICK_NS (NSEC_PER_SEC / TIMER_HZ)
 
 static volatile uint64_t *hpet;
 static volatile uint32_t *lapic;
@@ -210,7 +209,7 @@ void x86_timer_interrupt(void)
     bool reschedule = tick_due || now >= wakeup_deadline_ns;
 
     if (tick_due) {
-        /* Keep the original 10 Hz phase after a late interrupt. */
+        /* Keep the original tick phase after a late interrupt. */
         tick_boundary_ns = now - elapsed % TICK_NS;
         ticks++;
     }

@@ -72,11 +72,11 @@ Minux 的自带程序静态链接最小 libc。下表列出 v3.1 至 v3.5 扩展
 
 ## 调度 tick 与睡眠截止时间
 
-启动代码从 DTB 的 `/cpus/timebase-frequency` 取得 `time` 计数器频率。rootfs 就绪后，`platform_init_irqs()` 配置 PLIC 和 UART，随后 `timer_init()` 记录单调时钟起点，并通过 SBI TIME 设置首次 10 Hz 调度 tick。定时器初始化打开 `sie.STIE`，通用启动入口随后打开总中断 `sstatus.SIE`。
+启动代码从 DTB 的 `/cpus/timebase-frequency` 取得 `time` 计数器频率。rootfs 就绪后，`platform_init_irqs()` 配置 PLIC 和 UART，随后 `timer_init()` 记录单调时钟起点，按 `CONFIG_HZ`（默认 100 Hz）计算调度周期，并通过 SBI TIME 设置首次调度 tick。定时器初始化打开 `sie.STIE`，通用启动入口随后打开总中断 `sstatus.SIE`。
 
 SBI TIME 接收绝对计数值。内核在下一个周期 tick 和最早的睡眠截止时间中取较早者，把纳秒截止时间向上取整为硬件计数单位。中断处理唤醒到期任务，再重新设置定时器并派发就绪线程。周期计数只在周期 tick 到期时增加。若中断处理延后，下一周期仍沿原来的时间基准计算，错过的周期合并为一次调度 tick。
 
-串口自测镜像在 idle 循环中报告首个 10 tick，并在 shell 退出且至少经过 20 tick 后记录最终计数并关机。被切出的线程重新运行时，从自己内核栈上的 trap 现场恢复。 [SBI TIME 规范](https://docs.riscv.org/reference/sbi/v3.0/ext-time.html) · [内核线程与调度](SCHED.md)
+串口自测镜像在 idle 循环中报告首个 `CONFIG_HZ` tick，并在 shell 退出且至少经过 `2 * CONFIG_HZ` tick 后记录最终计数并关机。被切出的线程重新运行时，从自己内核栈上的 trap 现场恢复。 [SBI TIME 规范](https://docs.riscv.org/reference/sbi/v3.0/ext-time.html) · [内核线程与调度](SCHED.md)
 
 ## PLIC 与 UART 接收
 
@@ -90,5 +90,5 @@ PLIC 为 UART IRQ 设置正优先级、打开 S 上下文的 enable 位，并把
 
 - v0.2 的 QEMU 自测记录为 `143/143 passed, all OK`。
 - 用未加入仓库的临时镜像执行非法指令，QEMU 输出 `unhandled exception: cause=2` 和故障地址，验证了 trap 入口及异常诊断路径。
-- QEMU 自测镜像输出 `timer: 10 ticks`，串口脚本完成后检查最终计数达到 20 tick 并正常关机，验证了重复设置定时器和中断返回路径。
+- QEMU 自测镜像按照配置频率输出首批 tick（默认 `timer: 100 ticks`），串口脚本完成后检查最终计数至少达到 `2 * CONFIG_HZ` 并正常关机，验证了重复设置定时器和中断返回路径。
 - `make test` 通过无本地回显的串口管道发送按键，在两次输入之间等待定时器报告。脚本分别核对即时回显、退格序列和用户态 `cat` 输出的修正行，再检查两种 Ctrl-D 行为以及定时器关机。

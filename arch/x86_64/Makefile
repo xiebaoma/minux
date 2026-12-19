@@ -1,4 +1,5 @@
 ARCH_BUILD_DIR := build-x86_64
+KERNEL_CONFIG_HEADER := $(ARCH_BUILD_DIR)/include/generated/autoconf.h
 UEFI_CC ?= clang
 UEFI_LD ?= zig lld-link
 X86_CC ?= clang
@@ -82,7 +83,7 @@ X86_FREESTANDING_CFLAGS := -ffreestanding -fno-builtin -fno-stack-protector \
 X86_BOOT_CFLAGS := -std=c11 -pedantic $(X86_FREESTANDING_CFLAGS)
 # The EFI loader loads the PIE without applying dynamic relocations.
 X86_KERNEL_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -mno-red-zone -fno-asynchronous-unwind-tables \
-    -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -MMD -MP
+    -fdirect-access-external-data -Iinclude -I$(ARCH_DIR)/include -I$(ARCH_BUILD_DIR)/include -MMD -MP
 # First-edition x86-64 user C programs are integer-only; FP/SIMD trap into the kernel.
 X86_USER_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -fno-asynchronous-unwind-tables \
     -fdirect-access-external-data -nostdinc -Iuser/libc/include -Iinclude/uapi -MMD -MP
@@ -101,7 +102,7 @@ sched-test: $(X86_SCHED_TEST_IMAGE)
 user-test: $(X86_USER_TEST_IMAGE)
 
 test: $(UEFI_IMAGE) $(X86_MEMORY_IMAGE) $(X86_FAULT_IMAGE) $(X86_TIMER_TEST_IMAGE) $(X86_SCHED_TEST_IMAGE) $(X86_USER_TEST_IMAGE)
-	@python3 -B tests/test_qemu_x86.py --build-dir "$(ARCH_BUILD_DIR)" --memory "$(X86_QEMU_MEMORY)" \
+	@python3 -B tests/test_qemu_x86.py --build-dir "$(ARCH_BUILD_DIR)" --memory "$(X86_QEMU_MEMORY)" --hz $(CONFIG_HZ) \
 	    --ovmf-vars "$(OVMF_VARS)" $(call x86_qemu_boot,{vars},{image}) -display none -monitor none -serial stdio
 
 $(ARCH_BUILD_DIR)/%.obj: $(ARCH_DIR)/uefi/%.c $(ARCH_DIR)/uefi/efi.h \
@@ -282,6 +283,9 @@ $(ARCH_BUILD_DIR)/user-test/user_probe.o: $(ARCH_DIR)/tests/user_probe.S $(ARCH_
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) -Iinclude -I$(ARCH_DIR)/include -MMD -MP -c "$<" -o "$@"
 
+$(X86_OBJECTS) $(X86_SELFTEST_MAIN) $(X86_FAULT_OBJECTS) $(X86_MEMORY_OBJECTS) \
+    $(X86_TIMER_TEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS) $(X86_USER_TEST_OBJECTS): $(KERNEL_CONFIG_HEADER)
+
 $(X86_KERNEL): $(X86_OBJECTS)
 $(X86_FAULT_KERNEL): $(X86_SELFTEST_OBJECTS) $(X86_FAULT_OBJECTS)
 $(X86_MEMORY_KERNEL): $(X86_SELFTEST_OBJECTS) $(X86_MEMORY_OBJECTS)
@@ -317,15 +321,16 @@ run-memory-test: $(X86_MEMORY_IMAGE)
 run-timer-test: $(X86_TIMER_TEST_IMAGE)
 run-sched-test: $(X86_SCHED_TEST_IMAGE)
 run-user-test: $(X86_USER_TEST_IMAGE)
+run-timer-test run-sched-test: X86_TIMING_FLAGS := -icount shift=3,sleep=off
 run run-fault-test run-memory-test run-timer-test run-sched-test run-user-test:
 	@set -e; \
 	    vars=$$(mktemp "$(ARCH_BUILD_DIR)/ovmf-vars.XXXXXX"); \
 	    trap 'rm -f -- "$$vars"' EXIT; \
 	    cp "$(OVMF_VARS)" "$$vars"; \
-	    $(call x86_qemu_boot,$$vars,$<) $(X86_QEMU_CONSOLE)
+	    $(call x86_qemu_boot,$$vars,$<) $(X86_TIMING_FLAGS) $(X86_QEMU_CONSOLE)
 
 clean:
-	rm -f -- $(foreach file,$(UEFI_OBJECTS) $(X86_OBJECTS) $(X86_OBJECTS:.o=.d) $(UEFI_LOADER) $(X86_KERNEL) \
+	rm -f -- $(foreach file,$(KERNEL_CONFIG_HEADER) $(UEFI_OBJECTS) $(X86_OBJECTS) $(X86_OBJECTS:.o=.d) $(UEFI_LOADER) $(X86_KERNEL) \
 	    $(X86_SELFTEST_MAIN) $(X86_SELFTEST_MAIN:.o=.d) \
 	    $(X86_USER_CRT) $(X86_USER_CRT:.o=.d) $(X86_LIBC_OBJS) $(X86_LIBC_OBJS:.o=.d) $(X86_LIBC) \
 	    $(X86_USER_INIT_OBJ) $(X86_USER_INIT_OBJ:.o=.d) $(X86_USER_INIT) \
