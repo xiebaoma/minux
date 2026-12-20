@@ -52,7 +52,9 @@ ACPI MCFG 中的 ECAM 基址相对于总线 0，[ACPI 解析代码](../arch/x86_
 
 x86 启动代码通过 `x86_map_boot_mmio()` 将 ECAM 窗口映射为 UC（不可缓存），再交给 [PCI 枚举代码](../drivers/pci/pci.c)。每个功能拥有 4 KiB 配置空间，依次由总线号、设备号和功能号确定偏移。枚举从窗口的起始总线出发，通过桥的 secondary bus 访问下一级总线，并检查窗口中的其他总线，以覆盖固件配置的多个根总线。`pci_device` 保存 BDF、设备 ID、类代码、桥的总线号、BAR 地址和 PCI PM、MSI、MSI-X、PCIe 能力偏移。
 
-当前阶段只读配置空间，沿用固件分配的 BAR 地址，解析 I/O、32 位和 64 位内存 BAR。BAR 长度探测、目标网卡 MMIO 和 DMA 初始化在后续驱动阶段接入。 [Linux PCI 主桥与 ACPI](https://docs.kernel.org/PCI/acpi-info.html)
+通用枚举沿用固件分配的 BAR 地址，以只读方式解析 I/O、32 位和 64 位内存 BAR。 [Linux PCI 主桥与 ACPI](https://docs.kernel.org/PCI/acpi-info.html)
+
+I226-V（`8086:125c`）由 [igc 驱动](../drivers/net/igc.c) 在枚举后探测。`pci_probe_mem_bar_size()` 在设备处于空闲、地址解码关闭时，对目标 BAR 写全 1 取得长度掩码，恢复固件分配的 BAR 地址后再恢复 PCI Command。BAR0 经 `x86_map_boot_mmio()` 映射为 UC，驱动开启 PCI Command 的 Memory Space 位，从 RAL0（`0x5400`）和 RAH0（`0x5404`）读取 MAC 地址，并从 STATUS（`0x0008`）读取链路状态、速率及双工模式。成功探测后的设备保持内存空间访问开启，Bus Master 和收发 DMA 队列在 v4.8 接入。 [Linux igc 驱动代码](https://github.com/torvalds/linux/tree/master/drivers/net/ethernet/intel/igc)
 
 ## 验证
 

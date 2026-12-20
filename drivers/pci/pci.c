@@ -1,5 +1,6 @@
 #include <minux/byteorder.h>
 #include <minux/hwinfo.h>
+#include <minux/limits.h>
 #include <minux/pci.h>
 #include <minux/printk.h>
 
@@ -11,7 +12,6 @@
 #define PCI_ECAM_FUNC_SHIFT   12
 
 #define PCI_ID                0x00
-#define PCI_COMMAND_STATUS    0x04
 #define PCI_CLASS_REVISION    0x08
 #define PCI_HEADER            0x0c
 #define PCI_BAR0              0x10
@@ -37,15 +37,12 @@
 #define PCI_CAP_MSIX          0x11
 #define PCI_CLASS_ETHERNET    0x0200
 
-#define PCI_BDF_FMT "%04x:%02x:%02x.%u"
-#define PCI_BDF(dev) (dev)->segment, (dev)->bus, (dev)->slot, (dev)->function
-
 static struct pci_device devices[PCI_MAX_DEVICES];
 static unsigned int nr_devices;
 
 struct pci_scan {
 	const struct hw_pci_host *host;
-	const volatile u8 *ecam;
+	volatile u8 *ecam;
 	bool visited[PCI_MAX_BUSES];
 	u8 pending[PCI_MAX_BUSES];
 	unsigned int next, count;
@@ -56,11 +53,88 @@ static u32 ecam_read32(const volatile u8 *config, unsigned int offset)
 	return le32_to_cpu(*(const volatile u32 *)(config + offset));
 }
 
+u16 pci_read_config16(const struct pci_device *dev, unsigned int offset)
+{
+	if (!dev || !dev->config || offset >= PCI_CONFIG_SIZE || (offset & 1))
+		return (u16)~0U;
+	return le16_to_cpu(*(const volatile u16 *)(dev->config + offset));
+}
+
 u32 pci_read_config32(const struct pci_device *dev, unsigned int offset)
 {
 	if (!dev || !dev->config || offset >= PCI_CONFIG_SIZE || (offset & 3))
 		return ~0U;
 	return ecam_read32(dev->config, offset);
+}
+
+bool pci_set_command(const struct pci_device *dev, u16 command)
+{
+	if (!dev || !dev->config)
+		return false;
+	/* Use a 16-bit access: adjacent PCI Status bits can be write-one-to-clear. */
+	*(volatile u16 *)(dev->config + PCI_COMMAND) = cpu_to_le16(command);
+	return pci_read_config16(dev, PCI_COMMAND) == command;
+}
+
+static void write_config32(const struct pci_device *dev, unsigned int offset, u32 value)
+{
+	*(volatile u32 *)(dev->config + offset) = cpu_to_le32(value);
+}
+
+bool pci_probe_mem_bar_size(const struct pci_device *dev, unsigned int index, u64 *size)
+{
+	if (!dev || !dev->config || !size || index >= PCI_MAX_BARS)
+		return false;
+	const struct pci_bar *bar = &dev->bars[index];
+	bool is64 = bar->type == PCI_BAR_MEM64;
+	unsigned int offset = PCI_BAR0 + index * 4;
+	u32 low, high = 0, mask_low, mask_high = 0;
+	u64 address, length;
+	u16 command = pci_read_config16(dev, PCI_COMMAND);
+
+	if (!bar->address || (bar->type != PCI_BAR_MEM32 && !is64) ||
+	    (is64 && index + 1 >= PCI_MAX_BARS) || command == (u16)~0U ||
+	    (command & PCI_COMMAND_MASTER))
+		return false;
+	low = pci_read_config32(dev, offset);
+	if (is64)
+		high = pci_read_config32(dev, offset + 4);
+	address = ((u64)high << 32) | (low & ~0xfU);
+	if (address != bar->address)
+		return false;
+
+	/* The size mask is obtained with address decoding disabled. Restore the
+	 * assigned BAR before restoring the original PCI Command register.
+	 */
+	if (!pci_set_command(dev, command & ~(PCI_COMMAND_IO | PCI_COMMAND_MEMORY))) {
+		pci_set_command(dev, command);
+		return false;
+	}
+	write_config32(dev, offset, ~0U);
+	if (is64)
+		write_config32(dev, offset + 4, ~0U);
+	mask_low = pci_read_config32(dev, offset);
+	if (is64)
+		mask_high = pci_read_config32(dev, offset + 4);
+	if (is64)
+		write_config32(dev, offset + 4, high);
+	write_config32(dev, offset, low);
+	if (pci_read_config32(dev, offset) != low ||
+	    (is64 && pci_read_config32(dev, offset + 4) != high)) {
+		pr_warn("pci: " PCI_BDF_FMT " BAR%u restore failed, address decoding disabled\n",
+			PCI_BDF(dev), index);
+		return false;
+	}
+	if (!pci_set_command(dev, command) || (mask_low & 0xfU) != (low & 0xfU))
+		return false;
+	if (is64)
+		length = 0ULL - (((u64)mask_high << 32) | (mask_low & ~0xfU));
+	else
+		length = (u32)(0U - (mask_low & ~0xfU));
+	if (!length || (length & (length - 1)) || address % length || address > ULLONG_MAX - length)
+		return false;
+	*size = length;
+	return true;
 }
 
 const struct pci_device *pci_get_device(unsigned int index)
@@ -148,7 +222,7 @@ static void read_capabilities(struct pci_device *dev)
 }
 
 static struct pci_device *read_device(u16 segment, u8 bus, u8 slot, u8 function,
-				     const volatile u8 *config, u32 id)
+				     volatile u8 *config, u32 id)
 {
 	if (nr_devices == PCI_MAX_DEVICES) {
 		pr_warn("pci: device table full (%u functions)\n", PCI_MAX_DEVICES);
@@ -164,7 +238,7 @@ static struct pci_device *read_device(u16 segment, u8 bus, u8 slot, u8 function,
 		.device_id = id >> 16,
 		.config = config,
 	};
-	u32 command_status = pci_read_config32(dev, PCI_COMMAND_STATUS);
+	u32 command_status = pci_read_config32(dev, PCI_COMMAND);
 	u32 class_revision = pci_read_config32(dev, PCI_CLASS_REVISION);
 	u8 header_type;
 
@@ -219,13 +293,13 @@ static void follow_bridge(struct pci_scan *scan, const struct pci_device *dev)
 
 static bool scan_bus(struct pci_scan *scan, u8 bus)
 {
-	const volatile u8 *base = scan->ecam + (bus - scan->host->bus_start) * PCI_ECAM_BUS_SIZE;
+	volatile u8 *base = scan->ecam + (bus - scan->host->bus_start) * PCI_ECAM_BUS_SIZE;
 
 	for (unsigned int slot = 0; slot < PCI_SLOTS_PER_BUS; slot++) {
 		unsigned int functions = 1;
 
 		for (unsigned int fn = 0; fn < functions; fn++) {
-			const volatile u8 *config = base + (slot << PCI_ECAM_SLOT_SHIFT) + (fn << PCI_ECAM_FUNC_SHIFT);
+			volatile u8 *config = base + (slot << PCI_ECAM_SLOT_SHIFT) + (fn << PCI_ECAM_FUNC_SHIFT);
 			u32 id = ecam_read32(config, PCI_ID);
 			u16 vendor = id & 0xffff;
 
@@ -243,7 +317,7 @@ static bool scan_bus(struct pci_scan *scan, u8 bus)
 	return true;
 }
 
-bool pci_scan_ecam(const struct hw_pci_host *host, const volatile void *window)
+bool pci_scan_ecam(const struct hw_pci_host *host, volatile void *window)
 {
 	if (!host || !window || host->access != HW_PCI_ACCESS_ECAM || host->bus_start > host->bus_end ||
 	    host->ecam_size < (host->bus_end - host->bus_start + 1) * PCI_ECAM_BUS_SIZE)
