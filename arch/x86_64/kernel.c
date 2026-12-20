@@ -1,4 +1,5 @@
 #include <minux/hwinfo.h>
+#include <minux/igc.h>
 #include <minux/init.h>
 #include <minux/memblock.h>
 #include <minux/page.h>
@@ -164,6 +165,11 @@ static void scan_pci(const struct x86_boot_info *info)
         pci_dump();
 }
 
+static volatile void *map_pci_mmio(const void *context, u64 phys, u64 size)
+{
+    return x86_map_boot_mmio(context, phys, size);
+}
+
 static void print_range(const char *name, u64 start, u64 end)
 {
     x86_serial_write("Minux: ");
@@ -297,6 +303,7 @@ _Noreturn void x86_64_boot_high(const struct x86_boot_info *info, uint64_t loade
                 acpi_platform.apic_id, (unsigned long long)acpi_platform.lapic_base,
                 (unsigned long long)acpi_platform.hpet_base, acpi_platform.hpet_period_fs);
         scan_pci(info);
+        igc_probe_boot(map_pci_mmio, info);
     }
     print_boot_memblock(info);
 

@@ -232,6 +232,8 @@ def qmp_pci_inventory(buses):
 
 def check_pci_inventory(output, buses):
     expected_devices, expected_bars, expected_bridges = qmp_pci_inventory(buses)
+    if re.search(r"^igc:", output, re.M):
+        raise RuntimeError("I226-V probe matched an unsupported emulated device")
     found = re.findall(r"^pci: " + PCI_BDF + r" \[([0-9a-f]{4}):([0-9a-f]{4})\] class=([0-9a-f]{6}) ",
                        output, re.M)
     devices = {bdf: (int(vendor, 16), int(device, 16), int(code, 16) >> 8)

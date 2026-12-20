@@ -8,6 +8,14 @@
 #define PCI_CONFIG_SIZE    4096U
 #define PCI_MAX_BARS       6
 
+#define PCI_COMMAND        0x04
+#define PCI_COMMAND_IO     (1U << 0)
+#define PCI_COMMAND_MEMORY (1U << 1)
+#define PCI_COMMAND_MASTER (1U << 2)
+
+#define PCI_BDF_FMT "%04x:%02x:%02x.%u"
+#define PCI_BDF(dev) (dev)->segment, (dev)->bus, (dev)->slot, (dev)->function
+
 struct hw_pci_host;
 
 enum pci_bar_type {
@@ -36,13 +44,17 @@ struct pci_device {
 	struct pci_bar bars[PCI_MAX_BARS];
 	u8 primary_bus, secondary_bus, subordinate_bus; /* Bridge header. */
 	u8 pm_cap, msi_cap, msix_cap, pcie_cap; /* Configuration space offsets. */
-	const volatile u8 *config;
+	volatile u8 *config;
 };
 
 /* Scan a firmware-configured ECAM window, before interrupts and user tasks. */
-bool pci_scan_ecam(const struct hw_pci_host *host, const volatile void *window);
+bool pci_scan_ecam(const struct hw_pci_host *host, volatile void *window);
 const struct pci_device *pci_get_device(unsigned int index);
+u16 pci_read_config16(const struct pci_device *dev, unsigned int offset);
 u32 pci_read_config32(const struct pci_device *dev, unsigned int offset);
+bool pci_set_command(const struct pci_device *dev, u16 command);
+/* Size one assigned memory BAR on a quiescent device and restore its configuration. */
+bool pci_probe_mem_bar_size(const struct pci_device *dev, unsigned int index, u64 *size);
 void pci_dump(void);
 
 #endif
