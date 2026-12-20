@@ -3,6 +3,7 @@
 #include <minux/memblock.h>
 #include <minux/page.h>
 #include <minux/panic.h>
+#include <minux/pci.h>
 #include <minux/printk.h>
 #include <minux/reboot.h>
 #include "acpi.h"
@@ -140,6 +141,29 @@ static struct hw_device_info *init_boot_hwinfo(const struct x86_boot_info *info)
     return uart;
 }
 
+static void scan_pci(const struct x86_boot_info *info)
+{
+    for (u32 i = 0; i < boot_hwinfo.nr_pci_hosts; i++) {
+        const struct hw_pci_host *host = &boot_hwinfo.pci_hosts[i];
+
+        pr_info("pci: scanning ECAM segment %u bus %u..%u at 0x%llx\n",
+                host->segment, host->bus_start, host->bus_end, host->ecam_base);
+        volatile void *ecam = x86_map_boot_mmio(info, host->ecam_base, host->ecam_size);
+
+        if (!ecam) {
+            pr_warn("pci: cannot map ECAM segment %u bus %u..%u, enumeration incomplete\n",
+                    host->segment, host->bus_start, host->bus_end);
+            continue;
+        }
+        if (!pci_scan_ecam(host, ecam)) {
+            pr_warn("pci: enumeration incomplete for segment %u\n", host->segment);
+            break;
+        }
+    }
+    if (boot_hwinfo.nr_pci_hosts)
+        pci_dump();
+}
+
 static void print_range(const char *name, u64 start, u64 end)
 {
     x86_serial_write("Minux: ");
@@ -272,6 +296,7 @@ _Noreturn void x86_64_boot_high(const struct x86_boot_info *info, uint64_t loade
         pr_info("Minux: ACPI APIC ID=%u LAPIC=0x%016llx HPET=0x%016llx HPET period=%u fs\n",
                 acpi_platform.apic_id, (unsigned long long)acpi_platform.lapic_base,
                 (unsigned long long)acpi_platform.hpet_base, acpi_platform.hpet_period_fs);
+        scan_pci(info);
     }
     print_boot_memblock(info);
 

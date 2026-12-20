@@ -22,7 +22,7 @@ struct x86_acpi_platform {
     bool legacy_pic;
 };
 
-/* Discover and map the boot CPU's xAPIC, HPET and COM1's I/O APIC route. */
+/* Discover the boot CPU's interrupt controllers, HPET, COM1 route and PCIe ECAM windows. */
 const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
                           struct hw_info *hw);
 

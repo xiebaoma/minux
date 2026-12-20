@@ -6,7 +6,7 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 
 1. **架构早期发现层（`arch/*`）**：
    - RISC-V：由 [arch/riscv/boot.c](../arch/riscv/boot.c) 与 [arch/riscv/virt.c](../arch/riscv/virt.c) 在分页前解析 DTB。
-   - x86-64：`BOOTX64.EFI` 在 `ExitBootServices()` 前记录原始 UEFI 内存图、ACPI RSDP、内核和引导数据占用的物理区间，通过 [x86_boot_info](../arch/x86_64/boot.h) 传给早期内核。内核按固件给出的描述符步长读取内存图，建立分页映射后校验 RSDP、发现 MADT 和 HPET，并在进入 `start_kernel()` 前登记通用硬件信息。
+   - x86-64：`BOOTX64.EFI` 在 `ExitBootServices()` 前记录原始 UEFI 内存图、ACPI RSDP、内核和引导数据占用的物理区间，通过 [x86_boot_info](../arch/x86_64/boot.h) 传给早期内核。内核按固件给出的描述符步长读取内存图，建立分页映射后校验 RSDP，查找 MADT、HPET 和可选的 MCFG，并在进入 `start_kernel()` 前登记通用硬件信息。
 2. **统一硬件信息层（`boot_memblock` + `boot_hwinfo`）**：
    - 物理内存与保留区继续由 [memblock.h](../include/minux/memblock.h) 的 `boot_memblock` 承载（`MEMBLOCK_MAX_REGIONS` 已扩容至 128，适配实机 UEFI 内存图）。
    - 平台标识、命令行、CPU 拓扑、主控制台资源、平台设备资源与 PCIe 主桥窗口由 [hwinfo.h](../include/minux/hwinfo.h) 与 [hwinfo.c](../kernel/hwinfo.c) 中的 `boot_hwinfo` 承载。
@@ -40,14 +40,23 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 | `cpus[]` / `boot_cpu` | `/cpus/cpu@*`（`hw_id` 为 `hartid`） | 目前登记启动 CPU 的 Local APIC ID |
 | `console` | `/soc/serial@10000000`（`ns16550a`，MMIO，IRQ 10） | COM1（`ns16550`，PIO `0x3f8`，轮询输出、I/O APIC 中断输入，IRQ 资源记录实际 GSI） |
 | `devices[]` | UART、8 个 `virtio-mmio` 槽、`goldfish-rtc` | COM1 |
-| `pci_hosts[]` | `/soc/pci@30000000`（ECAM `seg=0`, `bus 0..255`） | PCIe 枚举阶段接入 ACPI `MCFG` 等配置空间信息 |
+| `pci_hosts[]` | `/soc/pci@30000000`（ECAM `seg=0`, `bus 0..255`） | ACPI `MCFG` 的 segment、总线范围与 ECAM 物理窗口 |
 
 ## 早期 MMIO 映射策略
 
 每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口留待后续按需映射（`ioremap`）阶段使用。x86-64 在建立内核页表后由 ACPI 解析代码按需映射 LAPIC、HPET 和 I/O APIC 控制器，COM1 通过 PIO 访问。
 
+### x86-64 PCIe 枚举
+
+ACPI MCFG 中的 ECAM 基址相对于总线 0，[ACPI 解析代码](../arch/x86_64/acpi.c) 将其转换为 `bus_start` 对应的物理地址，窗口大小为 `(bus_end - bus_start + 1) * 1 MiB`。`hwinfo_add_pci_host()` 检查窗口长度、对齐、地址溢出及总线和物理区间重叠。缺少有效 MCFG 时，内核报告原因并继续初始化其他平台设备。
+
+x86 启动代码通过 `x86_map_boot_mmio()` 将 ECAM 窗口映射为 UC（不可缓存），再交给 [PCI 枚举代码](../drivers/pci/pci.c)。每个功能拥有 4 KiB 配置空间，依次由总线号、设备号和功能号确定偏移。枚举从窗口的起始总线出发，通过桥的 secondary bus 访问下一级总线，并检查窗口中的其他总线，以覆盖固件配置的多个根总线。`pci_device` 保存 BDF、设备 ID、类代码、桥的总线号、BAR 地址和 PCI PM、MSI、MSI-X、PCIe 能力偏移。
+
+当前阶段只读配置空间，沿用固件分配的 BAR 地址，解析 I/O、32 位和 64 位内存 BAR。BAR 长度探测、目标网卡 MMIO 和 DMA 初始化在后续驱动阶段接入。 [Linux PCI 主桥与 ACPI](https://docs.kernel.org/PCI/acpi-info.html)
+
 ## 验证
 
 - 通用接口单元测试与跨架构不变量检查见 [tests/test_hwinfo.c](../tests/test_hwinfo.c)。
 - RISC-V QEMU `virt` 全字段精确校验见 [arch/riscv/tests/test_hwinfo_riscv.c](../arch/riscv/tests/test_hwinfo_riscv.c)。
+- x86-64 QEMU `q35` 的 PCIe 回归见 [tests/test_qemu_x86.py](../tests/test_qemu_x86.py)。对照同一次启动的 QMP `query-pci`，检查 PCI 功能、桥拓扑、已分配 BAR 和两张网卡的能力链。
 - 通用启动入口 [init/main.c](../init/main.c) 在启动时通过 `hwinfo_dump()` 输出发现结果，自测模式解析也已改为直接消费 `boot_hwinfo.cmdline`。

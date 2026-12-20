@@ -118,6 +118,27 @@ static void test_hwinfo_resources(void)
 	host.ecam_size = 0;
 	check(!hwinfo_add_pci_host(&info, &host),
 	      "hwinfo: add_pci_host rejects zero-sized ECAM window");
+	host.bus_end = 255;
+	host.ecam_base = 0xc0000000ULL;
+	host.ecam_size = 0x10000000ULL;
+	check(!hwinfo_add_pci_host(&info, &host),
+	      "hwinfo: add_pci_host rejects overlapping buses in the same segment");
+	host.segment = 1;
+	host.ecam_size = 0x100000ULL;
+	check(!hwinfo_add_pci_host(&info, &host),
+	      "hwinfo: add_pci_host rejects an ECAM window smaller than its bus range");
+	host.bus_start = 32;
+	host.bus_end = 32;
+	host.ecam_base = 0xe2000000ULL;
+	check(!hwinfo_add_pci_host(&info, &host),
+	      "hwinfo: add_pci_host rejects physical ECAM overlaps between segments");
+	host.ecam_base = 0xc0001000ULL;
+	check(!hwinfo_add_pci_host(&info, &host),
+	      "hwinfo: add_pci_host rejects an unaligned ECAM window");
+	host.ecam_base = 0xc0000000ULL;
+	check(hwinfo_add_pci_host(&info, &host) && info.nr_pci_hosts == 2 &&
+	      info.pci_hosts[1].segment == 1 && info.pci_hosts[1].bus_start == 32,
+	      "hwinfo: add_pci_host accepts a separate segment with a nonzero start bus");
 }
 
 static void test_hwinfo_boot_invariants(void)
