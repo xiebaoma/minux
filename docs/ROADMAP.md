@@ -44,19 +44,6 @@
 | v4.9 | 实机 IPv4、ICMP 与 UDP | 接入 `net_device`，配置静态 IPv4，联调 ARP、`ping` 和 `udpcat`。 | Mac 与工控机双向 ICMP 和 UDP 通过，抓包与负载核对一致。 | 待开始 |
 | v5.0 | x86-64 实机发布 | 固化启动盘、支持范围、双架构回归和实机发布基线。 | 从空目录构建，通过 RISC-V 完整回归、x86 QEMU 回归和 G31XC-N100 冷启动网络验收。 | 待开始 |
 
-### v4.7 · PCIe 枚举和目标网口识别
-
-1. 按固件提供的配置空间信息实现 PCI 访问，先在 QEMU 验证总线、设备、功能和桥的枚举。读取厂商 ID、设备 ID、类代码、BAR 及所需能力。 [ACPI 数据表](https://uefi.org/specs/ACPI/6.6/21_ACPI_Data_Tables.html)
-2. 在 G31XC-N100 打印设备清单，与 Ubuntu 的 `lspci -nnk` 和 MAC 地址交叉核对。在 Ubuntu 下逐口接线，确定哪个 PCI 功能对应要测试的外部网口，记录实测 PCI ID。
-3. 映射目标网卡的 MMIO 寄存器，验证可读取识别信息和链路状态，作为 v4.8 启用 DMA 前的检查。
-
-#### v4.7 真机验收
-
-- G31XC-N100 的 MCFG 为 segment 0、bus 0..255、ECAM `0xc0000000–0xd0000000`。Minux 与 Ubuntu 的 21 个 PCI 功能、5 个 PCIe 桥及 4 张 I226-V（`8086:125c`，revision `04`）逐项一致。
-- 四张 I226-V 的 BAR0 均为 32 位内存 BAR，长度均为 1 MiB。实际基址依次为 `0x80a00000`、`0x80800000`、`0x80600000`、`0x80400000`，与 Ubuntu 相同。四张网卡的 RAR0 MAC 地址与 Ubuntu 接口地址一致。
-- 网线连接 `0000:01:00.0`（Ubuntu 的 `enp1s0`），Minux 报告 `link=up`，速率 100 Mb/s、全双工，与 Mac 对端的 `100baseTX full-duplex` 一致。其余三个未接线的网口均报告 `link=down`。四张网卡的 PCI Command 均为 `0x0002`，内核正常进入 `minux$`。
-- x86-64 QEMU 在 256 MiB 和 5 GiB 内存配置下通过完整回归；真实 I226-V 的 BAR0 和链路状态由 G31XC-N100 验证。[PCIe 与 I226-V 探测](HWINFO.md#x86-64-pcie-枚举)
-
 ### v4.8 · i226 轮询收发与 DMA
 
 1. 针对实测确认的 i226 子型号，实现复位、读取 MAC、单个发送队列和单个接收队列。确认测试机器的 DMA 地址条件，处理描述符与缓冲区的对齐、设备与驱动的所有权交接及完成后的回收。 [Linux `igc` 驱动](https://github.com/torvalds/linux/tree/master/drivers/net/ethernet/intel/igc)
