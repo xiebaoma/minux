@@ -103,7 +103,7 @@ struct hw_pci_host {
 	u16 segment;
 	u8 bus_start;
 	u8 bus_end;
-	u64 ecam_base; /* ECAM 物理基地址 */
+	u64 ecam_base; /* bus_start 对应的 ECAM 物理基地址 */
 	u64 ecam_size; /* ECAM 物理窗口长度 */
 };
 

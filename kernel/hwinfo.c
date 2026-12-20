@@ -1,5 +1,6 @@
 #include <minux/hwinfo.h>
 #include <minux/limits.h>
+#include <minux/pci.h>
 #include <minux/printk.h>
 #include <minux/string.h>
 
@@ -213,11 +214,25 @@ bool hwinfo_add_pci_host(struct hw_info *info, const struct hw_pci_host *host)
 {
 	if (!info || !host || info->nr_pci_hosts >= HW_MAX_PCI_HOSTS)
 		return false;
-	if (host->access == HW_PCI_ACCESS_NONE || host->bus_start > host->bus_end)
+	if (host->bus_start > host->bus_end ||
+	    (host->access != HW_PCI_ACCESS_ECAM && host->access != HW_PCI_ACCESS_LEGACY))
 		return false;
 	if (host->access == HW_PCI_ACCESS_ECAM &&
-	    (!host->ecam_size || host->ecam_base > ULLONG_MAX - host->ecam_size))
+	    (host->ecam_base % PCI_ECAM_BUS_SIZE ||
+	     host->ecam_size < (host->bus_end - host->bus_start + 1) * PCI_ECAM_BUS_SIZE ||
+	     host->ecam_base > ULLONG_MAX - host->ecam_size))
 		return false;
+	for (u32 i = 0; i < info->nr_pci_hosts; i++) {
+		const struct hw_pci_host *other = &info->pci_hosts[i];
+
+		if (host->segment == other->segment && host->bus_start <= other->bus_end &&
+		    other->bus_start <= host->bus_end)
+			return false;
+		if (host->access == HW_PCI_ACCESS_ECAM && other->access == HW_PCI_ACCESS_ECAM &&
+		    host->ecam_base < other->ecam_base + other->ecam_size &&
+		    other->ecam_base < host->ecam_base + host->ecam_size)
+			return false;
+	}
 	info->pci_hosts[info->nr_pci_hosts++] = *host;
 	return true;
 }

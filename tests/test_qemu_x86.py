@@ -1,7 +1,8 @@
-"""Cold-boot the x86-64 selftest images and exercise the COM1 shell."""
+"""Cold-boot the x86-64 selftest images and exercise the COM1 shell and PCIe."""
 
 import argparse
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ import time
 
 
 PROMPT = b"minux$ "
+PCI_BDF = r"([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])"
 
 
 class SerialConsole:
@@ -63,15 +65,19 @@ class SerialConsole:
         return reply
 
 
+def boot_command(args, target, directory):
+    image = args.build_dir / target / "boot-fat32.img"
+    variables = Path(directory) / "ovmf-vars.fd"
+    shutil.copyfile(args.ovmf_vars, variables)
+    return [arg.replace("{vars}", str(variables)).replace("{image}", str(image))
+            for arg in args.qemu]
+
+
 @contextmanager
 def boot(args, target, log_dir):
-    image = args.build_dir / target / "boot-fat32.img"
     log = log_dir / f"{target or 'shell'}.log"
     with tempfile.TemporaryDirectory(prefix="minux-x86-") as directory:
-        variables = Path(directory) / "ovmf-vars.fd"
-        shutil.copyfile(args.ovmf_vars, variables)
-        command = [arg.replace("{vars}", str(variables)).replace("{image}", str(image))
-                   for arg in args.qemu]
+        command = boot_command(args, target, directory)
         # Instruction-counted time makes sub-millisecond timer checks reproducible.
         if target in ("timer-test", "sched-test"):
             command.extend(["-icount", "shift=3,sleep=off"])
@@ -180,6 +186,142 @@ def test_fault(terminal):
     print("[       OK ] x86 high-half page fault diagnosis", flush=True)
 
 
+def qmp_request(proc, execute):
+    proc.stdin.write(json.dumps({"execute": execute}).encode() + b"\n")
+    proc.stdin.flush()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            break
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("QEMU closed QMP")
+        reply = json.loads(line)
+        if "error" in reply:
+            raise RuntimeError(f"QMP {execute}: {reply['error']}")
+        if "return" in reply:
+            return reply["return"]
+    raise RuntimeError(f"timed out waiting for QMP {execute}")
+
+
+def qmp_pci_inventory(buses):
+    devices, bars, bridges = {}, {}, {}
+
+    def visit(entries):
+        for dev in entries:
+            bdf = f"0000:{dev['bus']:02x}:{dev['slot']:02x}.{dev['function']}"
+            devices[bdf] = (dev["id"]["vendor"], dev["id"]["device"], dev["class_info"]["class"])
+            for bar in dev["regions"]:
+                if bar["bar"] >= 6 or bar["address"] <= 0:
+                    continue  # Expansion ROM and unassigned BARs are outside this inventory.
+                if bar["type"] == "io":
+                    kind = "io"
+                else:
+                    kind = "mem64" if bar.get("mem_type_64") else "mem32"
+                bars[bdf, bar["bar"]] = (kind, bar["address"], int(bar.get("prefetch", False)))
+            if "pci_bridge" in dev:
+                bridge = dev["pci_bridge"]
+                numbers = bridge["bus"]
+                bridges[bdf] = (numbers["number"], numbers["secondary"], numbers["subordinate"])
+                visit(bridge.get("devices", []))
+
+    for bus in buses:
+        visit(bus["devices"])
+    return devices, bars, bridges
+
+
+def check_pci_inventory(output, buses):
+    expected_devices, expected_bars, expected_bridges = qmp_pci_inventory(buses)
+    found = re.findall(r"^pci: " + PCI_BDF + r" \[([0-9a-f]{4}):([0-9a-f]{4})\] class=([0-9a-f]{6}) ",
+                       output, re.M)
+    devices = {bdf: (int(vendor, 16), int(device, 16), int(code, 16) >> 8)
+               for bdf, vendor, device, code in found}
+    if len(found) != len(devices) or devices != expected_devices:
+        raise RuntimeError(f"PCI functions differ from QMP: found {devices}, expected {expected_devices}")
+
+    found = re.findall(r"^pci: " + PCI_BDF + r" BAR(\d+) (\w+) addr=0x([0-9a-f]+) prefetch=([01])",
+                       output, re.M)
+    bars = {(bdf, int(number)): (kind, int(address, 16), int(prefetch))
+            for bdf, number, kind, address, prefetch in found if int(address, 16)}
+    if bars != expected_bars:
+        raise RuntimeError(f"PCI assigned BARs differ from QMP: found {bars}, expected {expected_bars}")
+
+    found = re.findall(r"^pci: " + PCI_BDF + r" bridge primary=([0-9a-f]{2}) secondary=([0-9a-f]{2}) subordinate=([0-9a-f]{2})",
+                       output, re.M)
+    bridges = {bdf: (int(primary, 16), int(secondary, 16), int(subordinate, 16))
+               for bdf, primary, secondary, subordinate in found}
+    if len(found) != len(bridges) or bridges != expected_bridges:
+        raise RuntimeError(f"PCI bridge topology differs from QMP: found {bridges}, expected {expected_bridges}")
+
+    host = re.search(r"^hwinfo: pci-host\[0\]: ecam seg=0 bus=0\.\.255 \[0x([0-9a-f]+), 0x([0-9a-f]+)\)",
+                     output, re.M)
+    if not host or "Minux: ACPI MCFG: 1 ECAM windows" not in output:
+        raise RuntimeError("missing Q35 MCFG ECAM window")
+    start, end = (int(value, 16) for value in host.groups())
+    if start % (1 << 20) or end - start != 256 << 20:
+        raise RuntimeError("incorrect Q35 ECAM address or size")
+
+    root_port = bridges.get("0000:00:06.0")
+    if not root_port or root_port[0] != 0 or not root_port[1]:
+        raise RuntimeError("PCIe root port has no configured downstream bus")
+    nics = ("0000:00:05.1", f"0000:{root_port[1]:02x}:00.0")
+    ethernet = sum(code == 0x0200 for _, _, code in devices.values())
+    if ethernet != len(nics) or any(devices.get(nic) != (0x8086, 0x10d3, 0x0200) for nic in nics):
+        raise RuntimeError("missing multifunction or downstream Ethernet controller")
+    for nic in nics:
+        caps = re.search(r"^pci: " + re.escape(nic) + r" caps pm=([0-9a-f]{2}) msi=([0-9a-f]{2}) msix=([0-9a-f]{2}) pcie=([0-9a-f]{2})",
+                         output, re.M)
+        offsets = [int(value, 16) for value in caps.groups()] if caps else []
+        if len(set(offsets)) != 4 or any(offset < 0x40 or offset % 4 for offset in offsets):
+            raise RuntimeError(f"missing or invalid PCI capabilities for {nic}")
+    if {kind for kind, _, _ in bars.values()} != {"io", "mem32", "mem64"} or not any(
+            kind == "mem64" and address > 0xffffffff and prefetch for kind, address, prefetch in bars.values()):
+        raise RuntimeError("test topology did not exercise I/O, 32-bit and high prefetchable 64-bit BARs")
+    if f"pci: {len(devices)} functions, {len(bridges)} bridges, {ethernet} Ethernet controllers" not in output:
+        raise RuntimeError("incorrect PCI enumeration summary")
+    print(f"[       OK ] PCIe MCFG/ECAM, bridges, multifunction, BARs and capabilities ({len(devices)} functions, {ethernet} Ethernet)",
+          flush=True)
+
+
+def test_pci(args, log_dir):
+    log = log_dir / "pci.log"
+    log.write_bytes(b"")
+    with tempfile.TemporaryDirectory(prefix="minux-pci-") as directory, (log_dir / "pci-qemu.log").open("wb") as errors:
+        command = boot_command(args, "", directory)
+        # QMP owns stdio here so the reference inventory comes from the same boot.
+        command[command.index("-serial") + 1] = f"file:{log}"
+        command.extend([
+            "-qmp", "stdio",
+            "-device", "pcie-root-port,id=rp1,slot=1,chassis=1,addr=0x6",
+            "-device", "virtio-rng-pci,disable-legacy=on,multifunction=on,addr=0x5.0",
+            "-netdev", "hubport,id=nic0,hubid=0",
+            "-device", "e1000e,netdev=nic0,bus=rp1,addr=0x0",
+            "-netdev", "hubport,id=nic1,hubid=1",
+            "-device", "e1000e,netdev=nic1,addr=0x5.1",
+        ])
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=errors, bufsize=0)
+        try:
+            qmp_request(proc, "qmp_capabilities")
+            deadline = time.monotonic() + 30
+            while PROMPT not in log.read_bytes():
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("PCI test did not reach the Minux shell")
+                time.sleep(0.1)
+            check_pci_inventory(log.read_text(errors="replace"), qmp_request(proc, "query-pci"))
+        except Exception:
+            print(log.read_text(errors="replace")[-5000:], flush=True)
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+
+
 def run(args):
     log_dir = args.build_dir / "test-logs" / args.memory
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -188,6 +330,7 @@ def run(args):
     with boot(args, "", log_dir) as terminal:
         terminal.wait_for(timer)
         test_shell(terminal)
+    test_pci(args, log_dir)
     with boot(args, "fault-test", log_dir) as terminal:
         test_fault(terminal)
     for target, marker in (

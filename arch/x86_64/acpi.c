@@ -1,5 +1,7 @@
 #include <minux/hwinfo.h>
 #include <minux/page.h>
+#include <minux/pci.h>
+#include <minux/printk.h>
 #include <minux/stddef.h>
 #include <minux/string.h>
 #include "acpi.h"
@@ -69,11 +71,26 @@ struct acpi_hpet {
     uint8_t page_protection;
 } __attribute__((packed));
 
+struct acpi_mcfg_allocation {
+    uint64_t address;
+    uint16_t segment;
+    uint8_t bus_start, bus_end;
+    uint32_t reserved;
+} __attribute__((packed));
+
+struct acpi_mcfg {
+    struct acpi_header header;
+    uint64_t reserved;
+    struct acpi_mcfg_allocation allocations[];
+} __attribute__((packed));
+
 _Static_assert(offsetof(struct acpi_rsdp, length) == X86_BOOT_RSDP_SIZE, "ACPI 1.0 RSDP size");
 _Static_assert(sizeof(struct acpi_rsdp) == 36, "ACPI 2.0 RSDP size");
 _Static_assert(sizeof(struct acpi_header) == 36, "ACPI table header size");
 _Static_assert(sizeof(struct acpi_madt) == 44, "MADT fixed header size");
 _Static_assert(sizeof(struct acpi_hpet) == 56, "HPET table size");
+_Static_assert(sizeof(struct acpi_mcfg) == 44, "MCFG fixed header size");
+_Static_assert(sizeof(struct acpi_mcfg_allocation) == 16, "MCFG allocation size");
 
 static bool checksum_ok(const void *table, size_t size)
 {
@@ -143,8 +160,20 @@ static const struct acpi_header *map_sdt(const struct x86_boot_info *info, uint6
     return table && checksum_ok(table, length) ? table : NULL;
 }
 
+static size_t mcfg_allocation_count(size_t length)
+{
+    const size_t entry_size = sizeof(struct acpi_mcfg_allocation);
+
+    if (length < sizeof(struct acpi_mcfg) || (length - sizeof(struct acpi_mcfg)) % entry_size)
+        return 0;
+    size_t count = (length - sizeof(struct acpi_mcfg)) / entry_size;
+
+    return count <= HW_MAX_PCI_HOSTS ? count : 0;
+}
+
 static const char *find_tables(const struct x86_boot_info *info, const struct acpi_header **madt,
-                               const struct acpi_header **hpet, struct hw_info *hw)
+                               const struct acpi_header **hpet, const struct acpi_header **mcfg,
+                               struct hw_info *hw)
 {
     const struct acpi_rsdp *rsdp = map_rsdp(info);
 
@@ -173,6 +202,8 @@ static const char *find_tables(const struct x86_boot_info *info, const struct ac
         model_len--;
     hwinfo_set_model(hw, root->oem_table_id, model_len);
 
+    bool mcfg_seen = false;
+
     for (size_t offset = sizeof(*root); offset < root->length; offset += entry_size) {
         uint64_t table_address = 0;
 
@@ -181,8 +212,10 @@ static const char *find_tables(const struct x86_boot_info *info, const struct ac
             continue;
         const struct acpi_header *header = map_acpi_bytes(info, table_address, sizeof(*header));
 
-        if (!header)
-            return "invalid ACPI root table entry address";
+        if (!header) {
+            pr_warn("Minux: cannot read ACPI table at 0x%llx\n", (unsigned long long)table_address);
+            continue;
+        }
         if (!*madt && memcmp(header->signature, "APIC", 4) == 0) {
             *madt = map_sdt(info, table_address, header->length);
             if (!*madt || (*madt)->length < sizeof(struct acpi_madt))
@@ -191,11 +224,61 @@ static const char *find_tables(const struct x86_boot_info *info, const struct ac
             *hpet = map_sdt(info, table_address, header->length);
             if (!*hpet || (*hpet)->length < sizeof(struct acpi_hpet))
                 return "invalid HPET table length or checksum";
+        } else if (memcmp(header->signature, "MCFG", 4) == 0) {
+            if (mcfg_seen) {
+                *mcfg = NULL;
+                pr_warn("Minux: duplicate ACPI MCFG table\n");
+            } else {
+                mcfg_seen = true;
+                if (mcfg_allocation_count(header->length))
+                    *mcfg = map_sdt(info, table_address, header->length);
+                if (!*mcfg)
+                    pr_warn("Minux: invalid or unsupported MCFG length or checksum\n");
+            }
         }
-        if (*madt && *hpet)
-            return NULL;
     }
-    return *madt ? "HPET table missing" : "MADT missing";
+    if (!mcfg_seen)
+        pr_info("Minux: ACPI MCFG table missing\n");
+    if (!*madt)
+        return "MADT missing";
+    return *hpet ? NULL : "HPET table missing";
+}
+
+static bool parse_mcfg(const struct acpi_header *header, struct hw_info *hw)
+{
+    const struct acpi_mcfg *mcfg = (const void *)header;
+    const unsigned int initial_count = hw->nr_pci_hosts;
+    size_t count = mcfg_allocation_count(header->length);
+
+    if (!count || count > HW_MAX_PCI_HOSTS - initial_count)
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        const struct acpi_mcfg_allocation *allocation = &mcfg->allocations[i];
+        /* MCFG addresses are relative to bus zero. hwinfo describes the allocated window. */
+        uint64_t offset = (uint64_t)allocation->bus_start * PCI_ECAM_BUS_SIZE;
+
+        if (allocation->bus_start > allocation->bus_end || allocation->address > UINT64_MAX - offset)
+            goto invalid;
+        struct hw_pci_host host = {
+            .access = HW_PCI_ACCESS_ECAM,
+            .segment = allocation->segment,
+            .bus_start = allocation->bus_start,
+            .bus_end = allocation->bus_end,
+            .ecam_base = allocation->address + offset,
+            .ecam_size = (allocation->bus_end - allocation->bus_start + 1) * PCI_ECAM_BUS_SIZE,
+        };
+
+        if (!hwinfo_add_pci_host(hw, &host))
+            goto invalid;
+    }
+    return true;
+
+invalid:
+    /* Do not publish a partial MCFG when an allocation is invalid. */
+    memset(&hw->pci_hosts[initial_count], 0,
+           (hw->nr_pci_hosts - initial_count) * sizeof(hw->pci_hosts[0]));
+    hw->nr_pci_hosts = initial_count;
+    return false;
 }
 
 static bool madt_routes(const struct acpi_madt *madt, struct x86_acpi_platform *platform)
@@ -286,11 +369,18 @@ static const char *map_ioapics(const struct x86_boot_info *info, const struct ac
 const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
                           struct hw_info *hw)
 {
-    const struct acpi_header *madt_header = NULL, *hpet_header = NULL;
-    const char *error = find_tables(info, &madt_header, &hpet_header, hw);
+    const struct acpi_header *madt_header = NULL, *hpet_header = NULL, *mcfg_header = NULL;
+    const char *error = find_tables(info, &madt_header, &hpet_header, &mcfg_header, hw);
 
     if (error)
         return error;
+
+    if (mcfg_header) {
+        if (parse_mcfg(mcfg_header, hw))
+            pr_info("Minux: ACPI MCFG: %u ECAM windows\n", hw->nr_pci_hosts);
+        else
+            pr_warn("Minux: invalid MCFG allocations\n");
+    }
 
     const struct acpi_madt *madt = (const void *)madt_header;
     const struct acpi_hpet *hpet = (const void *)hpet_header;
