@@ -113,6 +113,13 @@ enum map_result {
     MAP_OK,
     MAP_NO_TABLES,
     MAP_CONFLICT,
+    MAP_INVALID_RANGE,
+};
+
+struct x86_map_attr {
+    uint64_t flags;
+    unsigned int pat_index;
+    bool allow_large;
 };
 
 static enum map_result map_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
@@ -146,63 +153,6 @@ static enum map_result map_leaf(struct boot_paging *paging, uint64_t va, uint64_
     return MAP_OK;
 }
 
-static bool map_range(struct boot_paging *paging, uint64_t va, uint64_t pa,
-                      uint64_t size, uint64_t flags)
-{
-    if ((va | pa | size) % PAGE_SIZE || pa >= paging->physical_limit ||
-        size > paging->physical_limit - pa)
-        return false;
-
-    while (size) {
-        /* Use large leaves only where both addresses and the range allow it. */
-        unsigned int shift = size >= LARGE_PAGE_SIZE && !((va | pa) % LARGE_PAGE_SIZE)
-                             ? LARGE_PAGE_SHIFT : PAGE_SHIFT;
-        uint64_t step = UINT64_C(1) << shift;
-
-        if (map_leaf(paging, va, pa, shift, flags) != MAP_OK)
-            return false;
-        va += step;
-        pa += step;
-        size -= step;
-    }
-    return true;
-}
-
-static bool map_direct_range(struct boot_paging *paging, uint64_t pa, uint64_t size, uint64_t flags)
-{
-    return pa < X86_DIRECT_MAP_SIZE && size <= X86_DIRECT_MAP_SIZE - pa &&
-           map_range(paging, X86_DIRECT_MAP_BASE + pa, pa, size, flags);
-}
-
-static bool map_boot_aliases(struct boot_paging *paging, uint64_t pa, uint64_t size, uint64_t flags)
-{
-    /* The identity alias is temporary. Both aliases use the same permissions. */
-    return map_direct_range(paging, pa, size, flags) &&
-           map_range(paging, pa, pa, size, flags);
-}
-
-static void *map_boot_range(uint64_t phys, uint64_t size, uint64_t flags)
-{
-    uint64_t limit = kernel_paging.physical_limit;
-
-    if (limit > X86_DIRECT_MAP_SIZE)
-        limit = X86_DIRECT_MAP_SIZE;
-    if (!size || phys >= limit || size > limit - phys)
-        return NULL;
-
-    /* Use 4 KiB leaves so a table header can be mapped before its full table. */
-    for (uint64_t page = phys & ~(PAGE_SIZE - 1); page < phys + size; page += PAGE_SIZE) {
-        if (map_leaf(&kernel_paging, X86_DIRECT_MAP_BASE + page, page, PAGE_SHIFT, flags) != MAP_OK)
-            return NULL;
-    }
-    return arch_phys_to_virt(phys);
-}
-
-const void *x86_map_boot_firmware(uint64_t phys, uint64_t size)
-{
-    return map_boot_range(phys, size, PTE_NX);
-}
-
 static uint64_t pat_flags(unsigned int index, unsigned int shift)
 {
     uint64_t flags = 0;
@@ -216,37 +166,66 @@ static uint64_t pat_flags(unsigned int index, unsigned int shift)
     return flags;
 }
 
-static volatile void *map_boot_mmio_range(uint64_t phys, uint64_t size, unsigned int pat_index)
+static enum map_result map_range(struct boot_paging *paging, uint64_t va, uint64_t pa,
+                                 uint64_t size, struct x86_map_attr attr, uint64_t *failed_pa)
 {
-    uint64_t start = phys & ~(PAGE_SIZE - 1);
-    uint64_t end = pfn_up(phys + size) * PAGE_SIZE;
-    uint64_t va = X86_DIRECT_MAP_BASE + start;
-    uint64_t pa = start;
-    uint64_t remaining = end - start;
+    if ((va | pa | size) % PAGE_SIZE || pa >= paging->physical_limit ||
+        size > paging->physical_limit - pa)
+        return MAP_INVALID_RANGE;
 
-    while (remaining) {
-        unsigned int shift = remaining >= LARGE_PAGE_SIZE && !((va | pa) % LARGE_PAGE_SIZE)
+    while (size) {
+        /* Use large leaves only where both addresses and the range allow it. */
+        unsigned int shift = attr.allow_large && size >= LARGE_PAGE_SIZE && !((va | pa) % LARGE_PAGE_SIZE)
                              ? LARGE_PAGE_SHIFT : PAGE_SHIFT;
         uint64_t step = UINT64_C(1) << shift;
-        uint64_t flags = PTE_WRITABLE | PTE_NX | pat_flags(pat_index, shift);
-        enum map_result result = map_leaf(&kernel_paging, va, pa, shift, flags);
+        uint64_t flags = attr.flags | pat_flags(attr.pat_index, shift);
+        enum map_result result = map_leaf(paging, va, pa, shift, flags);
 
-        if (result == MAP_NO_TABLES) {
-            pr_warn("x86: cannot map MMIO [0x%llx, 0x%llx): boot page tables exhausted (%u/%u) at PA 0x%llx\n",
-                    (unsigned long long)phys, (unsigned long long)(phys + size),
-                    kernel_paging.tables_used, BOOT_TABLE_COUNT, (unsigned long long)pa);
-            return NULL;
-        }
         if (result != MAP_OK) {
-            pr_warn("x86: cannot map MMIO [0x%llx, 0x%llx): conflicting page table entry at PA 0x%llx\n",
-                    (unsigned long long)phys, (unsigned long long)(phys + size),
-                    (unsigned long long)pa);
-            return NULL;
+            if (failed_pa)
+                *failed_pa = pa;
+            return result;
         }
         va += step;
         pa += step;
-        remaining -= step;
+        size -= step;
     }
+    return MAP_OK;
+}
+
+static enum map_result map_direct_range(struct boot_paging *paging, uint64_t pa, uint64_t size,
+                                        struct x86_map_attr attr, uint64_t *failed_pa)
+{
+    if (pa >= X86_DIRECT_MAP_SIZE || size > X86_DIRECT_MAP_SIZE - pa)
+        return MAP_INVALID_RANGE;
+    return map_range(paging, X86_DIRECT_MAP_BASE + pa, pa, size, attr, failed_pa);
+}
+
+static bool map_boot_aliases(struct boot_paging *paging, uint64_t pa, uint64_t size, uint64_t flags)
+{
+    const struct x86_map_attr attr = { .flags = flags, .allow_large = true };
+
+    /* The identity alias is temporary. Both aliases use the same permissions. */
+    return map_direct_range(paging, pa, size, attr, NULL) == MAP_OK &&
+           map_range(paging, pa, pa, size, attr, NULL) == MAP_OK;
+}
+
+const void *x86_map_boot_firmware(uint64_t phys, uint64_t size)
+{
+    uint64_t limit = kernel_paging.physical_limit;
+
+    if (limit > X86_DIRECT_MAP_SIZE)
+        limit = X86_DIRECT_MAP_SIZE;
+    if (!size || phys >= limit || size > limit - phys)
+        return NULL;
+
+    /* Use 4 KiB leaves so a table header can be mapped before its full table. */
+    const struct x86_map_attr attr = { .flags = PTE_NX, .allow_large = false };
+    uint64_t start = phys & ~(PAGE_SIZE - 1);
+    uint64_t end = pfn_up(phys + size) * PAGE_SIZE;
+
+    if (map_direct_range(&kernel_paging, start, end - start, attr, NULL) != MAP_OK)
+        return NULL;
     return arch_phys_to_virt(phys);
 }
 
@@ -294,14 +273,41 @@ volatile void *x86_map_boot_mmio(const struct x86_boot_info *info, uint64_t phys
 
     /* Select a UC entry from the active PAT without changing other mappings. */
     uint64_t pat = x86_read_msr(MSR_PAT);
-    for (unsigned int index = 0; index < 8; index++) {
+    unsigned int index;
+
+    for (index = 0; index < 8; index++) {
         if ((uint8_t)(pat >> (index * 8)) == PAT_UC)
-            return map_boot_mmio_range(phys, size, index);
+            break;
+    }
+    if (index == 8) {
+        pr_warn("x86: cannot map MMIO [0x%llx, 0x%llx): MSR_PAT 0x%016llx has no UC entry\n",
+                (unsigned long long)phys, (unsigned long long)(phys + size),
+                (unsigned long long)pat);
+        return NULL;
     }
 
-    pr_warn("x86: cannot map MMIO [0x%llx, 0x%llx): MSR_PAT 0x%016llx has no UC entry\n",
-            (unsigned long long)phys, (unsigned long long)(phys + size),
-            (unsigned long long)pat);
+    const struct x86_map_attr attr = {
+        .flags = PTE_WRITABLE | PTE_NX,
+        .pat_index = index,
+        .allow_large = true,
+    };
+    uint64_t failed_pa = start;
+    enum map_result result = map_direct_range(&kernel_paging, start, end - start, attr, &failed_pa);
+
+    if (result == MAP_OK)
+        return arch_phys_to_virt(phys);
+    if (result == MAP_NO_TABLES) {
+        pr_warn("x86: cannot map MMIO [0x%llx, 0x%llx): boot page tables exhausted (%u/%u) at PA 0x%llx\n",
+                (unsigned long long)phys, (unsigned long long)(phys + size),
+                kernel_paging.tables_used, BOOT_TABLE_COUNT, (unsigned long long)failed_pa);
+    } else if (result == MAP_CONFLICT) {
+        pr_warn("x86: cannot map MMIO [0x%llx, 0x%llx): conflicting page table entry at PA 0x%llx\n",
+                (unsigned long long)phys, (unsigned long long)(phys + size),
+                (unsigned long long)failed_pa);
+    } else {
+        pr_warn("x86: cannot map MMIO [0x%llx, 0x%llx): invalid page range\n",
+                (unsigned long long)phys, (unsigned long long)(phys + size));
+    }
     return NULL;
 }
 
@@ -310,8 +316,9 @@ static bool map_ram(u64 start_pfn, u64 end_pfn, void *data)
     struct boot_paging *paging = data;
     uint64_t start = start_pfn * PAGE_SIZE;
     uint64_t end = end_pfn * PAGE_SIZE;
+    const struct x86_map_attr attr = { .flags = PTE_WRITABLE | PTE_NX, .allow_large = true };
 
-    paging->ram_mapped = map_direct_range(paging, start, end - start, PTE_WRITABLE | PTE_NX);
+    paging->ram_mapped = map_direct_range(paging, start, end - start, attr, NULL) == MAP_OK;
     return paging->ram_mapped;
 }
 
