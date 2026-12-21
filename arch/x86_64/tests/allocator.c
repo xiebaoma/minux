@@ -19,9 +19,18 @@
 #define PTE_PRESENT (1ULL << 0)
 #define PTE_WRITABLE (1ULL << 1)
 #define PTE_USER (1ULL << 2)
+#define PTE_PWT (1ULL << 3)
+#define PTE_PCD (1ULL << 4)
 #define PTE_LARGE (1ULL << 7)
+#define PTE_PAT_4K (1ULL << 7)
+#define PTE_PAT_LARGE (1ULL << 12)
 #define PTE_NX (1ULL << 63)
 #define PTE_ADDRESS_MASK UINT64_C(0x000ffffffffff000)
+#define PTE_LARGE_RESERVED_MASK UINT64_C(0x00000000001fe000)
+#define LARGE_PAGE_SHIFT 21
+#define LARGE_PAGE_SIZE (1ULL << LARGE_PAGE_SHIFT)
+#define MSR_PAT 0x277U
+#define PAT_UC 0U
 #define MSR_LSTAR 0xc0000082U
 
 extern char _kernel_start[], _kernel_rodata[], _kernel_data[], _kernel_end[];
@@ -66,6 +75,43 @@ static bool direct_mapping_matches(const u64 *table, uintptr_t va, u64 flags)
             u64 leaf_pa = (entry & PTE_ADDRESS_MASK) & ~mask;
 
             return shift < X86_PML4_SHIFT && leaf_pa + (va & mask) == phys && effective == flags;
+        }
+        table = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+        if (!table)
+            return false;
+    }
+}
+
+static bool mmio_mapping_matches(const u64 *table, u64 phys, unsigned int expected_shift, u64 pat)
+{
+    uintptr_t va = (uintptr_t)arch_phys_to_virt(phys);
+    u64 effective = PTE_WRITABLE;
+
+    if (!va)
+        return false;
+    for (unsigned int shift = X86_PML4_SHIFT; ; shift -= 9) {
+        u64 entry = table[(va >> shift) & 511];
+
+        if (!(entry & PTE_PRESENT) || (entry & PTE_USER))
+            return false;
+        if (!(entry & PTE_WRITABLE))
+            effective &= ~PTE_WRITABLE;
+        effective |= entry & PTE_NX;
+        if (shift == PAGE_SHIFT || (entry & PTE_LARGE)) {
+            if (shift != expected_shift || effective != (PTE_WRITABLE | PTE_NX))
+                return false;
+            u64 mask = (1ULL << shift) - 1;
+            u64 leaf_pa = (entry & PTE_ADDRESS_MASK) & ~mask;
+
+            if (shift == LARGE_PAGE_SHIFT && (entry & PTE_LARGE_RESERVED_MASK))
+                return false;
+            if (leaf_pa + (va & mask) != phys)
+                return false;
+
+            unsigned int pat_index = ((entry & PTE_PWT) ? 1U : 0U) |
+                                     ((entry & PTE_PCD) ? 2U : 0U) |
+                                     ((entry & (shift == LARGE_PAGE_SHIFT ? PTE_PAT_LARGE : PTE_PAT_4K)) ? 4U : 0U);
+            return (uint8_t)(pat >> (pat_index * 8)) == PAT_UC;
         }
         table = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
         if (!table)
@@ -128,6 +174,30 @@ static void test_kernel_paging(void)
 
     check(lstar == (uintptr_t)x86_syscall_entry && direct_mapping_matches(root, lstar, 0),
           "x86 paging: SYSCALL enters the high executable mapping");
+
+    u64 pat = x86_read_msr(MSR_PAT);
+    bool ecam_ok = boot_hwinfo.nr_pci_hosts > 0;
+    unsigned int large_leaves = 0;
+
+    for (u32 i = 0; i < boot_hwinfo.nr_pci_hosts && ecam_ok; i++) {
+        const struct hw_pci_host *host = &boot_hwinfo.pci_hosts[i];
+        u64 pa = host->ecam_base;
+        u64 remaining = host->ecam_size;
+
+        while (remaining && ecam_ok) {
+            unsigned int shift = remaining >= LARGE_PAGE_SIZE && !(pa % LARGE_PAGE_SIZE)
+                                 ? LARGE_PAGE_SHIFT : PAGE_SHIFT;
+            u64 step = 1ULL << shift;
+
+            ecam_ok &= mmio_mapping_matches(root, pa, shift, pat);
+            if (shift == LARGE_PAGE_SHIFT)
+                large_leaves++;
+            pa += step;
+            remaining -= step;
+        }
+    }
+    check(ecam_ok && large_leaves > 0,
+          "x86 paging: PCIe ECAM windows use 2 MiB UC large leaves where aligned");
 }
 
 static void test_direct_map_bounds(void)
