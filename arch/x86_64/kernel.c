@@ -286,6 +286,9 @@ _Noreturn void x86_64_boot_high(const struct x86_boot_info *info, uint64_t loade
     serial_hex(X86_DIRECT_MAP_BASE);
     x86_serial_write("\r\n");
 
+    print_boot_memblock(info);
+    kernel_init_memory();
+
     struct hw_device_info *uart = init_boot_hwinfo(info);
 
     acpi_error = x86_acpi_init(info, &acpi_platform, &boot_hwinfo);
@@ -305,7 +308,5 @@ _Noreturn void x86_64_boot_high(const struct x86_boot_info *info, uint64_t loade
         scan_pci(info);
         igc_probe_boot(map_pci_mmio, info);
     }
-    print_boot_memblock(info);
-
     start_kernel();
 }

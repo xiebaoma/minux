@@ -21,13 +21,15 @@ void x86_run_timer_tests(void);
 void x86_run_user_tests(void);
 #endif
 
-__noreturn void run_selftests(void)
+void selftest_before_memory(void)
 {
 #ifdef CONFIG_X86_MEMORY_TEST
     selftest_report_boot_reservations();
 #endif
-    kernel_init_memory();
+}
 
+__noreturn void run_selftests(void)
+{
 #if defined(CONFIG_X86_MEMORY_TEST)
     x86_run_memory_tests();
 #elif defined(CONFIG_X86_PAGE_FAULT_TEST)
