@@ -10,8 +10,6 @@ C语言编译器
 
 riscv 为什么要遍历两次FDT
 
-CONFIG_* 删除
-
 系统内存检测
 
 cat init 在 Mac 串口卡死
