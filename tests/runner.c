@@ -204,12 +204,14 @@ static void run_network_tests(void)
 	console_loglevel = CONSOLE_LOGLEVEL_ALL;
 }
 
+void selftest_before_memory(void)
+{
+	selftest_report_boot_reservations();
+}
+
 __noreturn void run_selftests(void)
 {
 	parse_bootargs();
-	selftest_report_boot_reservations();
-
-	kernel_init_memory();
 	kernel_init_tasks();
 	run_early_tests();
 	kernel_init_rootfs();

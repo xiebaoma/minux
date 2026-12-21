@@ -139,5 +139,6 @@ __noreturn void riscv_paging_finish(u64 root_pa)
 	trap_init();
 	sv39_clear_low_half(kernel_root);
 	pr_info("paging: Sv39 enabled with high-half kernel mappings\n");
+	kernel_init_memory();
 	start_kernel();
 }

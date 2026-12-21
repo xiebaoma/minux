@@ -29,6 +29,9 @@ void kernel_init_memory(void)
 	u64 ram_pages = memblock_memory_pages(&boot_memblock);
 	u64 nr_free_pages;
 
+#ifdef CONFIG_SELFTEST
+	selftest_before_memory();
+#endif
 	if (!buddy_init(&boot_memblock))
 		panic("cannot initialize buddy allocator");
 	slab_init();
@@ -95,7 +98,6 @@ void start_kernel(void)
 #ifdef CONFIG_SELFTEST
 	run_selftests();
 #else
-	kernel_init_memory();
 	kernel_init_tasks();
 	kernel_init_rootfs();
 	kernel_init_irqs();
