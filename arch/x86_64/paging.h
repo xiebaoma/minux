@@ -18,10 +18,8 @@
 #define X86_LARGE_PAGE_SHIFT 21
 #define X86_LARGE_PAGE_SIZE (UINT64_C(1) << X86_LARGE_PAGE_SHIFT)
 
-/* Pin the shared subtree before user roots are created. Return the PA limit. */
-uint64_t x86_init_io_paging(void);
-bool x86_map_io_pages(uintptr_t va, uint64_t pa, size_t size, unsigned int pat, bool writable);
-void x86_unmap_io_pages(uintptr_t va, size_t size);
+/* Pin the shared subtree before user roots are created. */
+const char *x86_init_io_paging(void);
 
 struct x86_boot_info;
 

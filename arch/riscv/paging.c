@@ -26,7 +26,11 @@ struct arch_pgd *arch_pgd_alloc(void)
 
 void *arch_phys_to_virt(u64 phys)
 {
-	return (void *)(uintptr_t)(kernel_root ? SV39_HIGH_START + phys : phys);
+	if (!kernel_root)
+		return (void *)(uintptr_t)phys;
+	if (phys >= SV39_DIRECT_MAP_SIZE)
+		return NULL;
+	return (void *)(uintptr_t)(SV39_HIGH_START + phys);
 }
 
 bool arch_virt_to_phys(const void *addr, u64 *phys)
@@ -38,7 +42,7 @@ bool arch_virt_to_phys(const void *addr, u64 *phys)
 		return true;
 	}
 	offset = (uintptr_t)addr - SV39_HIGH_START;
-	if (offset >= SV39_LOW_END)
+	if (offset >= SV39_DIRECT_MAP_SIZE)
 		return false;
 	*phys = offset;
 	return true;
@@ -56,7 +60,7 @@ void arch_pgd_activate(struct arch_pgd *pgd)
 static void map_range(struct boot_paging *paging, uintptr_t va, u64 start,
 		      u64 end, unsigned int prot)
 {
-	if (start > end || end > SV39_LOW_END || (va | start | end) % PAGE_SIZE)
+	if (start > end || end > SV39_DIRECT_MAP_SIZE || (va | start | end) % PAGE_SIZE)
 		panic("invalid Sv39 range: VA 0x%lx, PA [0x%llx, 0x%llx)",
 		      va, start, end);
 
@@ -105,7 +109,7 @@ void riscv_paging_init(struct memblock *map, const struct memblock_region *mmio,
 	usable_ram = *map;
 
 	if (map->memory.count &&
-	    map->memory.regions[map->memory.count - 1].end > SV39_LOW_END)
+	    map->memory.regions[map->memory.count - 1].end > SV39_DIRECT_MAP_SIZE)
 		panic("physical RAM outside the Sv39 linear mapping window");
 	paging.root = sv39_alloc_root(map);
 	if (!paging.root)
@@ -119,17 +123,37 @@ void riscv_paging_init(struct memblock *map, const struct memblock_region *mmio,
 		u64 start = mmio[i].start;
 		u64 end = mmio[i].end;
 
-		if (start >= end || end > SV39_LOW_END)
+		if (start >= end || end > SV39_DIRECT_MAP_SIZE)
 			panic("invalid Sv39 MMIO range: [0x%llx, 0x%llx)", start, end);
 		start &= ~(PAGE_SIZE - 1);
 		map_range(&paging, SV39_HIGH_START + start, start, pfn_up(end) * PAGE_SIZE,
 			  SV39_READ | SV39_WRITE);
 	}
+	if (!sv39_reserve_io_window(paging.root, map))
+		panic("cannot allocate Sv39 I/O window page table");
 
 	root_pa = (uintptr_t)paging.root;
 	if (!sv39_enable(root_pa))
 		panic("cannot enable Sv39 paging");
 	riscv_enter_high_half(root_pa, SV39_HIGH_START);
+}
+
+static bool overlaps_memblock(u64 start, u64 end, const struct memblock_type *type)
+{
+	for (unsigned int i = 0; i < type->count; i++) {
+		const struct memblock_region *range = &type->regions[i];
+
+		if (start < range->end && range->start < end)
+			return true;
+	}
+	return false;
+}
+
+bool arch_ioremap_range_allowed(u64 start, u64 end, enum ioremap_type type)
+{
+	return type == IOREMAP_MMIO &&
+	       !overlaps_memblock(start, end, &boot_memblock.memory) &&
+	       !overlaps_memblock(start, end, &boot_memblock.reserved);
 }
 
 /* 由汇编在高地址栈上进入，此时可以撤销启动恒等映射。 */
@@ -140,5 +164,6 @@ __noreturn void riscv_paging_finish(u64 root_pa)
 	sv39_clear_low_half(kernel_root);
 	pr_info("paging: Sv39 enabled with high-half kernel mappings\n");
 	kernel_init_memory();
+	ioremap_init(SV39_IOMAP_BASE, SV39_IOMAP_SIZE, SV39_LARGE_PAGE_SIZE, SV39_PA_END);
 	start_kernel();
 }

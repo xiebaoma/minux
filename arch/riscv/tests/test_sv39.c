@@ -2,6 +2,7 @@
 #include <asm/sv39.h>
 #include <minux/buddy.h>
 #include <minux/hwinfo.h>
+#include <minux/ioremap.h>
 #include <minux/memblock.h>
 #include <minux/mm.h>
 #include <minux/paging.h>
@@ -178,8 +179,12 @@ static void test_active_paging(void)
 	      !virt_to_page((void *)old_text),
 	      "Sv39: low and noncanonical addresses are outside the linear window");
 	check(arch_virt_to_phys((void *)SV39_HIGH_START, &phys) && phys == 0 &&
-	      arch_virt_to_phys((void *)~(uintptr_t)0, &phys) && phys == SV39_LOW_END - 1,
-	      "Sv39: linear conversion accepts the first and last bytes of the high half");
+	      arch_virt_to_phys((void *)(SV39_IOMAP_BASE - 1), &phys) &&
+	      phys == SV39_DIRECT_MAP_SIZE - 1 &&
+	      !arch_virt_to_phys((void *)SV39_IOMAP_BASE, &phys) &&
+	      !arch_phys_to_virt(SV39_DIRECT_MAP_SIZE) &&
+	      !arch_virt_to_phys((void *)~(uintptr_t)0, &phys),
+	      "Sv39: linear conversion accepts only the direct map window");
 	check(arch_virt_to_phys((void *)hole, &phys) && phys == PAGE_SIZE &&
 	      !virt_to_page((void *)hole) && !sv39_lookup(active_root, hole, NULL, NULL),
 	      "Sv39: an unmapped non-RAM hole has a linear offset and no page descriptor");
@@ -404,6 +409,113 @@ out:
 	      "Sv39: unmap tests leave no leaked data or page-table pages");
 }
 
+/* 保留一个已有小映射的 slab，使 OOM 发生在大页之后的 L0 页表分配上。 */
+static void test_ioremap_oom(const struct sv39_table *root, u64 phys)
+{
+	const size_t span = SV39_LARGE_PAGE_SIZE + PAGE_SIZE;
+	const u64 before = buddy_free_pages();
+	struct page *held = NULL, *page;
+	volatile void *probe = ioremap(phys, span);
+
+	check(probe && !((uintptr_t)probe % SV39_LARGE_PAGE_SIZE) &&
+	      buddy_free_pages() == before - 1 &&
+	      resolves(root, (uintptr_t)probe + SV39_LARGE_PAGE_SIZE, phys + SV39_LARGE_PAGE_SIZE,
+		       SV39_READ | SV39_WRITE),
+	      "ioremap: aligned range uses a 2 MiB leaf and a trailing 4 KiB leaf");
+	iounmap(probe);
+	if (!probe)
+		return;
+	while ((page = alloc_pages(0))) {
+		*(struct page **)page_address(page) = held;
+		held = page;
+	}
+	volatile void *failed = ioremap(phys, span);
+
+	check(!failed && !buddy_free_pages() &&
+	      !sv39_lookup(root, (uintptr_t)probe, NULL, NULL),
+	      "ioremap: allocation failure rolls back the installed large leaf");
+	iounmap(failed);
+	while (held) {
+		page = held;
+		held = *(struct page **)page_address(page);
+		free_pages(page, 0);
+	}
+	volatile void *retry = ioremap(phys, span);
+
+	check(retry && retry == probe, "ioremap: reuse the range after allocation failure");
+	iounmap(retry);
+	check(buddy_free_pages() == before, "ioremap: recover all pages after rollback and retry");
+}
+
+static void test_ioremap(void)
+{
+	const unsigned int rw = SV39_READ | SV39_WRITE;
+	const size_t offset = PAGE_SIZE - 2;
+	const struct hw_device_info *virtio = hwinfo_find_device(&boot_hwinfo, HW_DEV_VIRTIO_MMIO, 0);
+	const struct hw_resource *mmio = hwinfo_device_get_resource(virtio, HW_RES_MMIO, 0);
+	const u64 baseline = buddy_free_pages();
+	struct arch_pgd *pgd;
+	u64 phys;
+
+	check(boot_hwinfo.nr_pci_hosts && mmio, "ioremap: find ECAM and virtio MMIO resources");
+	if (!boot_hwinfo.nr_pci_hosts || !mmio)
+		return;
+	const struct hw_pci_host *host = &boot_hwinfo.pci_hosts[0];
+	const struct sv39_table *root;
+
+	pgd = arch_pgd_alloc();
+	check(pgd != NULL, "ioremap: allocate a user root before mapping devices");
+	if (!pgd)
+		return;
+	root = (const void *)pgd;
+	arch_pgd_activate(pgd);
+	volatile void *a = ioremap(host->ecam_base + offset, 4);
+	volatile void *b = ioremap(host->ecam_base + offset, 4);
+	uintptr_t va = (uintptr_t)a - offset;
+
+	check(a && b && a != b && (uintptr_t)a % PAGE_SIZE == offset &&
+	      va >= SV39_IOMAP_BASE && !arch_virt_to_phys((const void *)a, &phys) &&
+	      resolves(root, (uintptr_t)a, host->ecam_base + offset, rw) &&
+	      resolves(root, (uintptr_t)a + 3, host->ecam_base + offset + 3, rw),
+	      "ioremap: unaligned MMIO spans two NX pages in an existing user root");
+	iounmap(a);
+	if (!a || !b)
+		goto out;
+	struct probe_result fault = sv39_probe_read(va);
+
+	check(fault.cause == 13 && fault.address == va &&
+	      resolves(root, (uintptr_t)b, host->ecam_base + offset, rw),
+	      "iounmap: invalidate one mapping while its overlapping peer remains valid");
+
+	volatile u32 *regs = ioremap(mmio->start, sizeof(*regs));
+
+	check(regs && (uintptr_t)regs == va && *regs == 0x74726976,
+	      "ioremap: reuse the VA and read the actual virtio MMIO magic");
+	iounmap(regs);
+	volatile u32 *id = ioremap(host->ecam_base, sizeof(*id));
+
+	check(id && (uintptr_t)id == va && *id != 0x74726976,
+	      "ioremap: reused VA reads ECAM after flushing the previous translation");
+	iounmap(id);
+	volatile void *ecam = ioremap(host->ecam_base, host->ecam_size);
+
+	check(ecam && resolves(root, (uintptr_t)ecam, host->ecam_base, rw) &&
+	      resolves(root, (uintptr_t)ecam + host->ecam_size - 1,
+		       host->ecam_base + host->ecam_size - 1, rw),
+	      "ioremap: map the entire PCI ECAM window");
+	iounmap(ecam);
+	test_ioremap_oom(root, host->ecam_base);
+out:
+	iounmap(b);
+	arch_pgd_activate(NULL);
+	arch_pgd_free(pgd);
+	check(!ioremap(host->ecam_base, 0) && !ioremap(SV39_PA_END - 1, 2) &&
+	      !ioremap(boot_hwinfo.kernel.start, PAGE_SIZE) &&
+	      !ioremap(boot_hwinfo.firmware_blob.start, PAGE_SIZE),
+	      "ioremap: reject invalid ranges, RAM and boot reservations");
+	check(buddy_free_pages() == baseline, "iounmap: reclaim mapping records and empty tables");
+}
+
 void test_sv39(void)
 {
 	test_walk();
@@ -412,4 +524,5 @@ void test_sv39(void)
 	test_linear_mapping();
 	test_mm_paging();
 	test_unmap();
+	test_ioremap();
 }

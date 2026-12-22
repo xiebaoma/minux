@@ -21,5 +21,3 @@ x86 的磁盘持久化
 页表的分裂/合并
 
 ECAM 需要 256MB 的地址空间，可不可以按需分配
-
-riscv 的 ioremap/iounmap

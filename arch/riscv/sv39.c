@@ -7,8 +7,6 @@
 #include <minux/string.h>
 
 #define SV39_ENTRIES (1U << SV39_VPN_BITS)
-#define SV39_PPN_BITS 44
-#define SV39_PA_END (1ULL << (PAGE_SHIFT + SV39_PPN_BITS))
 #define SATP_MODE_SV39 (8UL << 60)
 
 #define PTE_VALID    (1ULL << 0)
@@ -47,6 +45,9 @@ struct arch_pgd {
 	struct sv39_table root;
 };
 
+/* 所有用户根表共享这个 L1 页表，启动时分配并永久保留。 */
+static u64 io_table_pa;
+
 static bool canonical(uintptr_t va)
 {
 	return va < SV39_LOW_END || va >= SV39_HIGH_START;
@@ -82,9 +83,10 @@ static u64 make_leaf(u64 pa, unsigned int prot)
 
 /* 找到映射路径上第一个空项，已有映射或子树冲突时返回 NULL。 */
 static u64 *find_empty_entry(struct sv39_table *table, uintptr_t va,
-			     unsigned int target, unsigned int *missing_level)
+			     unsigned int level, unsigned int target,
+			     unsigned int *missing_level)
 {
-	for (unsigned int level = SV39_LEVELS - 1;; level--) {
+	for (;; level--) {
 		u64 *entry = &table->entries[vpn_index(va, level)];
 
 		if (!(*entry & PTE_VALID)) {
@@ -109,6 +111,17 @@ struct sv39_table *sv39_alloc_root(struct memblock *map)
 	u64 pa;
 
 	return alloc_table(map, &pa);
+}
+
+bool sv39_reserve_io_window(struct sv39_table *root, struct memblock *map)
+{
+	u64 *entry = &root->entries[vpn_index(SV39_IOMAP_BASE, SV39_LEVELS - 1)];
+
+	BUG_ON(*entry);
+	if (!alloc_table(map, &io_table_pa))
+		return false;
+	*entry = pte_encode_pa(io_table_pa) | PTE_VALID;
+	return true;
 }
 
 static bool install_path(struct memblock *map, u64 *entry, uintptr_t va,
@@ -151,7 +164,7 @@ bool sv39_map_leaf(struct sv39_table *root, struct memblock *map, uintptr_t va,
 	leaf = make_leaf(pa, prot);
 	if (!leaf)
 		return false;
-	entry = find_empty_entry(root, va, level, &current);
+	entry = find_empty_entry(root, va, SV39_LEVELS - 1, level, &current);
 	if (!entry)
 		return false;
 	if (current > level)
@@ -184,12 +197,13 @@ struct arch_pgd *sv39_alloc_user_root(const struct sv39_table *kernel)
 	return pgd;
 }
 
-static bool install_user_path(u64 *entry, uintptr_t va, unsigned int level, u64 leaf)
+static bool install_runtime_path(u64 *entry, uintptr_t va, unsigned int level,
+				 unsigned int target, u64 leaf)
 {
 	struct page *page;
 	struct sv39_table *child;
 
-	if (!level) {
+	if (level == target) {
 		*entry = leaf;
 		return true;
 	}
@@ -199,7 +213,7 @@ static bool install_user_path(u64 *entry, uintptr_t va, unsigned int level, u64 
 	child = memset(page_address(page), 0, PAGE_SIZE);
 	level--;
 	/* 子树完整后才发布父项。失败时释放尚未挂入页表的子表。 */
-	if (!install_user_path(&child->entries[vpn_index(va, level)], va, level, leaf)) {
+	if (!install_runtime_path(&child->entries[vpn_index(va, level)], va, level, target, leaf)) {
 		free_pages(page, 0);
 		return false;
 	}
@@ -225,8 +239,8 @@ bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
 	leaf = make_leaf(page_to_phys(page), prot);
 	if (!leaf)
 		return false;
-	entry = find_empty_entry(&pgd->root, va, 0, &level);
-	if (!entry || !install_user_path(entry, va, level, leaf))
+	entry = find_empty_entry(&pgd->root, va, SV39_LEVELS - 1, 0, &level);
+	if (!entry || !install_runtime_path(entry, va, level, 0, leaf))
 		return false;
 
 	/* 缺页时可能新挂入非叶项，刷新本 hart 的全部地址翻译。 */
@@ -243,8 +257,8 @@ static bool table_empty(const struct sv39_table *table)
 	return true;
 }
 
-static bool unmap_user_range(struct sv39_table *table, unsigned int level,
-			     uintptr_t start, uintptr_t end, bool *needs_flush)
+static bool unmap_runtime_range(struct sv39_table *table, unsigned int level,
+				uintptr_t start, uintptr_t end, bool user, bool *needs_flush)
 {
 	const u64 step = sv39_level_size(level);
 	bool changed = false;
@@ -260,18 +274,20 @@ static bool unmap_user_range(struct sv39_table *table, unsigned int level,
 			va = next;
 			continue;
 		}
-		if (!level) {
-			BUG_ON(!(pte & PTE_LEAF) || !(pte & PTE_USER));
+		if (pte & PTE_LEAF) {
+			BUG_ON(!!(pte & PTE_USER) != user || (user && level) ||
+			       va % step || next - va != step);
 			table->entries[idx] = 0;
-			put_page(virt_to_page(arch_phys_to_virt(pte_phys(pte))));
+			if (user)
+				put_page(virt_to_page(arch_phys_to_virt(pte_phys(pte))));
 			*needs_flush = true;
 			changed = true;
 		} else {
 			struct sv39_table *child;
 
-			BUG_ON(pte & PTE_LEAF);
+			BUG_ON(!level);
 			child = arch_phys_to_virt(pte_phys(pte));
-			if (unmap_user_range(child, level - 1, va, next, needs_flush) &&
+			if (unmap_runtime_range(child, level - 1, va, next, user, needs_flush) &&
 			    table_empty(child)) {
 				table->entries[idx] = 0;
 				/* 释放空子表前先刷新翻译，避免页表遍历缓存指向已归还页。 */
@@ -286,16 +302,54 @@ static bool unmap_user_range(struct sv39_table *table, unsigned int level,
 	return changed;
 }
 
-void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
+static void unmap_range(struct sv39_table *table, unsigned int level,
+			uintptr_t start, uintptr_t end, bool user)
 {
 	bool needs_flush = false;
 
+	unmap_runtime_range(table, level, start, end, user, &needs_flush);
+	if (needs_flush)
+		asm volatile("sfence.vma" : : : "memory");
+}
+
+void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
+{
 	if (start >= end)
 		return;
 	BUG_ON(!pgd || end > SV39_LOW_END || (start | end) % PAGE_SIZE);
-	unmap_user_range(&pgd->root, SV39_LEVELS - 1, start, end, &needs_flush);
-	if (needs_flush)
-		asm volatile("sfence.vma" : : : "memory");
+	unmap_range(&pgd->root, SV39_LEVELS - 1, start, end, true);
+}
+
+void arch_iounmap_pages(uintptr_t va, size_t size)
+{
+	unmap_range(arch_phys_to_virt(io_table_pa), 1, va, va + size, false);
+}
+
+bool arch_ioremap_pages(uintptr_t va, u64 pa, size_t size, enum ioremap_type type)
+{
+	struct sv39_table *table = arch_phys_to_virt(io_table_pa);
+	uintptr_t start = va;
+
+	BUG_ON(type != IOREMAP_MMIO);
+	/* 基础 Sv39 的 MMIO 内存属性由物理地址的 PMA 决定。 */
+	while (size) {
+		unsigned int level = size >= SV39_LARGE_PAGE_SIZE &&
+				     !((va | pa) % SV39_LARGE_PAGE_SIZE) ? 1 : 0;
+		u64 step = sv39_level_size(level);
+		unsigned int missing_level;
+		u64 *entry = find_empty_entry(table, va, 1, level, &missing_level);
+		u64 leaf = make_leaf(pa, SV39_READ | SV39_WRITE);
+
+		if (!entry || !install_runtime_path(entry, va, missing_level, level, leaf)) {
+			arch_iounmap_pages(start, va - start);
+			return false;
+		}
+		va += step;
+		pa += step;
+		size -= step;
+	}
+	asm volatile("sfence.vma" : : : "memory");
+	return true;
 }
 
 //如果页表项原本可写，就清除写权限、加上 PTE_COW 标记；原本不可写的项保持不变。
