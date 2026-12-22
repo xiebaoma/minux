@@ -1,5 +1,6 @@
 #include <minux/hwinfo.h>
 #include <minux/page.h>
+#include <minux/ioremap.h>
 #include <minux/pci.h>
 #include <minux/printk.h>
 #include <minux/stddef.h>
@@ -9,7 +10,7 @@
 #include "cpu.h"
 #include "hpet.h"
 #include "ioapic.h"
-#include "paging.h"
+#include "ioremap.h"
 #include "serial.h"
 
 #define ACPI_SYSTEM_MEMORY 0
@@ -102,62 +103,43 @@ static bool checksum_ok(const void *table, size_t size)
     return sum == 0;
 }
 
-static uint64_t acpi_region_end(const struct x86_boot_info *info, uint64_t address)
+static bool read_acpi(uint64_t address, void *dst, size_t size)
 {
-    const uint8_t *memory_map = arch_phys_to_virt(info->memory_map.base);
+    const void *src = x86_map_acpi(address, size);
+    if (!src)
+        return false;
+    memcpy(dst, src, size);
+    iounmap(src);
+    return true;
+}
 
-    for (uint64_t offset = 0; offset < info->memory_map_size; offset += info->descriptor_size) {
-        const struct x86_efi_memory_descriptor *entry = x86_efi_descriptor(memory_map, offset);
-
-        if (entry->type != X86_EFI_ACPI_RECLAIM_MEMORY && entry->type != X86_EFI_ACPI_MEMORY_NVS)
-            continue;
-        uint64_t end = entry->physical_start + entry->pages * PAGE_SIZE;
-
-        if (address >= entry->physical_start && address < end)
-            return end;
+static bool read_rsdp(uint64_t address, struct acpi_rsdp *rsdp)
+{
+    if (!read_acpi(address, rsdp, X86_BOOT_RSDP_SIZE) ||
+        memcmp(rsdp->signature, "RSD PTR ", 8) || !checksum_ok(rsdp, X86_BOOT_RSDP_SIZE))
+        return false;
+    if (rsdp->revision < 2) {
+        rsdp->length = X86_BOOT_RSDP_SIZE;
+        return true;
     }
-    return 0;
+    if (!read_acpi(address, rsdp, sizeof(*rsdp)) || rsdp->length < sizeof(*rsdp))
+        return false;
+    const void *full = x86_map_acpi(address, rsdp->length);
+    bool valid = full && checksum_ok(full, rsdp->length);
+    iounmap(full);
+    return valid;
 }
 
-static const void *map_acpi_bytes(const struct x86_boot_info *info, uint64_t address, size_t size)
-{
-    if (!address || size > UINT64_MAX - address)
-        return NULL;
-
-    for (uint64_t cursor = address; cursor < address + size;) {
-        cursor = acpi_region_end(info, cursor);
-        if (!cursor)
-            return NULL;
-    }
-    return x86_map_boot_firmware(address, size);
-}
-
-static const struct acpi_rsdp *map_rsdp(const struct x86_boot_info *info)
-{
-    const struct acpi_rsdp *rsdp = map_acpi_bytes(info, info->rsdp, X86_BOOT_RSDP_SIZE);
-
-    if (!rsdp || memcmp(rsdp->signature, "RSD PTR ", 8) || !checksum_ok(rsdp, X86_BOOT_RSDP_SIZE))
-        return NULL;
-    if (rsdp->revision < 2)
-        return rsdp;
-
-    rsdp = map_acpi_bytes(info, info->rsdp, sizeof(*rsdp));
-    if (!rsdp || rsdp->length < sizeof(*rsdp))
-        return NULL;
-
-    size_t length = rsdp->length;
-    rsdp = map_acpi_bytes(info, info->rsdp, length);
-    return rsdp && checksum_ok(rsdp, length) ? rsdp : NULL;
-}
-
-static const struct acpi_header *map_sdt(const struct x86_boot_info *info, uint64_t address,
-                                        size_t length)
+static const struct acpi_header *map_sdt(uint64_t address, size_t length)
 {
     if (length < sizeof(struct acpi_header))
         return NULL;
-    const struct acpi_header *table = map_acpi_bytes(info, address, length);
-
-    return table && checksum_ok(table, length) ? table : NULL;
+    const struct acpi_header *table = x86_map_acpi(address, length);
+    if (table && (table->length != length || !checksum_ok(table, length))) {
+        iounmap(table);
+        return NULL;
+    }
+    return table;
 }
 
 static size_t mcfg_allocation_count(size_t length)
@@ -171,27 +153,28 @@ static size_t mcfg_allocation_count(size_t length)
     return count <= HW_MAX_PCI_HOSTS ? count : 0;
 }
 
-static const char *find_tables(const struct x86_boot_info *info, const struct acpi_header **madt,
-                               const struct acpi_header **hpet, const struct acpi_header **mcfg,
+struct acpi_tables {
+    const struct acpi_header *root, *madt, *hpet, *mcfg;
+};
+
+static const char *find_tables(const struct x86_boot_info *info, struct acpi_tables *tables,
                                struct hw_info *hw)
 {
-    const struct acpi_rsdp *rsdp = map_rsdp(info);
-
-    if (!rsdp)
+    struct acpi_rsdp rsdp = {0};
+    if (!read_rsdp(info->rsdp, &rsdp))
         return "invalid RSDP";
+    hw->firmware_blob = (struct hw_mem_range){info->rsdp, info->rsdp + rsdp.length};
 
-    size_t rsdp_size = rsdp->revision >= 2 ? rsdp->length : X86_BOOT_RSDP_SIZE;
-
-    hw->firmware_blob = (struct hw_mem_range){info->rsdp, info->rsdp + rsdp_size};
-
-    bool use_xsdt = rsdp->revision >= 2 && rsdp->xsdt_address;
-    uint64_t address = use_xsdt ? rsdp->xsdt_address : rsdp->rsdt_address;
+    bool use_xsdt = rsdp.revision >= 2 && rsdp.xsdt_address;
+    uint64_t address = use_xsdt ? rsdp.xsdt_address : rsdp.rsdt_address;
     size_t entry_size = use_xsdt ? sizeof(uint64_t) : sizeof(uint32_t);
-    const struct acpi_header *root = map_acpi_bytes(info, address, sizeof(*root));
+    struct acpi_header header;
 
-    if (!root || memcmp(root->signature, use_xsdt ? "XSDT" : "RSDT", 4))
+    if (!read_acpi(address, &header, sizeof(header)) ||
+        memcmp(header.signature, use_xsdt ? "XSDT" : "RSDT", 4))
         return "invalid ACPI root table signature or address";
-    root = map_sdt(info, address, root->length);
+    const struct acpi_header *root = map_sdt(address, header.length);
+    tables->root = root;
     if (!root || (root->length - sizeof(*root)) % entry_size)
         return "invalid ACPI root table length or checksum";
 
@@ -210,38 +193,37 @@ static const char *find_tables(const struct x86_boot_info *info, const struct ac
         memcpy(&table_address, (const uint8_t *)root + offset, entry_size);
         if (!table_address)
             continue;
-        const struct acpi_header *header = map_acpi_bytes(info, table_address, sizeof(*header));
-
-        if (!header) {
+        if (!read_acpi(table_address, &header, sizeof(header))) {
             pr_warn("Minux: cannot read ACPI table at 0x%llx\n", (unsigned long long)table_address);
             continue;
         }
-        if (!*madt && memcmp(header->signature, "APIC", 4) == 0) {
-            *madt = map_sdt(info, table_address, header->length);
-            if (!*madt || (*madt)->length < sizeof(struct acpi_madt))
+        if (!tables->madt && memcmp(header.signature, "APIC", 4) == 0) {
+            tables->madt = map_sdt(table_address, header.length);
+            if (!tables->madt || tables->madt->length < sizeof(struct acpi_madt))
                 return "invalid MADT length or checksum";
-        } else if (!*hpet && memcmp(header->signature, "HPET", 4) == 0) {
-            *hpet = map_sdt(info, table_address, header->length);
-            if (!*hpet || (*hpet)->length < sizeof(struct acpi_hpet))
+        } else if (!tables->hpet && memcmp(header.signature, "HPET", 4) == 0) {
+            tables->hpet = map_sdt(table_address, header.length);
+            if (!tables->hpet || tables->hpet->length < sizeof(struct acpi_hpet))
                 return "invalid HPET table length or checksum";
-        } else if (memcmp(header->signature, "MCFG", 4) == 0) {
+        } else if (memcmp(header.signature, "MCFG", 4) == 0) {
             if (mcfg_seen) {
-                *mcfg = NULL;
+                iounmap(tables->mcfg);
+                tables->mcfg = NULL;
                 pr_warn("Minux: duplicate ACPI MCFG table\n");
             } else {
                 mcfg_seen = true;
-                if (mcfg_allocation_count(header->length))
-                    *mcfg = map_sdt(info, table_address, header->length);
-                if (!*mcfg)
+                if (mcfg_allocation_count(header.length))
+                    tables->mcfg = map_sdt(table_address, header.length);
+                if (!tables->mcfg)
                     pr_warn("Minux: invalid or unsupported MCFG length or checksum\n");
             }
         }
     }
     if (!mcfg_seen)
         pr_info("Minux: ACPI MCFG table missing\n");
-    if (!*madt)
+    if (!tables->madt)
         return "MADT missing";
-    return *hpet ? NULL : "HPET table missing";
+    return tables->hpet ? NULL : "HPET table missing";
 }
 
 static bool parse_mcfg(const struct acpi_header *header, struct hw_info *hw)
@@ -329,7 +311,7 @@ static bool madt_routes(const struct acpi_madt *madt, struct x86_acpi_platform *
     return true;
 }
 
-static const char *map_ioapics(const struct x86_boot_info *info, const struct acpi_madt *madt,
+static const char *map_ioapics(const struct acpi_madt *madt,
                                 uint64_t hpet_size, struct x86_acpi_platform *platform)
 {
     for (size_t offset = sizeof(*madt); offset < madt->header.length;) {
@@ -348,51 +330,39 @@ static const char *map_ioapics(const struct x86_boot_info *info, const struct ac
              platform->hpet_base < (uint64_t)address + PAGE_SIZE))
             return "invalid MADT I/O APIC address";
 
-        volatile void *mmio = x86_map_boot_mmio(info, address, PAGE_SIZE);
+        volatile void *mmio = ioremap(address, PAGE_SIZE);
 
         if (!mmio)
             return "cannot map I/O APIC registers as UC";
         unsigned int count = x86_ioapic_mask_all(mmio);
 
-        if (!count)
+        if (!count) {
+            iounmap(mmio);
             return "invalid I/O APIC redirection count";
-        if (platform->com1_gsi >= gsi_base && platform->com1_gsi - gsi_base < count) {
-            if (platform->com1_ioapic_base)
-                return "multiple I/O APICs claim the COM1 GSI";
-            platform->com1_ioapic_base = address;
-            platform->com1_pin = platform->com1_gsi - gsi_base;
         }
+        if (platform->com1_gsi < gsi_base || platform->com1_gsi - gsi_base >= count) {
+            iounmap(mmio);
+            continue;
+        }
+        if (platform->com1_ioapic) {
+            iounmap(mmio);
+            return "multiple I/O APICs claim the COM1 GSI";
+        }
+        platform->com1_ioapic = mmio;
+        platform->com1_pin = platform->com1_gsi - gsi_base;
     }
-    return platform->com1_ioapic_base ? NULL : "no I/O APIC route for COM1";
+    return platform->com1_ioapic ? NULL : "no I/O APIC route for COM1";
 }
 
-const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
-                          struct hw_info *hw)
+static const char *init_controllers(const struct acpi_madt *madt, const struct acpi_hpet *hpet,
+                                    struct x86_acpi_platform *platform, struct hw_info *hw)
 {
-    const struct acpi_header *madt_header = NULL, *hpet_header = NULL, *mcfg_header = NULL;
-    const char *error = find_tables(info, &madt_header, &hpet_header, &mcfg_header, hw);
-
-    if (error)
-        return error;
-
-    if (mcfg_header) {
-        if (parse_mcfg(mcfg_header, hw))
-            pr_info("Minux: ACPI MCFG: %u ECAM windows\n", hw->nr_pci_hosts);
-        else
-            pr_warn("Minux: invalid MCFG allocations\n");
-    }
-
-    const struct acpi_madt *madt = (const void *)madt_header;
-    const struct acpi_hpet *hpet = (const void *)hpet_header;
-    struct x86_acpi_platform discovered = {
-        .legacy_pic = (madt->flags & MADT_PCAT_COMPAT) != 0,
-        .hpet_base = hpet->address,
-    };
-
-    if (!madt_routes(madt, &discovered))
+    platform->legacy_pic = (madt->flags & MADT_PCAT_COMPAT) != 0;
+    platform->hpet_base = hpet->address;
+    if (!madt_routes(madt, platform))
         return "invalid MADT interrupt records";
-    uint64_t lapic_base = discovered.lapic_base;
-    uint64_t hpet_base = hpet->address;
+    uint64_t lapic_base = platform->lapic_base;
+    uint64_t hpet_base = platform->hpet_base;
 
     if (!lapic_base || lapic_base % PAGE_SIZE)
         return "invalid MADT local APIC address or record";
@@ -414,22 +384,22 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
     if (hpet_base < lapic_base + PAGE_SIZE && lapic_base < hpet_base + HPET_REGISTER_SPACE)
         return "HPET register block overlaps the local APIC";
 
-    const volatile uint8_t *lapic_mmio = x86_map_boot_mmio(info, lapic_base, PAGE_SIZE);
+    platform->lapic = ioremap(lapic_base, PAGE_SIZE);
 
-    if (!lapic_mmio)
+    if (!platform->lapic)
         return "cannot map local APIC registers as UC";
 
-    uint32_t apic_id = *(const volatile uint32_t *)(lapic_mmio + LAPIC_ID) >> 24;
+    uint32_t apic_id = platform->lapic[LAPIC_ID / sizeof(uint32_t)] >> 24;
 
     if (!hwinfo_add_cpu(hw, apic_id, true, true))
         return "cannot record boot CPU APIC ID";
 
-    const volatile uint64_t *hpet_mmio = x86_map_boot_mmio(info, hpet_base, HPET_REGISTER_SPACE);
+    platform->hpet = ioremap(hpet_base, HPET_REGISTER_SPACE);
 
-    if (!hpet_mmio)
+    if (!platform->hpet)
         return "cannot map HPET registers as UC";
 
-    uint64_t hpet_caps = *hpet_mmio;
+    uint64_t hpet_caps = *platform->hpet;
     uint32_t period = hpet_caps >> 32;
 
     if (!(uint8_t)hpet_caps || !period || period > HPET_MAX_PERIOD_FS)
@@ -437,20 +407,48 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
 
     uint64_t config_end = HPET_TIMER_CONFIG(x86_hpet_timer_count(hpet_caps) - 1) + sizeof(uint64_t);
 
-    /* Cover all advertised comparator configuration registers. */
-    if (config_end > HPET_REGISTER_SPACE) {
-        if (hpet_base > UINT64_MAX - config_end ||
-            (hpet_base < lapic_base + PAGE_SIZE && lapic_base < hpet_base + config_end) ||
-            !x86_map_boot_mmio(info, hpet_base, config_end))
+    /* Keep the mapping that covers all advertised comparators. */
+    uint64_t hpet_size = HPET_REGISTER_SPACE;
+    if (config_end > hpet_size) {
+        hpet_size = config_end;
+        if (hpet_base > UINT64_MAX - hpet_size ||
+            (hpet_base < lapic_base + PAGE_SIZE && lapic_base < hpet_base + hpet_size))
+            return "invalid HPET comparator range";
+        iounmap(platform->hpet);
+        platform->hpet = ioremap(hpet_base, hpet_size);
+        if (!platform->hpet)
             return "cannot map all HPET comparator registers";
     }
+    platform->apic_id = apic_id;
+    platform->hpet_period_fs = period;
+    return map_ioapics(madt, hpet_size, platform);
+}
 
-    error = map_ioapics(info, madt, config_end > HPET_REGISTER_SPACE ? config_end : HPET_REGISTER_SPACE,
-                        &discovered);
-    if (error)
+const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
+                          struct hw_info *hw)
+{
+    struct acpi_tables tables = {0};
+    struct x86_acpi_platform discovered = {0};
+    const char *error = find_tables(info, &tables, hw);
+
+    if (!error && tables.mcfg) {
+        if (parse_mcfg(tables.mcfg, hw))
+            pr_info("Minux: ACPI MCFG: %u ECAM windows\n", hw->nr_pci_hosts);
+        else
+            pr_warn("Minux: invalid MCFG allocations\n");
+    }
+    if (!error)
+        error = init_controllers((const void *)tables.madt, (const void *)tables.hpet, &discovered, hw);
+    iounmap(tables.mcfg);
+    iounmap(tables.hpet);
+    iounmap(tables.madt);
+    iounmap(tables.root);
+    if (error) {
+        iounmap(discovered.com1_ioapic);
+        iounmap(discovered.hpet);
+        iounmap(discovered.lapic);
         return error;
-    discovered.apic_id = apic_id;
-    discovered.hpet_period_fs = period;
+    }
     *platform = discovered;
     return NULL;
 }

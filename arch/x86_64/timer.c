@@ -1,5 +1,4 @@
 #include <minux/irq.h>
-#include <minux/page.h>
 #include <minux/printk.h>
 #include <minux/task.h>
 #include <minux/timer.h>
@@ -180,8 +179,8 @@ void timer_set_wakeup(u64 deadline)
 
 const char *x86_timer_init(const struct x86_acpi_platform *platform)
 {
-    hpet = arch_phys_to_virt(platform->hpet_base);
-    lapic = arch_phys_to_virt(platform->lapic_base);
+    hpet = platform->hpet;
+    lapic = platform->lapic;
     hpet_period_fs = platform->hpet_period_fs;
 
     prepare_lapic(platform->legacy_pic);

@@ -1,5 +1,6 @@
 #include <minux/byteorder.h>
 #include <minux/igc.h>
+#include <minux/ioremap.h>
 #include <minux/pci.h>
 #include <minux/printk.h>
 
@@ -66,7 +67,7 @@ static bool igc_read_identity(const struct pci_device *dev, const volatile u8 *r
 	return valid_mac;
 }
 
-static bool igc_probe_one(const struct pci_device *dev, igc_map_mmio_fn map_mmio, const void *context)
+static bool igc_probe_one(const struct pci_device *dev)
 {
 	const struct pci_bar *bar = &dev->bars[0];
 	u16 command = pci_read_config16(dev, PCI_COMMAND);
@@ -85,7 +86,7 @@ static bool igc_probe_one(const struct pci_device *dev, igc_map_mmio_fn map_mmio
 		pr_warn("igc: " PCI_BDF_FMT " cannot determine usable BAR0 size\n", PCI_BDF(dev));
 		return false;
 	}
-	volatile void *regs = map_mmio(context, bar->address, size);
+	volatile void *regs = ioremap(bar->address, size);
 
 	if (!regs) {
 		pr_warn("igc: " PCI_BDF_FMT " cannot map BAR0 at 0x%llx size=0x%llx\n",
@@ -94,19 +95,21 @@ static bool igc_probe_one(const struct pci_device *dev, igc_map_mmio_fn map_mmio
 	}
 	/* Firmware can assign BARs while leaving memory decoding disabled. */
 	if (!pci_set_command(dev, command | PCI_COMMAND_MEMORY)) {
+		iounmap(regs);
 		pci_set_command(dev, command);
 		pr_warn("igc: " PCI_BDF_FMT " cannot enable PCI memory decoding\n", PCI_BDF(dev));
 		return false;
 	}
 	pr_info("igc: " PCI_BDF_FMT " BAR0=0x%llx size=0x%llx command=%04x PMCSR=%04x\n",
 		PCI_BDF(dev), bar->address, size, pci_read_config16(dev, PCI_COMMAND), pmcsr);
-	if (igc_read_identity(dev, regs))
-		return true;
-	pci_set_command(dev, command);
-	return false;
+	bool ok = igc_read_identity(dev, regs);
+	iounmap(regs);
+	if (!ok)
+		pci_set_command(dev, command);
+	return ok;
 }
 
-void igc_probe_boot(igc_map_mmio_fn map_mmio, const void *context)
+void igc_probe_boot(void)
 {
 	const struct pci_device *dev;
 	unsigned int found = 0, probed = 0;
@@ -116,7 +119,7 @@ void igc_probe_boot(igc_map_mmio_fn map_mmio, const void *context)
 		    (dev->class_code >> 8) != IGC_CLASS_ETHERNET)
 			continue;
 		found++;
-		if (igc_probe_one(dev, map_mmio, context))
+		if (igc_probe_one(dev))
 			probed++;
 	}
 	if (found)

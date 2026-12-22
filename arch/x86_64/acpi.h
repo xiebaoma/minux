@@ -15,7 +15,9 @@ struct hw_info;
 struct x86_acpi_platform {
     uint64_t lapic_base;
     uint64_t hpet_base;
-    uint64_t com1_ioapic_base;
+    volatile uint32_t *lapic;
+    volatile uint64_t *hpet;
+    volatile void *com1_ioapic;
     uint32_t apic_id;
     uint32_t hpet_period_fs;
     uint32_t com1_gsi, com1_pin, com1_irq_flags;

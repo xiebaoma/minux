@@ -44,17 +44,17 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 
 ## 早期 MMIO 映射策略
 
-每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口留待后续按需映射（`ioremap`）阶段使用。x86-64 在建立内核页表后由 ACPI 解析代码按需映射 LAPIC、HPET 和 I/O APIC 控制器，COM1 通过 PIO 访问。
+每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口留待后续按需映射（`ioremap`）阶段使用。x86-64 在 Buddy 和 slab 初始化后建立独立的内核映射窗口。ACPI 表按只读、NX 映射，解析完释放。LAPIC、HPET 和负责 COM1 的 I/O APIC 保留 UC 映射，COM1 串口寄存器通过 PIO 访问。
 
 ### x86-64 PCIe 枚举
 
 ACPI MCFG 中的 ECAM 基址相对于总线 0，[ACPI 解析代码](../arch/x86_64/acpi.c) 将其转换为 `bus_start` 对应的物理地址，窗口大小为 `(bus_end - bus_start + 1) * 1 MiB`。`hwinfo_add_pci_host()` 检查窗口长度、对齐、地址溢出及总线和物理区间重叠。缺少有效 MCFG 时，内核报告原因并继续初始化其他平台设备。
 
-x86 启动代码通过 `x86_map_boot_mmio()` 将 ECAM 窗口映射为 UC（不可缓存），再交给 [PCI 枚举代码](../drivers/pci/pci.c)。每个功能拥有 4 KiB 配置空间，依次由总线号、设备号和功能号确定偏移。枚举从窗口的起始总线出发，通过桥的 secondary bus 访问下一级总线，并检查窗口中的其他总线，以覆盖固件配置的多个根总线。`pci_device` 保存 BDF、设备 ID、类代码、桥的总线号、BAR 地址和 PCI PM、MSI、MSI-X、PCIe 能力偏移。
+[PCI 枚举代码](../drivers/pci/pci.c) 通过 `ioremap()` 映射整个 ECAM 窗口。主桥持有该 UC 映射，供枚举和后续驱动访问配置空间。VA、PA 同时对齐的完整 2 MiB 区间使用大页。每个功能拥有 4 KiB 配置空间，依次由总线号、设备号和功能号确定偏移。枚举从窗口的起始总线出发，通过桥的 secondary bus 访问下一级总线，并检查窗口中的其他总线，以覆盖固件配置的多个根总线。`pci_device` 保存 BDF、设备 ID、类代码、桥的总线号、BAR 地址和 PCI PM、MSI、MSI-X、PCIe 能力偏移。
 
 通用枚举沿用固件分配的 BAR 地址，以只读方式解析 I/O、32 位和 64 位内存 BAR。 [Linux PCI 主桥与 ACPI](https://docs.kernel.org/PCI/acpi-info.html)
 
-I226-V（`8086:125c`）由 [igc 驱动](../drivers/net/igc.c) 在枚举后探测。`pci_probe_mem_bar_size()` 在设备处于空闲、地址解码关闭时，对目标 BAR 写全 1 取得长度掩码，恢复固件分配的 BAR 地址后再恢复 PCI Command。BAR0 经 `x86_map_boot_mmio()` 映射为 UC，驱动开启 PCI Command 的 Memory Space 位，从 RAL0（`0x5400`）和 RAH0（`0x5404`）读取 MAC 地址，并从 STATUS（`0x0008`）读取链路状态、速率及双工模式。成功探测后的设备保持内存空间访问开启，Bus Master 和收发 DMA 队列在 v4.8 接入。 [Linux igc 驱动代码](https://github.com/torvalds/linux/tree/master/drivers/net/ethernet/intel/igc)
+I226-V（`8086:125c`）由 [igc 驱动](../drivers/net/igc.c) 在枚举后探测。`pci_probe_mem_bar_size()` 在设备处于空闲、地址解码关闭时，对目标 BAR 写全 1 取得长度掩码，恢复固件分配的 BAR 地址后再恢复 PCI Command。BAR0 经 `ioremap()` 映射为 UC，驱动开启 PCI Command 的 Memory Space 位，从 RAL0（`0x5400`）和 RAH0（`0x5404`）读取 MAC 地址，并从 STATUS（`0x0008`）读取链路状态、速率及双工模式。探测结束后用 `iounmap()` 释放 BAR0 映射。成功探测后的设备保持内存空间访问开启，Bus Master 和收发 DMA 队列在 v4.8 接入。 [Linux igc 驱动代码](https://github.com/torvalds/linux/tree/master/drivers/net/ethernet/intel/igc)
 
 ## 验证
 
