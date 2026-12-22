@@ -22,6 +22,4 @@ x86 的磁盘持久化
 
 ECAM 需要 256MB 的地址空间，可不可以按需分配
 
-ioremap/iounmap
-
-已经调整了启动顺序，但是目前 x86_acpi_init()、scan_pci()、igc_probe_boot() 还在用 boot_tables[]，还没消耗 Buddy 的任何页。
+riscv 的 ioremap/iounmap

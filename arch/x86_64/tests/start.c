@@ -11,6 +11,7 @@
 
 #ifdef CONFIG_X86_MEMORY_TEST
 void x86_run_memory_tests(void);
+void x86_test_initial_allocators(void);
 #elif defined(CONFIG_X86_PAGE_FAULT_TEST)
 void x86_page_fault_probe(uint64_t address) __attribute__((visibility("hidden")));
 #elif defined(CONFIG_X86_SCHED_TEST)
@@ -25,6 +26,13 @@ void selftest_before_memory(void)
 {
 #ifdef CONFIG_X86_MEMORY_TEST
     selftest_report_boot_reservations();
+#endif
+}
+
+void selftest_after_memory(void)
+{
+#ifdef CONFIG_X86_MEMORY_TEST
+    x86_test_initial_allocators();
 #endif
 }
 

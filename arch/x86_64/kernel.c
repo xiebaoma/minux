@@ -1,5 +1,6 @@
 #include <minux/hwinfo.h>
 #include <minux/igc.h>
+#include <minux/errno.h>
 #include <minux/init.h>
 #include <minux/memblock.h>
 #include <minux/page.h>
@@ -10,6 +11,7 @@
 #include "acpi.h"
 #include "boot.h"
 #include "paging.h"
+#include "ioremap.h"
 #include "serial.h"
 #include "timer.h"
 #include "trap.h"
@@ -142,32 +144,23 @@ static struct hw_device_info *init_boot_hwinfo(const struct x86_boot_info *info)
     return uart;
 }
 
-static void scan_pci(const struct x86_boot_info *info)
+static void scan_pci(void)
 {
     for (u32 i = 0; i < boot_hwinfo.nr_pci_hosts; i++) {
         const struct hw_pci_host *host = &boot_hwinfo.pci_hosts[i];
 
         pr_info("pci: scanning ECAM segment %u bus %u..%u at 0x%llx\n",
                 host->segment, host->bus_start, host->bus_end, host->ecam_base);
-        volatile void *ecam = x86_map_boot_mmio(info, host->ecam_base, host->ecam_size);
-
-        if (!ecam) {
-            pr_warn("pci: cannot map ECAM segment %u bus %u..%u, enumeration incomplete\n",
-                    host->segment, host->bus_start, host->bus_end);
-            continue;
-        }
-        if (!pci_scan_ecam(host, ecam)) {
-            pr_warn("pci: enumeration incomplete for segment %u\n", host->segment);
-            break;
+        int err = pci_scan_ecam(host);
+        if (err) {
+            pr_warn("pci: enumeration incomplete for segment %u bus %u..%u (error %d)\n",
+                    host->segment, host->bus_start, host->bus_end, err);
+            if (err == -ENOSPC)
+                break;
         }
     }
     if (boot_hwinfo.nr_pci_hosts)
         pci_dump();
-}
-
-static volatile void *map_pci_mmio(const void *context, u64 phys, u64 size)
-{
-    return x86_map_boot_mmio(context, phys, size);
 }
 
 static void print_range(const char *name, u64 start, u64 end)
@@ -287,7 +280,10 @@ _Noreturn void x86_64_boot_high(const struct x86_boot_info *info, uint64_t loade
     x86_serial_write("\r\n");
 
     print_boot_memblock(info);
+
+    /* 初始化 buddy/slab */
     kernel_init_memory();
+    check_boot_error(x86_ioremap_init(info));
 
     struct hw_device_info *uart = init_boot_hwinfo(info);
 
@@ -305,8 +301,8 @@ _Noreturn void x86_64_boot_high(const struct x86_boot_info *info, uint64_t loade
         pr_info("Minux: ACPI APIC ID=%u LAPIC=0x%016llx HPET=0x%016llx HPET period=%u fs\n",
                 acpi_platform.apic_id, (unsigned long long)acpi_platform.lapic_base,
                 (unsigned long long)acpi_platform.hpet_base, acpi_platform.hpet_period_fs);
-        scan_pci(info);
-        igc_probe_boot(map_pci_mmio, info);
+        scan_pci();
+        igc_probe_boot();
     }
     start_kernel();
 }

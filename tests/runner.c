@@ -209,6 +209,10 @@ void selftest_before_memory(void)
 	selftest_report_boot_reservations();
 }
 
+void selftest_after_memory(void)
+{
+}
+
 __noreturn void run_selftests(void)
 {
 	parse_bootargs();

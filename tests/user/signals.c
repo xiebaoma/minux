@@ -270,7 +270,8 @@ static void test_tty_handoff_and_non_tty_shell(void)
 		execve(sh_argv[0], sh_argv, NULL);
 		_exit(127);
 	}
-	REQUIRE(setpgid(sh_pid, sh_pid) == 0);
+	/* The child sets its own PGID before exec; it may already be running sh. */
+	REQUIRE(setpgid(sh_pid, sh_pid) == 0 || (errno == EACCES && getpgid(sh_pid) == sh_pid));
 	close(ready_pipe[1]);
 	close(hold_pipe[0]);
 

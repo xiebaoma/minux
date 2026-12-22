@@ -1,5 +1,7 @@
 #include <minux/byteorder.h>
 #include <minux/hwinfo.h>
+#include <minux/errno.h>
+#include <minux/ioremap.h>
 #include <minux/limits.h>
 #include <minux/pci.h>
 #include <minux/printk.h>
@@ -40,9 +42,16 @@
 static struct pci_device devices[PCI_MAX_DEVICES];
 static unsigned int nr_devices;
 
+static struct pci_ecam windows[HW_MAX_PCI_HOSTS];
+static unsigned int nr_windows;
+
+const struct pci_ecam *pci_get_ecam(unsigned int index)
+{
+	return index < nr_windows ? &windows[index] : NULL;
+}
+
 struct pci_scan {
-	const struct hw_pci_host *host;
-	volatile u8 *ecam;
+	const struct pci_ecam *window;
 	bool visited[PCI_MAX_BUSES];
 	u8 pending[PCI_MAX_BUSES];
 	unsigned int next, count;
@@ -287,13 +296,14 @@ static void follow_bridge(struct pci_scan *scan, const struct pci_device *dev)
 		return;
 	}
 	/* A segment can have several MCFG windows. Each window scans its own buses. */
-	if (dev->secondary_bus <= scan->host->bus_end)
+	if (dev->secondary_bus <= scan->window->host->bus_end)
 		queue_bus(scan, dev->secondary_bus);
 }
 
 static bool scan_bus(struct pci_scan *scan, u8 bus)
 {
-	volatile u8 *base = scan->ecam + (bus - scan->host->bus_start) * PCI_ECAM_BUS_SIZE;
+	const struct hw_pci_host *host = scan->window->host;
+	volatile u8 *base = scan->window->base + (bus - host->bus_start) * PCI_ECAM_BUS_SIZE;
 
 	for (unsigned int slot = 0; slot < PCI_SLOTS_PER_BUS; slot++) {
 		unsigned int functions = 1;
@@ -305,7 +315,7 @@ static bool scan_bus(struct pci_scan *scan, u8 bus)
 
 			if (vendor == 0xffff || !vendor)
 				continue;
-			struct pci_device *dev = read_device(scan->host->segment, bus, slot, fn, config, id);
+			struct pci_device *dev = read_device(host->segment, bus, slot, fn, config, id);
 
 			if (!dev)
 				return false;
@@ -317,12 +327,23 @@ static bool scan_bus(struct pci_scan *scan, u8 bus)
 	return true;
 }
 
-bool pci_scan_ecam(const struct hw_pci_host *host, volatile void *window)
+int pci_scan_ecam(const struct hw_pci_host *host)
 {
-	if (!host || !window || host->access != HW_PCI_ACCESS_ECAM || host->bus_start > host->bus_end ||
+	if (!host || host->access != HW_PCI_ACCESS_ECAM || host->bus_start > host->bus_end ||
 	    host->ecam_size < (host->bus_end - host->bus_start + 1) * PCI_ECAM_BUS_SIZE)
-		return false;
-	struct pci_scan scan = { .host = host, .ecam = window };
+		return -EINVAL;
+	if (nr_windows == HW_MAX_PCI_HOSTS)
+		return -ENOSPC;
+	volatile u8 *base = ioremap(host->ecam_base, host->ecam_size);
+	if (!base) {
+		pr_warn("pci: cannot map ECAM at 0x%llx size=0x%llx\n", host->ecam_base, host->ecam_size);
+		return -EIO;
+	}
+
+	/* Even a partial scan publishes devices whose config pointers borrow this mapping. */
+	struct pci_ecam *window = &windows[nr_windows++];
+	*window = (struct pci_ecam){ .host = host, .base = base };
+	struct pci_scan scan = { .window = window };
 
 	/*
 	 * Follow configured bridges first. Without ACPI AML root bridge discovery,
@@ -332,10 +353,10 @@ bool pci_scan_ecam(const struct hw_pci_host *host, volatile void *window)
 		queue_bus(&scan, bus);
 		while (scan.next < scan.count) {
 			if (!scan_bus(&scan, scan.pending[scan.next++]))
-				return false;
+				return -ENOSPC;
 		}
 	}
-	return true;
+	return 0;
 }
 
 static const char *bar_type_name(enum pci_bar_type type)

@@ -3,6 +3,8 @@
 #include <minux/hwinfo.h>
 #include <minux/memblock.h>
 #include <minux/mm.h>
+#include <minux/pci.h>
+#include <minux/ioremap.h>
 #include <minux/page.h>
 #include <minux/paging.h>
 #include <minux/panic.h>
@@ -82,9 +84,8 @@ static bool direct_mapping_matches(const u64 *table, uintptr_t va, u64 flags)
     }
 }
 
-static bool mmio_mapping_matches(const u64 *table, u64 phys, unsigned int expected_shift, u64 pat)
+static bool mmio_mapping_matches(const u64 *table, uintptr_t va, u64 phys, unsigned int expected_shift, u64 pat)
 {
-    uintptr_t va = (uintptr_t)arch_phys_to_virt(phys);
     u64 effective = PTE_WRITABLE;
 
     if (!va)
@@ -181,18 +182,25 @@ static void test_kernel_paging(void)
 
     for (u32 i = 0; i < boot_hwinfo.nr_pci_hosts && ecam_ok; i++) {
         const struct hw_pci_host *host = &boot_hwinfo.pci_hosts[i];
+        const struct pci_ecam *window = pci_get_ecam(i);
+        if (!window || window->host != host) {
+            ecam_ok = false;
+            break;
+        }
+        uintptr_t va = (uintptr_t)window->base;
         u64 pa = host->ecam_base;
         u64 remaining = host->ecam_size;
 
         while (remaining && ecam_ok) {
-            unsigned int shift = remaining >= LARGE_PAGE_SIZE && !(pa % LARGE_PAGE_SIZE)
+            unsigned int shift = remaining >= LARGE_PAGE_SIZE && !((va | pa) % LARGE_PAGE_SIZE)
                                  ? LARGE_PAGE_SHIFT : PAGE_SHIFT;
             u64 step = 1ULL << shift;
 
-            ecam_ok &= mmio_mapping_matches(root, pa, shift, pat);
+            ecam_ok &= mmio_mapping_matches(root, va, pa, shift, pat);
             if (shift == LARGE_PAGE_SHIFT)
                 large_leaves++;
             pa += step;
+            va += step;
             remaining -= step;
         }
     }
@@ -459,16 +467,9 @@ out:
     check(buddy_free_pages() == baseline, "fork paging: all duplicated tables and pages returned");
 }
 
-void x86_run_memory_tests(void)
+/* These suites check the pristine memblock-to-buddy handoff and slab counts. */
+void x86_test_initial_allocators(void)
 {
-    pr_info("[ RUN      ] x86 kernel paging\n");
-    test_kernel_paging();
-    report_suite("x86 kernel paging");
-
-    pr_info("[ RUN      ] memblock\n");
-    test_memblock();
-    report_suite("memblock");
-
     pr_info("[ RUN      ] buddy\n");
     /* Keep IF clear until the platform has external interrupt handlers. */
     test_direct_map_bounds();
@@ -484,6 +485,93 @@ void x86_run_memory_tests(void)
     check(slab_allocated_objects() == objects && buddy_free_pages() == free,
           "slab: active object and free-page counts return to their initial values");
     report_suite("slab");
+}
+
+static void test_ioremap(void)
+{
+    if (!boot_hwinfo.nr_pci_hosts) {
+        check(false, "ioremap: need an ECAM window");
+        return;
+    }
+    const u64 phys = boot_hwinfo.pci_hosts[0].ecam_base;
+    const u64 baseline = buddy_free_pages();
+    struct arch_pgd *pgd = arch_pgd_alloc();
+    if (!pgd) {
+        check(false, "ioremap: allocate a user root");
+        return;
+    }
+    /* This root predates the mapping and stays active through map, unmap and reuse. */
+    arch_pgd_activate(pgd);
+    const u64 *root = (const void *)pgd;
+    const u64 pat = x86_read_msr(MSR_PAT);
+    const size_t offset = PAGE_SIZE - 2;
+    volatile void *a = ioremap(phys + offset, 4);
+    volatile void *b = ioremap(phys + offset, 4);
+    check(a && b && a != b && (uintptr_t)a % PAGE_SIZE == offset &&
+          mmio_mapping_matches(root, (uintptr_t)a, phys + offset, PAGE_SHIFT, pat) &&
+          mmio_mapping_matches(root, (uintptr_t)a + 3, phys + offset + 3, PAGE_SHIFT, pat),
+          "ioremap: unaligned range maps both UC pages in an existing user root");
+    iounmap(a);
+    check(!mmio_mapping_matches(root, (uintptr_t)a, phys + offset, PAGE_SHIFT, pat) &&
+          mmio_mapping_matches(root, (uintptr_t)b, phys + offset, PAGE_SHIFT, pat),
+          "iounmap: overlapping mappings have independent lifetimes");
+    volatile void *reuse = ioremap(phys, 4);
+    check(reuse && (uintptr_t)reuse + offset == (uintptr_t)a,
+          "ioremap: reuse a released virtual range");
+    iounmap(reuse);
+
+    /* Fill the TLB, reuse the VA for another function, then read from the active CR3. */
+    const struct pci_ecam *window = pci_get_ecam(0);
+    if (window) {
+        for (size_t off = 0; off <= PAGE_SIZE; off += PAGE_SIZE) {
+            volatile u32 *id = ioremap(phys + off, sizeof(*id));
+            check(id && (uintptr_t)id == (uintptr_t)reuse &&
+                  *id == *(const volatile u32 *)(window->base + off),
+                  "ioremap: reused VA reads the current PCI function");
+            iounmap(id);
+        }
+    }
+
+    /* Keep b's slab and PD alive. A large leaf fits, but its trailing 4K leaf
+     * requires a new PT. Failed installation must also remove the large leaf. */
+    size_t span = LARGE_PAGE_SIZE + PAGE_SIZE;
+    volatile void *probe = ioremap(phys, span);
+    check(mmio_mapping_matches(root, (uintptr_t)probe, phys, LARGE_PAGE_SHIFT, pat),
+          "ioremap: aligned device ranges use UC large leaves");
+    iounmap(probe);
+    u64 before = buddy_free_pages();
+    struct held_block *held = hold_pages_except(0);
+    volatile void *failed = ioremap(phys, span);
+    check(!failed && !buddy_free_pages() &&
+          !mmio_mapping_matches(root, (uintptr_t)probe, phys, LARGE_PAGE_SHIFT, pat),
+          "ioremap: out of memory rolls back a partial range");
+    iounmap(failed);
+    check(release_blocks(held) && buddy_free_pages() == before,
+          "ioremap: restore free pages after rollback");
+    reuse = ioremap(phys, span);
+    check(reuse && reuse == probe, "ioremap: retry after allocation failure");
+    iounmap(reuse);
+    iounmap(b);
+    arch_pgd_activate(NULL);
+    arch_pgd_free(pgd);
+    check(!ioremap(phys, 0) && !ioremap(UINT64_MAX - 1, 4) &&
+          !ioremap(boot_hwinfo.kernel.start, PAGE_SIZE), "ioremap: reject invalid ranges and RAM");
+    check(buddy_free_pages() == baseline, "iounmap: release mapping records and empty page tables");
+}
+
+void x86_run_memory_tests(void)
+{
+    pr_info("[ RUN      ] x86 kernel paging\n");
+    test_kernel_paging();
+    report_suite("x86 kernel paging");
+
+    pr_info("[ RUN      ] x86 ioremap\n");
+    test_ioremap();
+    report_suite("x86 ioremap");
+
+    pr_info("[ RUN      ] memblock\n");
+    test_memblock();
+    report_suite("memblock");
 
     pr_info("[ RUN      ] x86 user paging\n");
     test_x86_user_paging();

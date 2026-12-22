@@ -7,6 +7,7 @@
 #include <minux/types.h>
 
 void selftest_before_memory(void);
+void selftest_after_memory(void);
 void run_selftests(void) __noreturn;
 bool selftest_net_queues_empty(void);
 long selftest_user_copy(uintptr_t to, uintptr_t from, size_t size);

@@ -1,5 +1,4 @@
 #include <minux/console.h>
-#include <minux/page.h>
 #include <minux/printk.h>
 #include "acpi.h"
 #include "cpu.h"
@@ -57,9 +56,7 @@ void early_console_write(const char *message, size_t size)
 
 void x86_com1_enable_rx(const struct x86_acpi_platform *platform)
 {
-    volatile void *ioapic = arch_phys_to_virt(platform->com1_ioapic_base);
-
-    x86_ioapic_route(ioapic, platform->com1_pin, platform->apic_id,
+    x86_ioapic_route(platform->com1_ioapic, platform->com1_pin, platform->apic_id,
                      X86_VECTOR_COM1, platform->com1_irq_flags);
     /* OUT2 gates the UART's IRQ on PC hardware. Enable only receive interrupts. */
     x86_outb(X86_COM1_PORT + UART_MODEM_CONTROL,

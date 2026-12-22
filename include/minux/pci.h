@@ -18,6 +18,12 @@
 
 struct hw_pci_host;
 
+/* Runtime mapping for a firmware-described host, shared by all its functions. */
+struct pci_ecam {
+	const struct hw_pci_host *host;
+	volatile u8 *base;
+};
+
 enum pci_bar_type {
 	PCI_BAR_NONE = 0,
 	PCI_BAR_IO,
@@ -48,7 +54,8 @@ struct pci_device {
 };
 
 /* Scan a firmware-configured ECAM window, before interrupts and user tasks. */
-bool pci_scan_ecam(const struct hw_pci_host *host, volatile void *window);
+int pci_scan_ecam(const struct hw_pci_host *host);
+const struct pci_ecam *pci_get_ecam(unsigned int index);
 const struct pci_device *pci_get_device(unsigned int index);
 u16 pci_read_config16(const struct pci_device *dev, unsigned int offset);
 u32 pci_read_config32(const struct pci_device *dev, unsigned int offset);

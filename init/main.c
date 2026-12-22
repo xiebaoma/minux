@@ -39,6 +39,9 @@ void kernel_init_memory(void)
 	nr_free_pages = buddy_free_pages();
 	pr_info("memory: %llu RAM pages, %llu reserved, %llu free\n",
 		ram_pages, ram_pages - nr_free_pages, nr_free_pages);
+#ifdef CONFIG_SELFTEST
+	selftest_after_memory();
+#endif
 }
 
 void kernel_init_tasks(void)
