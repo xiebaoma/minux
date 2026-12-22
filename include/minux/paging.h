@@ -6,6 +6,20 @@
 struct arch_pgd;
 struct page;
 
+enum ioremap_type {
+	IOREMAP_MMIO,
+	IOREMAP_FIRMWARE,
+};
+
+/* 在创建用户根表前登记已建立共享页表的 I/O 窗口。 */
+void ioremap_init(uintptr_t base, size_t size, size_t large_page_size, u64 phys_limit);
+/* 架构私有固件映射也使用同一窗口和 iounmap()。 */
+void *ioremap_range(u64 phys, size_t size, enum ioremap_type type);
+bool arch_ioremap_range_allowed(u64 start, u64 end, enum ioremap_type type);
+/* 页对齐区间。映射失败时回滚整个区间，解除映射时只回收页表页。 */
+bool arch_ioremap_pages(uintptr_t va, u64 pa, size_t size, enum ioremap_type type);
+void arch_iounmap_pages(uintptr_t va, size_t size);
+
 /* 用户虚拟地址下界（包含）和上界（不包含）。 */
 uintptr_t arch_user_base(void);
 uintptr_t arch_user_limit(void);

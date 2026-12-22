@@ -38,7 +38,7 @@ X86_USER_TEST_OBJS := $(addprefix $(ARCH_BUILD_DIR)/user-test/,$(addsuffix .o,$(
 X86_USER_TEST_FILES := $(X86_ROOT_FILES) test/c-probe test/input.txt test/truncated $(addprefix test/,$(X86_USER_TESTS))
 X86_USER_TEST_INITRAMFS := $(ARCH_BUILD_DIR)/user-test/initramfs.cpio
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
-X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o mm/mm.o mm/uaccess.o \
+X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o mm/mm.o mm/uaccess.o mm/ioremap.o \
     kernel/panic.o kernel/printk.o kernel/hwinfo.o kernel/task.o kernel/sched.o kernel/syscall.o kernel/elf.o kernel/exec.o kernel/signal.o kernel/time.o \
     fs/vfs.o fs/ramfs.o fs/initramfs.o fs/fdtable.o fs/console.o fs/poll.o fs/pipe.o fs/procfs.o fs/ext2.o block/block.o init/main.o init/rootfs.o \
     lib/string.o lib/vsprintf.o drivers/pci/pci.o drivers/net/igc.o) $(patsubst %.c,$(ARCH_BUILD_DIR)/%.o,$(wildcard net/*.c))

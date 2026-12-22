@@ -44,7 +44,9 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 
 ## 早期 MMIO 映射策略
 
-每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口留待后续按需映射（`ioremap`）阶段使用。x86-64 在 Buddy 和 slab 初始化后建立独立的内核映射窗口。ACPI 表按只读、NX 映射，解析完释放。LAPIC、HPET 和负责 COM1 的 I/O APIC 保留 UC 映射，COM1 串口寄存器通过 PIO 访问。
+每个 `hw_device_info` 带 `early_map` 标记。RISC-V 在开启分页前通过 `hwinfo_collect_early_mmio()` 收集启动期立即需要的设备 MMIO（UART 与 `virtio-mmio` 槽位，加上架构私有的 PLIC），`rtc` 和 PCIe ECAM 窗口可在运行期通过 `ioremap()` 按需映射。两个架构在创建用户根表前建立独立的 I/O 虚拟地址窗口，共享 [mm/ioremap.c](../mm/ioremap.c) 中的地址分配与映射管理。
+
+RISC-V 的 Sv39 I/O 窗口为 `0xffffffff80000000` 起的 1 GiB，RAM 线性映射范围为 254 GiB。MMIO 页的内存属性由平台 PMA 决定，映射仅允许内核读写。x86-64 通过 PAT 选择 UC 属性映射设备。ACPI 表按只读、NX 映射，解析完释放。LAPIC、HPET 和负责 COM1 的 I/O APIC 保留 UC 映射，COM1 串口寄存器通过 PIO 访问。
 
 ### x86-64 PCIe 枚举
 
