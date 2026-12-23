@@ -22,6 +22,8 @@ struct x86_acpi_platform {
     uint32_t hpet_period_fs;
     uint32_t com1_gsi, com1_pin, com1_irq_flags;
     bool legacy_pic;
+    /* Firmware describes no active DMA translation. */
+    bool direct_dma;
 };
 
 /* Discover the boot CPU's interrupt controllers, HPET, COM1 route and PCIe ECAM windows. */

@@ -76,13 +76,18 @@ u32 pci_read_config32(const struct pci_device *dev, unsigned int offset)
 	return ecam_read32(dev->config, offset);
 }
 
+bool pci_write_config16(const struct pci_device *dev, unsigned int offset, u16 value)
+{
+	if (!dev || !dev->config || offset >= PCI_CONFIG_SIZE || (offset & 1))
+		return false;
+	*(volatile u16 *)(dev->config + offset) = cpu_to_le16(value);
+	return pci_read_config16(dev, offset) == value;
+}
+
 bool pci_set_command(const struct pci_device *dev, u16 command)
 {
-	if (!dev || !dev->config)
-		return false;
 	/* Use a 16-bit access: adjacent PCI Status bits can be write-one-to-clear. */
-	*(volatile u16 *)(dev->config + PCI_COMMAND) = cpu_to_le16(command);
-	return pci_read_config16(dev, PCI_COMMAND) == command;
+	return pci_write_config16(dev, PCI_COMMAND, command);
 }
 
 static void write_config32(const struct pci_device *dev, unsigned int offset, u32 value)

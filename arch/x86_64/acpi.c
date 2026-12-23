@@ -1,4 +1,5 @@
 #include <minux/hwinfo.h>
+#include <minux/io.h>
 #include <minux/page.h>
 #include <minux/ioremap.h>
 #include <minux/pci.h>
@@ -28,6 +29,11 @@
 
 #define HPET_REGISTER_SPACE 1024
 #define HPET_MAX_PERIOD_FS 100000000U
+
+#define DMAR_DRHD 0
+#define VTD_VERSION 0x00
+#define VTD_GSTS 0x1c
+#define VTD_GSTS_TES (1U << 31)
 
 struct acpi_rsdp {
     char signature[8];
@@ -85,6 +91,23 @@ struct acpi_mcfg {
     struct acpi_mcfg_allocation allocations[];
 } __attribute__((packed));
 
+struct acpi_dmar {
+    struct acpi_header header;
+    uint8_t host_address_width, flags;
+    uint8_t reserved[10];
+} __attribute__((packed));
+
+struct acpi_dmar_record {
+    uint16_t type, length;
+} __attribute__((packed));
+
+struct acpi_dmar_drhd {
+    struct acpi_dmar_record record;
+    uint8_t flags, reserved;
+    uint16_t segment;
+    uint64_t address;
+} __attribute__((packed));
+
 _Static_assert(offsetof(struct acpi_rsdp, length) == X86_BOOT_RSDP_SIZE, "ACPI 1.0 RSDP size");
 _Static_assert(sizeof(struct acpi_rsdp) == 36, "ACPI 2.0 RSDP size");
 _Static_assert(sizeof(struct acpi_header) == 36, "ACPI table header size");
@@ -92,6 +115,8 @@ _Static_assert(sizeof(struct acpi_madt) == 44, "MADT fixed header size");
 _Static_assert(sizeof(struct acpi_hpet) == 56, "HPET table size");
 _Static_assert(sizeof(struct acpi_mcfg) == 44, "MCFG fixed header size");
 _Static_assert(sizeof(struct acpi_mcfg_allocation) == 16, "MCFG allocation size");
+_Static_assert(sizeof(struct acpi_dmar) == 48, "DMAR fixed header size");
+_Static_assert(sizeof(struct acpi_dmar_drhd) == 16, "DMAR DRHD fixed header size");
 
 static bool checksum_ok(const void *table, size_t size)
 {
@@ -154,7 +179,8 @@ static size_t mcfg_allocation_count(size_t length)
 }
 
 struct acpi_tables {
-    const struct acpi_header *root, *madt, *hpet, *mcfg;
+    const struct acpi_header *root, *madt, *hpet, *mcfg, *dmar;
+    bool dma_unverified;
 };
 
 static const char *find_tables(const struct x86_boot_info *info, struct acpi_tables *tables,
@@ -185,16 +211,19 @@ static const char *find_tables(const struct x86_boot_info *info, struct acpi_tab
         model_len--;
     hwinfo_set_model(hw, root->oem_table_id, model_len);
 
-    bool mcfg_seen = false;
+    bool mcfg_seen = false, dmar_seen = false;
 
     for (size_t offset = sizeof(*root); offset < root->length; offset += entry_size) {
         uint64_t table_address = 0;
 
         memcpy(&table_address, (const uint8_t *)root + offset, entry_size);
-        if (!table_address)
+        if (!table_address) {
+            tables->dma_unverified = true;
             continue;
+        }
         if (!read_acpi(table_address, &header, sizeof(header))) {
             pr_warn("Minux: cannot read ACPI table at 0x%llx\n", (unsigned long long)table_address);
+            tables->dma_unverified = true;
             continue;
         }
         if (!tables->madt && memcmp(header.signature, "APIC", 4) == 0) {
@@ -217,6 +246,21 @@ static const char *find_tables(const struct x86_boot_info *info, struct acpi_tab
                 if (!tables->mcfg)
                     pr_warn("Minux: invalid or unsupported MCFG length or checksum\n");
             }
+        } else if (memcmp(header.signature, "DMAR", 4) == 0) {
+            if (dmar_seen) {
+                tables->dma_unverified = true;
+                pr_warn("Minux: duplicate ACPI DMAR table\n");
+            } else {
+                dmar_seen = true;
+                tables->dmar = map_sdt(table_address, header.length);
+                if (!tables->dmar || tables->dmar->length < sizeof(struct acpi_dmar)) {
+                    tables->dma_unverified = true;
+                    pr_warn("Minux: invalid ACPI DMAR length or checksum\n");
+                }
+            }
+        } else if (memcmp(header.signature, "IVRS", 4) == 0) {
+            tables->dma_unverified = true;
+            pr_warn("Minux: AMD IOMMU translation state is unsupported\n");
         }
     }
     if (!mcfg_seen)
@@ -224,6 +268,74 @@ static const char *find_tables(const struct x86_boot_info *info, struct acpi_tab
     if (!tables->madt)
         return "MADT missing";
     return tables->hpet ? NULL : "HPET table missing";
+}
+
+/* Direct PCI DMA uses RAM physical addresses. Inspect every reported VT-d
+ * remapping unit without changing its firmware configuration.
+ */
+static bool vtd_direct_dma(const struct acpi_tables *tables)
+{
+    if (tables->dma_unverified) {
+        pr_warn("Minux: cannot verify firmware DMA remapping state\n");
+        return false;
+    }
+    const struct acpi_header *dmar = tables->dmar;
+
+    if (!dmar) {
+        pr_info("Minux: ACPI DMAR absent, direct DMA available\n");
+        return true;
+    }
+
+    bool direct = true;
+    unsigned int units = 0;
+
+    for (size_t offset = sizeof(struct acpi_dmar); offset < dmar->length;) {
+        const struct acpi_dmar_record *record = (const void *)((const uint8_t *)dmar + offset);
+
+        if (dmar->length - offset < sizeof(*record) || record->length < sizeof(*record) ||
+            record->length > dmar->length - offset)
+            goto invalid;
+        offset += record->length;
+        if (record->type != DMAR_DRHD)
+            continue;
+        if (record->length < sizeof(struct acpi_dmar_drhd))
+            goto invalid;
+
+        const struct acpi_dmar_drhd *drhd = (const void *)record;
+        uint64_t address = drhd->address;
+
+        if (!address || address % PAGE_SIZE)
+            goto invalid;
+        uintptr_t regs = (uintptr_t)ioremap(address, VTD_GSTS + sizeof(u32));
+
+        if (!regs) {
+            pr_warn("Minux: cannot map VT-d registers at 0x%llx\n", (u64)address);
+            return false;
+        }
+        u32 version = mmio_read32(regs + VTD_VERSION);
+        u32 status = mmio_read32(regs + VTD_GSTS);
+
+        iounmap((const volatile void *)regs);
+        if (!(version & 0xf0) || status == ~0U || version == ~0U) {
+            pr_warn("Minux: unreadable VT-d registers at 0x%llx (VER=%08x GSTS=%08x)\n",
+                    (u64)address, version, status);
+            return false;
+        }
+        pr_info("Minux: VT-d segment=%u base=0x%llx GSTS=%08x translation=%s\n",
+                drhd->segment, (u64)address, status, status & VTD_GSTS_TES ? "on" : "off");
+        if (status & VTD_GSTS_TES)
+            direct = false;
+        units++;
+    }
+    if (!units)
+        goto invalid;
+    if (!direct)
+        pr_warn("Minux: VT-d DMA remapping enabled\n");
+    return direct;
+
+invalid:
+    pr_warn("Minux: invalid DMAR remapping hardware records\n");
+    return false;
 }
 
 static bool parse_mcfg(const struct acpi_header *header, struct hw_info *hw)
@@ -437,8 +549,11 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
         else
             pr_warn("Minux: invalid MCFG allocations\n");
     }
-    if (!error)
+    if (!error) {
+        discovered.direct_dma = vtd_direct_dma(&tables);
         error = init_controllers((const void *)tables.madt, (const void *)tables.hpet, &discovered, hw);
+    }
+    iounmap(tables.dmar);
     iounmap(tables.mcfg);
     iounmap(tables.hpet);
     iounmap(tables.madt);
