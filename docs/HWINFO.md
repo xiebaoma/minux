@@ -6,7 +6,7 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 
 1. **架构早期发现层（`arch/*`）**：
    - RISC-V：由 [arch/riscv/boot.c](../arch/riscv/boot.c) 与 [arch/riscv/virt.c](../arch/riscv/virt.c) 在分页前解析 DTB。
-   - x86-64：`BOOTX64.EFI` 在 `ExitBootServices()` 前记录原始 UEFI 内存图、ACPI RSDP、内核和引导数据占用的物理区间，通过 [x86_boot_info](../arch/x86_64/boot.h) 传给早期内核。内核按固件给出的描述符步长读取内存图，建立分页映射后校验 RSDP，查找 MADT、HPET 和可选的 MCFG，并在进入 `start_kernel()` 前登记通用硬件信息。
+   - x86-64：`BOOTX64.EFI` 在 `ExitBootServices()` 前记录原始 UEFI 内存图、ACPI RSDP、内核和引导数据占用的物理区间，通过 [x86_boot_info](../arch/x86_64/boot.h) 传给早期内核。内核按固件给出的描述符步长读取内存图，建立分页映射后校验 RSDP，查找 MADT、HPET 以及可选的 MCFG 和 DMAR，并在进入 `start_kernel()` 前登记通用硬件信息。
 2. **统一硬件信息层（`boot_memblock` + `boot_hwinfo`）**：
    - 物理内存与保留区继续由 [memblock.h](../include/minux/memblock.h) 的 `boot_memblock` 承载（`MEMBLOCK_MAX_REGIONS` 已扩容至 128，适配实机 UEFI 内存图）。
    - 平台标识、命令行、CPU 拓扑、主控制台资源、平台设备资源与 PCIe 主桥窗口由 [hwinfo.h](../include/minux/hwinfo.h) 与 [hwinfo.c](../kernel/hwinfo.c) 中的 `boot_hwinfo` 承载。
@@ -56,11 +56,22 @@ ACPI MCFG 中的 ECAM 基址相对于总线 0，[ACPI 解析代码](../arch/x86_
 
 通用枚举沿用固件分配的 BAR 地址，以只读方式解析 I/O、32 位和 64 位内存 BAR。 [Linux PCI 主桥与 ACPI](https://docs.kernel.org/PCI/acpi-info.html)
 
-I226-V（`8086:125c`）由 [igc 驱动](../drivers/net/igc.c) 在枚举后探测。`pci_probe_mem_bar_size()` 在设备处于空闲、地址解码关闭时，对目标 BAR 写全 1 取得长度掩码，恢复固件分配的 BAR 地址后再恢复 PCI Command。BAR0 经 `ioremap()` 映射为 UC，驱动开启 PCI Command 的 Memory Space 位，从 RAL0（`0x5400`）和 RAH0（`0x5404`）读取 MAC 地址，并从 STATUS（`0x0008`）读取链路状态、速率及双工模式。探测结束后用 `iounmap()` 释放 BAR0 映射。成功探测后的设备保持内存空间访问开启，Bus Master 和收发 DMA 队列在 v4.8 接入。 [Linux igc 驱动代码](https://github.com/torvalds/linux/tree/master/drivers/net/ethernet/intel/igc)
+I226-V（`8086:125c`）由 [igc 驱动](../drivers/net/igc.c) 在枚举后探测。`pci_probe_mem_bar_size()` 在设备处于空闲、地址解码关闭时，对目标 BAR 写全 1 取得长度掩码，恢复固件分配的 BAR 地址后再恢复 PCI Command。BAR0 经 `ioremap()` 映射为 UC，驱动开启 PCI Command 的 Memory Space 位，从 RAL0（`0x5400`）和 RAH0（`0x5404`）读取 MAC 地址，并从 STATUS（`0x0008`）读取链路状态、速率及双工模式。探测结束后用 `iounmap()` 释放 BAR0 映射，成功探测后的设备保持内存空间访问开启，并选中首张探测到的控制器供后续初始化使用。 [Linux igc 驱动代码](https://github.com/torvalds/linux/tree/master/drivers/net/ethernet/intel/igc)
+
+### x86-64 I226-V 轮询收发与 DMA
+
+在启用直接物理地址 DMA 前，[ACPI 解析代码](../arch/x86_64/acpi.c) 解析可选的 `DMAR` 表，逐个以只读方式映射其 DRHD 描述的 VT-d 单元并检查 `GSTS.TES` 位，确保 DMA 重映射处于关闭状态且不改写固件配置。若存在异常 `DMAR`、`IVRS` 或任意开启转换的 VT-d 单元，则拒绝启用直接 DMA。
+
+`igc_init_boot()` 在 `platform_init_irqs()` 准备好单调时钟后初始化选中的首张 I226-V（`0000:01:00.0`）：
+
+- **复位与中断屏蔽**：保留 BAR0 的 UC 映射，关闭 PCI INTx/MSI/MSI-X 与网卡中断屏蔽寄存器（`IMS`/`EIMS=0`），完成设备与 PHY 复位（遵循固件 `MANC.BLOCK_PHY_RST`）并启动自动协商，恢复 `RAL0`/`RAH0` 中的 MAC 地址。
+- **队列与 DMA 布局**：仅启用队列 0（禁用队列 1–3），收发各分配 64 槽高级描述符环（每项 16 字节、1 KiB 环）及 64×2 KiB 连续 DMA 缓冲区（支持 64 位物理地址，实机已覆盖 4 GiB 以上内存）。配置 `SRRCTL0` 为 2 KiB 单缓冲并启用 `DROP_EN`，配置 `RCTL` 剥离 FCS 与接收广播、配置 `TCTL` 自动补齐短帧，在 `mfence` 屏障后开启 PCI Bus Master 并写入 `RDT=63`（保留 1 槽区分空/满）。
+- **轮询收发与恢复**：`igc_tx_submit()` 对不足 60 字节的帧补零后投递，63 个可用槽位占满时返回 `-EAGAIN`，断链时返回 `-ENETDOWN`。`igc_poll_tx()` 依据 `DD` 回写回收已完成槽位，并在断链滞留或发送超时时排空 DMA、复位 MAC 并重建收发环。`igc_poll_rx()` 拷贝完整单描述符帧（`DD|EOP`，最长 1514 字节）后立即重置描述符并推进 `RDT` 回收。运行期故障后保持 DMA 内存固定而不释放。
 
 ## 验证
 
 - 通用接口单元测试与跨架构不变量检查见 [tests/test_hwinfo.c](../tests/test_hwinfo.c)。
 - RISC-V QEMU `virt` 全字段精确校验见 [arch/riscv/tests/test_hwinfo_riscv.c](../arch/riscv/tests/test_hwinfo_riscv.c)。
 - x86-64 QEMU `q35` 的 PCIe 回归见 [tests/test_qemu_x86.py](../tests/test_qemu_x86.py)。对照同一次启动的 QMP `query-pci`，检查 PCI 功能、桥拓扑、已分配 BAR 和两张网卡的能力链。
+- G31XC-N100 I226-V 实机收发自测见 [arch/x86_64/tests/igc.c](../arch/x86_64/tests/igc.c) 与 [tools/igc_test.py](../tools/igc_test.py)（构建与运行步骤见 [BUILD.md](BUILD.md#i226-v-实机收发自测)）。实机验证了 VT-d `translation=off`、4 GiB 以上高内存 RX DMA、单帧补零、双向 512 帧连续收发、4 轮队列满 `-EAGAIN` 回绕及物理拔插恢复，串口统计与 Mac `tcpdump` 抓包逐帧核对一致。
 - 通用启动入口 [init/main.c](../init/main.c) 在启动时通过 `hwinfo_dump()` 输出发现结果，自测模式解析也已改为直接消费 `boot_hwinfo.cmdline`。

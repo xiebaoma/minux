@@ -133,7 +133,7 @@ sudo python3 -B tools/igc_test.py --interface en5 --target-mac 00:e0:b4:70:a2:59
 | 队列满 | 每轮提交 63 帧并验证下一次提交返回 `-EAGAIN`，回收后重新提交。共 4 轮，每轮 Mac 核对 64 帧并发送 32 帧 |
 | 断链恢复 | 等待串口提示 `UNPLUG` 后拔掉网线。串口确认 `-ENETDOWN`、完成回收并显示 `RECONNECT` 后插回。两端重新握手并验证收发 |
 
-断链阶段保持 USB Ethernet 转接器本身连接，按串口提示操作。拔线超时为 60 秒，重新插线超时为 90 秒。若断链时存在尚未完成的 TX，串口日志会记录 `aborted` 和 `resets`。已完成的 TX 正常回收。
+断链阶段仅拔掉网线（建议拔工控机一端的 RJ45 插头），保持 Mac 上的 USB Ethernet 转接器本身连接，按串口提示操作。拔线超时为 60 秒，重新插线超时为 90 秒。若断链时存在尚未完成的 TX，串口日志会记录 `aborted` 和 `resets`。已完成的 TX 正常回收。
 
 串口出现 `Minux: x86 igc selftest passed` 且 Mac 出现 `Mac igc selftest passed` 表示本次测试通过。Mac 脚本还会核对保存的 PCAP 是否包含双向控制帧和数据帧。若失败，串口记录阶段、错误、控制寄存器、收发环游标以及描述符内容。保存串口日志和脚本产生的 PCAP 供实机验收。脚本通过非零退出码报告失败，PCAP 会保留。
 
