@@ -65,6 +65,9 @@ X86_SCHED_TEST_IMAGE := $(ARCH_BUILD_DIR)/sched-test/boot-fat32.img
 X86_USER_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/user-test/,start.o images.o user_mode.o user_probe.o)
 X86_USER_TEST_KERNEL := $(ARCH_BUILD_DIR)/user-test/minux.elf
 X86_USER_TEST_IMAGE := $(ARCH_BUILD_DIR)/user-test/boot-fat32.img
+X86_IGC_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/igc-test/,start.o selftest.o)
+X86_IGC_TEST_KERNEL := $(ARCH_BUILD_DIR)/igc-test/minux.elf
+X86_IGC_TEST_IMAGE := $(ARCH_BUILD_DIR)/igc-test/boot-fat32.img
 UEFI_PROBE_OBJ := $(ARCH_BUILD_DIR)/probe/probe.obj
 UEFI_PROBE := $(ARCH_BUILD_DIR)/probe/BOOTX64.EFI
 UEFI_PROBE_IMAGE := $(ARCH_BUILD_DIR)/probe/boot-fat32.img
@@ -89,8 +92,8 @@ X86_USER_CFLAGS := -std=gnu11 $(X86_FREESTANDING_CFLAGS) -fpie -fno-asynchronous
     -fdirect-access-external-data -nostdinc -Iuser/libc/include -Iinclude/uapi -MMD -MP
 X86_USER_LDFLAGS := -static --no-dynamic-linker -z max-page-size=4096 -s -T "$(X86_USER_LDSCRIPT)"
 
-.PHONY: all test probe fault-test memory-test timer-test sched-test user-test clean
-.PHONY: run run-fault-test run-memory-test run-timer-test run-sched-test run-user-test
+.PHONY: all test probe fault-test memory-test timer-test sched-test user-test igc-test clean
+.PHONY: run run-fault-test run-memory-test run-timer-test run-sched-test run-user-test run-igc-test
 .DELETE_ON_ERROR:
 
 all: $(UEFI_IMAGE)
@@ -100,6 +103,7 @@ memory-test: $(X86_MEMORY_IMAGE)
 timer-test: $(X86_TIMER_TEST_IMAGE)
 sched-test: $(X86_SCHED_TEST_IMAGE)
 user-test: $(X86_USER_TEST_IMAGE)
+igc-test: $(X86_IGC_TEST_IMAGE)
 
 test: $(UEFI_IMAGE) $(X86_MEMORY_IMAGE) $(X86_FAULT_IMAGE) $(X86_TIMER_TEST_IMAGE) $(X86_SCHED_TEST_IMAGE) $(X86_USER_TEST_IMAGE)
 	@python3 -B tests/test_qemu_x86.py --build-dir "$(ARCH_BUILD_DIR)" --memory "$(X86_QEMU_MEMORY)" --hz $(CONFIG_HZ) \
@@ -245,9 +249,10 @@ $(ARCH_BUILD_DIR)/memory-test/start.o: X86_TEST_CONFIG := CONFIG_X86_MEMORY_TEST
 $(ARCH_BUILD_DIR)/timer-test/start.o: X86_TEST_CONFIG := CONFIG_X86_TIMER_TEST
 $(ARCH_BUILD_DIR)/sched-test/start.o: X86_TEST_CONFIG := CONFIG_X86_SCHED_TEST
 $(ARCH_BUILD_DIR)/user-test/start.o: X86_TEST_CONFIG := CONFIG_X86_USER_TEST
+$(ARCH_BUILD_DIR)/igc-test/start.o: X86_TEST_CONFIG := CONFIG_X86_IGC_TEST
 $(ARCH_BUILD_DIR)/fault-test/start.o $(ARCH_BUILD_DIR)/memory-test/start.o \
     $(ARCH_BUILD_DIR)/timer-test/start.o $(ARCH_BUILD_DIR)/sched-test/start.o \
-    $(ARCH_BUILD_DIR)/user-test/start.o: $(ARCH_DIR)/tests/start.c $(ARCH_CONFIG)
+    $(ARCH_BUILD_DIR)/user-test/start.o $(ARCH_BUILD_DIR)/igc-test/start.o: $(ARCH_DIR)/tests/start.c $(ARCH_CONFIG)
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -Itests -DCONFIG_SELFTEST -D$(X86_TEST_CONFIG) -c "$<" -o "$@"
 
@@ -283,8 +288,12 @@ $(ARCH_BUILD_DIR)/user-test/user_probe.o: $(ARCH_DIR)/tests/user_probe.S $(ARCH_
 	@mkdir -p "$(@D)"
 	$(X86_CC) $(X86_TARGET) -Iinclude -I$(ARCH_DIR)/include -MMD -MP -c "$<" -o "$@"
 
+$(ARCH_BUILD_DIR)/igc-test/selftest.o: $(ARCH_DIR)/tests/igc.c $(ARCH_CONFIG)
+	@mkdir -p "$(@D)"
+	$(X86_CC) $(X86_TARGET) $(X86_KERNEL_CFLAGS) -c "$<" -o "$@"
+
 $(X86_OBJECTS) $(X86_SELFTEST_MAIN) $(X86_FAULT_OBJECTS) $(X86_MEMORY_OBJECTS) \
-    $(X86_TIMER_TEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS) $(X86_USER_TEST_OBJECTS): $(KERNEL_CONFIG_HEADER)
+    $(X86_TIMER_TEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS) $(X86_USER_TEST_OBJECTS) $(X86_IGC_TEST_OBJECTS): $(KERNEL_CONFIG_HEADER)
 
 $(X86_KERNEL): $(X86_OBJECTS)
 $(X86_FAULT_KERNEL): $(X86_SELFTEST_OBJECTS) $(X86_FAULT_OBJECTS)
@@ -292,8 +301,9 @@ $(X86_MEMORY_KERNEL): $(X86_SELFTEST_OBJECTS) $(X86_MEMORY_OBJECTS)
 $(X86_TIMER_TEST_KERNEL): $(X86_SELFTEST_OBJECTS) $(X86_TIMER_TEST_OBJECTS)
 $(X86_SCHED_TEST_KERNEL): $(X86_SELFTEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS)
 $(X86_USER_TEST_KERNEL): $(filter-out $(ARCH_BUILD_DIR)/init/images.o,$(X86_SELFTEST_OBJECTS)) $(X86_USER_TEST_OBJECTS)
+$(X86_IGC_TEST_KERNEL): $(X86_SELFTEST_OBJECTS) $(X86_IGC_TEST_OBJECTS)
 $(X86_KERNEL) $(X86_FAULT_KERNEL) $(X86_MEMORY_KERNEL) $(X86_TIMER_TEST_KERNEL) \
-    $(X86_SCHED_TEST_KERNEL) $(X86_USER_TEST_KERNEL): $(ARCH_DIR)/kernel.ld
+    $(X86_SCHED_TEST_KERNEL) $(X86_USER_TEST_KERNEL) $(X86_IGC_TEST_KERNEL): $(ARCH_DIR)/kernel.ld
 	$(X86_LD) -pie --no-dynamic-linker -z max-page-size=4096 -T "$(ARCH_DIR)/kernel.ld" \
 	    -o "$@" $(foreach obj,$(filter %.o,$^),"$(obj)")
 
@@ -303,9 +313,10 @@ $(X86_MEMORY_IMAGE): $(UEFI_LOADER) $(X86_MEMORY_KERNEL) $(ARCH_CONFIG)
 $(X86_TIMER_TEST_IMAGE): $(UEFI_LOADER) $(X86_TIMER_TEST_KERNEL) $(ARCH_CONFIG)
 $(X86_SCHED_TEST_IMAGE): $(UEFI_LOADER) $(X86_SCHED_TEST_KERNEL) $(ARCH_CONFIG)
 $(X86_USER_TEST_IMAGE): $(UEFI_LOADER) $(X86_USER_TEST_KERNEL) $(ARCH_CONFIG)
+$(X86_IGC_TEST_IMAGE): $(UEFI_LOADER) $(X86_IGC_TEST_KERNEL) $(ARCH_CONFIG)
 $(UEFI_PROBE_IMAGE): $(UEFI_PROBE) $(ARCH_CONFIG)
 $(UEFI_IMAGE) $(X86_FAULT_IMAGE) $(X86_MEMORY_IMAGE) $(X86_TIMER_TEST_IMAGE) \
-    $(X86_SCHED_TEST_IMAGE) $(X86_USER_TEST_IMAGE) $(UEFI_PROBE_IMAGE):
+    $(X86_SCHED_TEST_IMAGE) $(X86_USER_TEST_IMAGE) $(X86_IGC_TEST_IMAGE) $(UEFI_PROBE_IMAGE):
 	@set -e; \
 	    image=$$(mktemp "$@.XXXXXX"); \
 	    trap 'rm -f -- "$$image"' EXIT; \
@@ -321,8 +332,9 @@ run-memory-test: $(X86_MEMORY_IMAGE)
 run-timer-test: $(X86_TIMER_TEST_IMAGE)
 run-sched-test: $(X86_SCHED_TEST_IMAGE)
 run-user-test: $(X86_USER_TEST_IMAGE)
+run-igc-test: $(X86_IGC_TEST_IMAGE)
 run-timer-test run-sched-test: X86_TIMING_FLAGS := -icount shift=3,sleep=off
-run run-fault-test run-memory-test run-timer-test run-sched-test run-user-test:
+run run-fault-test run-memory-test run-timer-test run-sched-test run-user-test run-igc-test:
 	@set -e; \
 	    vars=$$(mktemp "$(ARCH_BUILD_DIR)/ovmf-vars.XXXXXX"); \
 	    trap 'rm -f -- "$$vars"' EXIT; \
@@ -343,6 +355,7 @@ clean:
 	    $(X86_MEMORY_OBJECTS) $(X86_MEMORY_OBJECTS:.o=.d) $(X86_MEMORY_KERNEL) $(X86_MEMORY_IMAGE) \
 	    $(X86_TIMER_TEST_OBJECTS) $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_TIMER_TEST_KERNEL) $(X86_TIMER_TEST_IMAGE) \
 	    $(X86_SCHED_TEST_OBJECTS) $(X86_SCHED_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_KERNEL) $(X86_SCHED_TEST_IMAGE) \
+	    $(X86_IGC_TEST_OBJECTS) $(X86_IGC_TEST_OBJECTS:.o=.d) $(X86_IGC_TEST_KERNEL) $(X86_IGC_TEST_IMAGE) \
 	    $(X86_USER_TEST_OBJECTS) $(X86_USER_TEST_OBJECTS:.o=.d) $(X86_USER_TEST_KERNEL) $(X86_USER_TEST_IMAGE),"$(file)")
 	rm -rf -- "$(X86_ROOTDIR)" "$(X86_USER_TEST_ROOTDIR)"
 
@@ -352,4 +365,5 @@ clean:
     $(X86_USER_INIT_PROBE_OBJ:.o=.d) $(X86_USER_COMMAND_OBJS:.o=.d) $(X86_SHELL_OBJS:.o=.d) \
     $(X86_USER_TEST_OBJS:.o=.d) \
     $(X86_FAULT_OBJECTS:.o=.d) $(X86_MEMORY_OBJECTS:.o=.d) \
-    $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_OBJECTS:.o=.d) $(X86_USER_TEST_OBJECTS:.o=.d)
+    $(X86_TIMER_TEST_OBJECTS:.o=.d) $(X86_SCHED_TEST_OBJECTS:.o=.d) $(X86_USER_TEST_OBJECTS:.o=.d) \
+    $(X86_IGC_TEST_OBJECTS:.o=.d)

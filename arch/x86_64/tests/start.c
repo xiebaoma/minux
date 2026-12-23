@@ -20,6 +20,8 @@ void x86_run_sched_tests(void);
 void x86_run_timer_tests(void);
 #elif defined(CONFIG_X86_USER_TEST)
 void x86_run_user_tests(void);
+#elif defined(CONFIG_X86_IGC_TEST)
+void x86_run_igc_tests(void);
 #endif
 
 void selftest_before_memory(void)
@@ -61,6 +63,8 @@ __noreturn void run_selftests(void)
     x86_run_timer_tests();
 #elif defined(CONFIG_X86_USER_TEST)
     x86_run_user_tests();
+#elif defined(CONFIG_X86_IGC_TEST)
+    x86_run_igc_tests();
 #endif
 #endif
 #endif
