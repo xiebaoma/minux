@@ -103,6 +103,40 @@ make ARCH=x86_64 test X86_QEMU_MEMORY=5G
 - `make ARCH=x86_64 run-sched-test`：内核线程与抢占调度自测
 - `make ARCH=x86_64 run-user-test`：Ring 3 与用户态自测
 
+### I226-V 实机收发自测
+
+构建独立的实机测试镜像。
+
+```sh
+make ARCH=x86_64 igc-test
+```
+
+FAT32 镜像为 `build-x86_64/igc-test/boot-fat32.img`。沿用下文的 U 盘启动方式时，将 `build-x86_64/BOOTX64.EFI` 和 `build-x86_64/igc-test/minux.elf` 放到 U 盘的 `EFI/BOOT/BOOTX64.EFI` 和 `EFI/BOOT/MINUX.ELF`。使用支持直接 DMA 的固件配置，将 Mac 与启动日志选中的 I226-V 网口用网线直连。
+
+在 Mac 上打开 COM1 串口日志（115200，8N1），启用日志保存。在另一个终端进入仓库目录，使用接入网线的 Ethernet 接口启动测试脚本，然后从测试 U 盘启动工控机。例如，G31XC-N100 上次验收使用的 Mac 接口为 `en5`，首张 I226-V 的 MAC 为 `00:e0:b4:70:a2:59`。
+
+```sh
+sudo python3 -B tools/igc_test.py --interface en5 --target-mac 00:e0:b4:70:a2:59
+```
+
+脚本通过 macOS 系统 libpcap 收发原始以太网帧，并自动启动、停止 `tcpdump`。使用实验 EtherType `0x88b5`，可直接通过二层通信。 [IEEE 802 EtherType 注册表](https://www.iana.org/assignments/ieee-802-numbers)
+
+`--target-mac` 可省略，此时脚本通过 Minux 的广播帧发现网卡。默认 PCAP 保存到 `build-x86_64/test-logs/g31xc-n100/` 下带时间戳的文件，也可通过 `--pcap <文件名>` 指定新文件。
+
+一次启动依次执行以下检查。
+
+| 阶段 | 检查内容 |
+|---|---|
+| 初始化 | MAC 复位完成后校验 PCI Bus Master、MAC、收发环、中断屏蔽和链路 |
+| 单帧 | Minux 发送 42 字节并补零至 60 字节，Mac 回送 1514 字节帧，两端逐字节核对 |
+| 连续收发 | 每批 32 帧，双向各 512 帧，覆盖 60 至 1514 字节和多次环回绕 |
+| 队列满 | 每轮提交 63 帧并验证下一次提交返回 `-EAGAIN`，回收后重新提交。共 4 轮，每轮 Mac 核对 64 帧并发送 32 帧 |
+| 断链恢复 | 等待串口提示 `UNPLUG` 后拔掉网线。串口确认 `-ENETDOWN`、完成回收并显示 `RECONNECT` 后插回。两端重新握手并验证收发 |
+
+断链阶段保持 USB Ethernet 转接器本身连接，按串口提示操作。拔线超时为 60 秒，重新插线超时为 90 秒。若断链时存在尚未完成的 TX，串口日志会记录 `aborted` 和 `resets`。已完成的 TX 正常回收。
+
+串口出现 `Minux: x86 igc selftest passed` 且 Mac 出现 `Mac igc selftest passed` 表示本次测试通过。Mac 脚本还会核对保存的 PCAP 是否包含双向控制帧和数据帧。若失败，串口记录阶段、错误、控制寄存器、收发环游标以及描述符内容。保存串口日志和脚本产生的 PCAP 供实机验收。脚本通过非零退出码报告失败，PCAP 会保留。
+
 ## 在工控机上通过 U 盘启动
 
 Minux x86-64 可通过 FAT32 U 盘在支持 UEFI 的工控机（如 G31XC-N100）上实机启动，并通过板载 COM1 串口操作 shell。整个系统运行在内存中，不会改动本地硬盘。

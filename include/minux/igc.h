@@ -38,4 +38,9 @@ ssize_t igc_poll_rx(void *frame, size_t capacity);
  */
 int igc_get_stats(struct igc_stats *stats);
 
+/* Read back the active MAC, PCI and queue configuration against driver state. */
+bool igc_check_ready(void);
+/* Print register, software cursor, counter and raw descriptor diagnostics. */
+void igc_dump_state(void);
+
 #endif

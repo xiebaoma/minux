@@ -943,6 +943,8 @@ fail:
 
 	pci_set_command(dev->pci, command);
 	current = pci_read_config16(dev->pci, PCI_COMMAND);
+	/* Preserve the register and descriptor evidence before releasing the rings. */
+	igc_dump_state();
 
 	if ((!idle || (current & PCI_COMMAND_MASTER)) && (dev->tx.descriptors || dev->rx.descriptors)) {
 		pr_warn("igc: " PCI_BDF_FMT " retaining DMA memory (master stop unconfirmed)\n",
@@ -1310,4 +1312,156 @@ int igc_get_stats(struct igc_stats *stats)
 	}
 	arch_local_irq_restore(flags);
 	return err;
+}
+
+static bool igc_queue_matches(const struct igc_device *dev, const struct igc_ring *ring,
+			      unsigned int base)
+{
+	const volatile u8 *regs = dev->regs;
+	u64 address = igc_read32(regs, base + IGC_RING_BAL) |
+		      (u64)igc_read32(regs, base + IGC_RING_BAH) << 32;
+	u32 dctl = igc_read32(regs, base + IGC_RING_DCTL);
+
+	return ring->descriptors && ring->buffers && address == page_to_phys(ring->descriptors) &&
+	       igc_read32(regs, base + IGC_RING_LEN) == IGC_RING_BYTES &&
+	       igc_read32(regs, base + IGC_RING_HEAD) < IGC_RING_COUNT &&
+	       igc_read32(regs, base + IGC_RING_TAIL) == ring->next_to_use &&
+	       dctl != ~0U && (dctl & IGC_RING_ENABLE);
+}
+
+bool igc_check_ready(void)
+{
+	const struct igc_device *dev = &nic;
+	unsigned long flags = arch_local_irq_save();
+	bool ok = false;
+
+	if (dev->state != IGC_RUNNING)
+		goto out;
+	u16 command = pci_read_config16(dev->pci, PCI_COMMAND);
+	u16 required = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER | PCI_COMMAND_INTX_DISABLE;
+
+	if (command == (u16)~0U || (command & required) != required ||
+	    (dev->pci->msi_cap && (pci_read_config16(dev->pci, dev->pci->msi_cap + PCI_MSI_CONTROL) & PCI_MSI_ENABLE)) ||
+	    (dev->pci->msix_cap && (pci_read_config16(dev->pci, dev->pci->msix_cap + PCI_MSI_CONTROL) & PCI_MSIX_ENABLE)))
+		goto out;
+	const volatile u8 *regs = dev->regs;
+	u32 ctrl = igc_read32(regs, IGC_CTRL);
+	u32 eecd = igc_read32(regs, IGC_EECD);
+	u32 ctrl_ext = igc_read32(regs, IGC_CTRL_EXT);
+	u32 rctl = igc_read32(regs, IGC_RCTL);
+	u32 tctl = igc_read32(regs, IGC_TCTL);
+	u32 rx_required = IGC_RCTL_EN | IGC_RCTL_BAM | IGC_RCTL_SECRC;
+	u32 tx_required = IGC_TCTL_EN | IGC_TCTL_PSP;
+
+	if (igc_read32(regs, IGC_STATUS) == ~0U || ctrl == ~0U ||
+	    (ctrl & (IGC_CTRL_RST | IGC_CTRL_GIO_MASTER_DISABLE)) ||
+	    eecd == ~0U || !(eecd & IGC_EECD_AUTO_RD) ||
+	    ctrl_ext == ~0U || !(ctrl_ext & IGC_CTRL_EXT_DRV_LOAD) ||
+	    igc_read32(regs, IGC_IMS) || igc_read32(regs, IGC_EIMS) ||
+	    rctl == ~0U || (rctl & rx_required) != rx_required ||
+	    tctl == ~0U || (tctl & tx_required) != tx_required)
+		goto out;
+	u32 ral = igc_read32(regs, IGC_RAL0);
+	u32 rah = igc_read32(regs, IGC_RAH0);
+	u8 mac[6] = { (u8)ral, (u8)(ral >> 8), (u8)(ral >> 16), (u8)(ral >> 24), (u8)rah, (u8)(rah >> 8) };
+	u32 srrctl = igc_read32(regs, IGC_RX_QUEUE(0) + IGC_RING_SRRCTL);
+	u32 mask = IGC_SRRCTL_BSIZEPKT_MASK | IGC_SRRCTL_DESCTYPE_MASK |
+		   IGC_SRRCTL_TIMESTAMP | IGC_SRRCTL_DROP_EN;
+	u32 expected = IGC_SRRCTL_BSIZEPKT(IGC_BUFFER_SIZE) | IGC_SRRCTL_ADV_ONEBUF | IGC_SRRCTL_DROP_EN;
+
+	if (rah == ~0U || !(rah & IGC_RAH_AV) || memcmp(mac, dev->mac, sizeof(mac)) ||
+	    (srrctl & mask) != expected ||
+	    !igc_queue_matches(dev, &dev->rx, IGC_RX_QUEUE(0)) ||
+	    !igc_queue_matches(dev, &dev->tx, IGC_TX_QUEUE(0)))
+		goto out;
+	for (unsigned int i = 1; i < IGC_HW_QUEUES; i++) {
+		if ((igc_read32(regs, IGC_RX_QUEUE(i) + IGC_RING_DCTL) |
+		     igc_read32(regs, IGC_TX_QUEUE(i) + IGC_RING_DCTL)) & IGC_RING_ENABLE)
+			goto out;
+	}
+	ok = true;
+out:
+	arch_local_irq_restore(flags);
+	return ok;
+}
+
+static void igc_dump_ring(const volatile u8 *regs, const struct igc_ring *ring, bool rx)
+{
+	const char *name = rx ? "RX" : "TX";
+	unsigned int base = rx ? IGC_RX_QUEUE(0) : IGC_TX_QUEUE(0);
+
+	if (regs)
+		pr_warn("igc: %s0 base=%08x%08x len=%u head=%u tail=%u DCTL=%08x\n", name,
+			igc_read32(regs, base + IGC_RING_BAH), igc_read32(regs, base + IGC_RING_BAL),
+			igc_read32(regs, base + IGC_RING_LEN), igc_read32(regs, base + IGC_RING_HEAD),
+			igc_read32(regs, base + IGC_RING_TAIL), igc_read32(regs, base + IGC_RING_DCTL));
+	if (!ring->descriptors || !ring->buffers)
+		return;
+	pr_warn("igc: %s0 DMA desc=%016llx buffers=%016llx next_to_clean=%u next_to_use=%u\n", name,
+		page_to_phys(ring->descriptors), page_to_phys(ring->buffers), ring->next_to_clean, ring->next_to_use);
+	/* Dump the complete ring because a wraparound failure may involve any slot.
+	 * These are live, read-only observations, including overlaid writeback fields.
+	 */
+	if (rx) {
+		const volatile union igc_rx_desc *desc = page_address(ring->descriptors);
+
+		for (unsigned int i = 0; i < IGC_RING_COUNT; i++)
+			pr_warn("igc: RX[%02u] qword0=%016llx status_error=%08x length=%u vlan=%04x\n", i,
+				desc[i].read.packet_addr, le32_to_cpu(desc[i].wb.status_error),
+				le16_to_cpu(desc[i].wb.length), le16_to_cpu(desc[i].wb.vlan));
+	} else {
+		const volatile union igc_tx_desc *desc = page_address(ring->descriptors);
+
+		for (unsigned int i = 0; i < IGC_RING_COUNT; i++)
+			pr_warn("igc: TX[%02u] qword0=%016llx cmd/seed=%08x olinfo/status=%08x\n", i,
+				desc[i].read.buffer_addr, le32_to_cpu(desc[i].read.cmd_type_len),
+				le32_to_cpu(desc[i].wb.status));
+	}
+}
+
+void igc_dump_state(void)
+{
+	const struct igc_device *dev = &nic;
+	unsigned long flags = arch_local_irq_save();
+
+	if (!dev->pci) {
+		pr_warn("igc: no I226-V controller selected\n");
+		goto out;
+	}
+	u16 command = pci_read_config16(dev->pci, PCI_COMMAND);
+	const volatile u8 *regs = dev->regs;
+	const struct igc_stats *stats = &dev->stats;
+
+	pr_warn("igc: " PCI_BDF_FMT " state=%u PCI Command=%04x link=%u lost=%u RX fragment=%u\n",
+		PCI_BDF(dev->pci), dev->state, command, dev->link_up, dev->tx_link_lost, dev->rx_discarding);
+	if (dev->pci->msi_cap)
+		pr_warn("igc: PCI MSI capability=%02x control=%04x\n", dev->pci->msi_cap,
+			pci_read_config16(dev->pci, dev->pci->msi_cap + PCI_MSI_CONTROL));
+	if (dev->pci->msix_cap)
+		pr_warn("igc: PCI MSI-X capability=%02x control=%04x\n", dev->pci->msix_cap,
+			pci_read_config16(dev->pci, dev->pci->msix_cap + PCI_MSI_CONTROL));
+	pr_warn("igc: TX submitted=%llu completed=%llu full=%llu aborted=%llu RX received=%llu dropped=%llu recycled=%llu resets=%llu\n",
+		stats->tx_submitted, stats->tx_completed, stats->tx_full, stats->tx_aborted,
+		stats->rx_received, stats->rx_dropped, stats->rx_recycled, stats->resets);
+	if (command == (u16)~0U || !(command & PCI_COMMAND_MEMORY))
+		regs = NULL;
+	if (regs) {
+		pr_warn("igc: CTRL=%08x STATUS=%08x EECD=%08x CTRL_EXT=%08x RAL0=%08x RAH0=%08x\n",
+			igc_read32(regs, IGC_CTRL), igc_read32(regs, IGC_STATUS), igc_read32(regs, IGC_EECD),
+			igc_read32(regs, IGC_CTRL_EXT), igc_read32(regs, IGC_RAL0), igc_read32(regs, IGC_RAH0));
+		pr_warn("igc: IMS=%08x EIMS=%08x RCTL=%08x TCTL=%08x SRRCTL0=%08x RLPML=%08x MRQC=%08x\n",
+			igc_read32(regs, IGC_IMS), igc_read32(regs, IGC_EIMS), igc_read32(regs, IGC_RCTL),
+			igc_read32(regs, IGC_TCTL), igc_read32(regs, IGC_RX_QUEUE(0) + IGC_RING_SRRCTL),
+			igc_read32(regs, IGC_RLPML), igc_read32(regs, IGC_MRQC));
+		for (unsigned int i = 1; i < IGC_HW_QUEUES; i++)
+			pr_warn("igc: queue %u RXDCTL=%08x TXDCTL=%08x\n", i,
+				igc_read32(regs, IGC_RX_QUEUE(i) + IGC_RING_DCTL),
+				igc_read32(regs, IGC_TX_QUEUE(i) + IGC_RING_DCTL));
+	} else {
+		pr_warn("igc: BAR0 mapping unavailable\n");
+	}
+	igc_dump_ring(regs, &dev->rx, true);
+	igc_dump_ring(regs, &dev->tx, false);
+out:
+	arch_local_irq_restore(flags);
 }
