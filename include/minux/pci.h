@@ -12,6 +12,7 @@
 #define PCI_COMMAND_IO     (1U << 0)
 #define PCI_COMMAND_MEMORY (1U << 1)
 #define PCI_COMMAND_MASTER (1U << 2)
+#define PCI_COMMAND_INTX_DISABLE (1U << 10)
 
 #define PCI_BDF_FMT "%04x:%02x:%02x.%u"
 #define PCI_BDF(dev) (dev)->segment, (dev)->bus, (dev)->slot, (dev)->function
@@ -59,6 +60,8 @@ const struct pci_ecam *pci_get_ecam(unsigned int index);
 const struct pci_device *pci_get_device(unsigned int index);
 u16 pci_read_config16(const struct pci_device *dev, unsigned int offset);
 u32 pci_read_config32(const struct pci_device *dev, unsigned int offset);
+/* Write a 16-bit control register and verify its readback. */
+bool pci_write_config16(const struct pci_device *dev, unsigned int offset, u16 value);
 bool pci_set_command(const struct pci_device *dev, u16 command);
 /* Size one assigned memory BAR on a quiescent device and restore its configuration. */
 bool pci_probe_mem_bar_size(const struct pci_device *dev, unsigned int index, u64 *size);

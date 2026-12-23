@@ -234,6 +234,7 @@ void x86_platform_prepare_timer(void)
 void platform_init_irqs(void)
 {
     x86_platform_prepare_timer();
+    igc_init_boot(acpi_platform.direct_dma);
     x86_com1_enable_rx(&acpi_platform);
     x86_timer_start();
 }
