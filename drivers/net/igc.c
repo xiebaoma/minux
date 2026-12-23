@@ -1,10 +1,13 @@
 #include <minux/buddy.h>
+#include <minux/errno.h>
 #include <minux/igc.h>
 #include <minux/io.h>
 #include <minux/ioremap.h>
+#include <minux/irq.h>
 #include <minux/page.h>
 #include <minux/pci.h>
 #include <minux/printk.h>
+#include <minux/stddef.h>
 #include <minux/string.h>
 #include <minux/timer.h>
 
@@ -35,17 +38,28 @@
 #define IGC_EIAC          0x152c
 #define IGC_EIAM          0x1530
 #define IGC_EICR          0x1580
+#define IGC_RXPBS         0x2404
+#define IGC_TXPBS         0x3404
+#define IGC_RXCSUM        0x5000
+#define IGC_RLPML         0x5004
+#define IGC_RFCTL         0x5008
+#define IGC_MTA           0x5200
 #define IGC_RAL0          0x5400
 #define IGC_RAH0          0x5404
+#define IGC_MRQC          0x5818
 #define IGC_MANC          0x5820
 #define IGC_SWSM          0x5b50
 #define IGC_SW_FW_SYNC    0x5b5c
+#define IGC_UTA           0xa000
 
 #define IGC_CTRL_GIO_MASTER_DISABLE (1U << 2)
 #define IGC_CTRL_SLU      (1U << 6)
 #define IGC_CTRL_FRCSPD   (1U << 11)
 #define IGC_CTRL_FRCDPX   (1U << 12)
 #define IGC_CTRL_RST      (1U << 26)
+#define IGC_CTRL_RFCE     (1U << 27)
+#define IGC_CTRL_TFCE     (1U << 28)
+#define IGC_CTRL_VME      (1U << 30)
 #define IGC_CTRL_PHY_RST  (1U << 31)
 #define IGC_CTRL_EXT_DRV_LOAD (1U << 28)
 #define IGC_EECD_AUTO_RD  (1U << 9)
@@ -58,8 +72,15 @@
 #define IGC_STATUS_SPEED_2500 (1U << 22)
 
 #define IGC_RCTL_EN       (1U << 1)
+#define IGC_RCTL_BAM      (1U << 15)
+#define IGC_RCTL_DPF      (1U << 22)
+#define IGC_RCTL_SECRC    (1U << 26)
+#define IGC_RFCTL_IPV6_EX_DIS (1U << 16)
 #define IGC_TCTL_EN       (1U << 1)
 #define IGC_TCTL_PSP      (1U << 3)
+#define IGC_TCTL_CT       (15U << 4)
+#define IGC_TCTL_COLD     (63U << 12)
+#define IGC_TCTL_RTLC     (1U << 24)
 #define IGC_PHY_RST_COMP  (1U << 8)
 #define IGC_MANC_BLOCK_PHY_RST (1U << 18)
 #define IGC_SWSM_SMBI     (1U << 0)
@@ -86,12 +107,39 @@
 #define IGC_RING_BAL      0x00
 #define IGC_RING_BAH      0x04
 #define IGC_RING_LEN      0x08
+#define IGC_RING_SRRCTL   0x0c
 #define IGC_RING_HEAD     0x10
 #define IGC_RING_TAIL     0x18
 #define IGC_RING_DCTL     0x28
 #define IGC_RING_ENABLE   (1U << 25)
+#define IGC_DCTL_PTHRESH(n) (n)
+#define IGC_DCTL_HTHRESH(n) ((n) << 8)
+#define IGC_DCTL_WTHRESH(n) ((n) << 16)
 
-#define IGC_RING_COUNT    64U
+#define IGC_SRRCTL_BSIZEPKT(n) ((n) / 1024)
+#define IGC_SRRCTL_BSIZEHDR(n) (((n) / 64) << 8)
+#define IGC_SRRCTL_BSIZEPKT_MASK 0x7fU
+#define IGC_SRRCTL_DESCTYPE_MASK (7U << 25)
+#define IGC_SRRCTL_ADV_ONEBUF (1U << 25)
+#define IGC_SRRCTL_TIMESTAMP (1U << 30)
+#define IGC_SRRCTL_DROP_EN (1U << 31)
+
+#define IGC_TXD_DATA       (3U << 20)
+#define IGC_TXD_EOP        (1U << 24)
+#define IGC_TXD_IFCS       (1U << 25)
+#define IGC_TXD_RS         (1U << 27)
+#define IGC_TXD_DEXT       (1U << 29)
+#define IGC_TXD_PAYLEN_SHIFT 14
+#define IGC_TXD_DD         (1U << 0)
+
+#define IGC_RXD_DD         (1U << 0)
+#define IGC_RXD_EOP        (1U << 1)
+#define IGC_RXD_TSIP       (1U << 15)
+#define IGC_RXD_RXE        (1U << 31)
+
+#define IGC_ETH_HEADER_LEN 14U
+#define IGC_MIN_FRAME_LEN  60U
+#define IGC_FCS_LEN        4U
 #define IGC_DESC_SIZE     16U
 #define IGC_RING_BYTES    (IGC_RING_COUNT * IGC_DESC_SIZE)
 #define IGC_BUFFER_SIZE   2048U
@@ -103,16 +151,54 @@
 #define IGC_HW_TIMEOUT    (100 * NS_PER_MS)
 #define IGC_MASTER_TIMEOUT (2 * NSEC_PER_SEC)
 #define IGC_LINK_TIMEOUT  (3 * NSEC_PER_SEC)
+#define IGC_TX_TIMEOUT    (2 * NSEC_PER_SEC)
 #define IGC_MAX_POLLS     10000000U
 
+/* Advanced descriptors, with their device-written completion layout. */
+union igc_tx_desc {
+	struct {
+		u64 buffer_addr;
+		u32 cmd_type_len, olinfo_status;
+	} read;
+	struct {
+		u64 reserved;
+		u32 nxtseq_seed, status;
+	} wb;
+};
+
+union igc_rx_desc {
+	struct {
+		u64 packet_addr, header_addr;
+	} read;
+	struct {
+		u32 packet_info, rss;
+		u32 status_error;
+		u16 length, vlan;
+	} wb;
+};
+
+_Static_assert(sizeof(union igc_tx_desc) == IGC_DESC_SIZE &&
+	       offsetof(union igc_tx_desc, wb.status) == 12, "igc TX descriptor layout");
+_Static_assert(sizeof(union igc_rx_desc) == IGC_DESC_SIZE &&
+	       offsetof(union igc_rx_desc, wb.status_error) == 8 &&
+	       offsetof(union igc_rx_desc, wb.length) == 12, "igc RX descriptor layout");
 _Static_assert(IGC_RING_BYTES <= PAGE_SIZE && IGC_RING_BYTES % 128 == 0,
 	       "igc descriptor ring size");
 _Static_assert(IGC_BUFFER_BYTES == PAGE_SIZE << IGC_BUFFER_ORDER,
 	       "igc DMA buffer block size");
+_Static_assert(IGC_MAX_FRAME_LEN <= IGC_BUFFER_SIZE, "igc frame buffer size");
 
 struct igc_ring {
 	struct page *descriptors;
 	struct page *buffers;
+	unsigned int next_to_clean, next_to_use;
+};
+
+enum igc_state {
+	IGC_UNINITIALIZED,
+	IGC_RUNNING,
+	IGC_RECOVERING,
+	IGC_FAILED,
 };
 
 struct igc_device {
@@ -121,6 +207,10 @@ struct igc_device {
 	volatile u8 *regs;
 	u8 mac[6];
 	struct igc_ring rx, tx;
+	enum igc_state state;
+	bool link_up, tx_link_lost, rx_discarding;
+	u64 tx_progress_ns;
+	struct igc_stats stats;
 };
 
 static struct igc_device nic;
@@ -343,6 +433,18 @@ static bool igc_reset(struct igc_device *dev)
 
 	if (!igc_mask_interrupts(dev) || !igc_disable_master(dev))
 		return false;
+	/* A runtime reset may have live queues. Keep PCI bus mastering disabled
+	 * until the rings have been rebuilt, even if MAC reset clears the GIO bit.
+	 */
+	u16 command = pci_read_config16(dev->pci, PCI_COMMAND);
+
+	if (command == (u16)~0U || !(command & PCI_COMMAND_MEMORY) ||
+	    ((command & PCI_COMMAND_MASTER) &&
+	     !pci_set_command(dev->pci, command & ~PCI_COMMAND_MASTER))) {
+		pr_warn("igc: " PCI_BDF_FMT " cannot disable PCI bus mastering for reset\n",
+			PCI_BDF(dev->pci));
+		return false;
+	}
 	igc_write32(regs, IGC_RCTL, 0);
 	igc_write32(regs, IGC_TCTL, IGC_TCTL_PSP);
 	(void)igc_read32(regs, IGC_STATUS);
@@ -541,20 +643,28 @@ static bool igc_restart_autoneg(struct igc_device *dev)
 	return true;
 }
 
-static bool igc_setup_link(struct igc_device *dev)
+static bool igc_set_mac_autoneg(struct igc_device *dev)
 {
 	u32 ctrl = igc_read32(dev->regs, IGC_CTRL);
+
+	if (ctrl == ~0U)
+		return false;
+	ctrl |= IGC_CTRL_SLU;
+	ctrl &= ~(IGC_CTRL_FRCSPD | IGC_CTRL_FRCDPX);
+	igc_write32(dev->regs, IGC_CTRL, ctrl);
+	return true;
+}
+
+static bool igc_setup_link(struct igc_device *dev)
+{
 	u32 manc = igc_read32(dev->regs, IGC_MANC);
 
-	if (ctrl == ~0U || manc == ~0U)
+	if (manc == ~0U)
 		return false;
 	if (manc & IGC_MANC_BLOCK_PHY_RST) {
 		pr_info("igc: " PCI_BDF_FMT " PHY reset controlled by firmware\n", PCI_BDF(dev->pci));
 	} else {
-		ctrl |= IGC_CTRL_SLU;
-		ctrl &= ~(IGC_CTRL_FRCSPD | IGC_CTRL_FRCDPX);
-		igc_write32(dev->regs, IGC_CTRL, ctrl);
-		if (!igc_acquire_phy(dev))
+		if (!igc_set_mac_autoneg(dev) || !igc_acquire_phy(dev))
 			return false;
 		bool ok = igc_reset_phy(dev) && igc_restart_autoneg(dev);
 		bool released = igc_release_phy(dev);
@@ -620,6 +730,139 @@ static bool igc_program_ring(struct igc_device *dev, const struct igc_ring *ring
 	return true;
 }
 
+static void igc_post_rx_desc(struct igc_device *dev, unsigned int slot)
+{
+	volatile union igc_rx_desc *desc = page_address(dev->rx.descriptors);
+	u64 address = page_to_phys(dev->rx.buffers) + (u64)slot * IGC_BUFFER_SIZE;
+
+	/* Writeback overlays both address fields. Restore the packet address
+	 * and clear the entire second qword (including DD) for each reuse.
+	 */
+	desc[slot].read.packet_addr = cpu_to_le64(address);
+	desc[slot].read.header_addr = 0;
+}
+
+/* The engines and PCI bus mastering must be disabled before rebuilding rings. */
+static bool igc_prepare_queues(struct igc_device *dev)
+{
+	volatile u8 *regs = dev->regs;
+	u32 ctrl = igc_read32(regs, IGC_CTRL);
+
+	if (ctrl == ~0U)
+		return false;
+	/* Standard packet buffers from the I225/I226 initialization sequence.
+	 * RX has 34 KiB plus 2 KiB for management; TX queue 0 has 20 KiB
+	 * plus 4 KiB for management.
+	 */
+	igc_write32(regs, IGC_RXPBS, 34U | (2U << 6));
+	igc_write32(regs, IGC_TXPBS, 20U | (4U << 24));
+	igc_write32(regs, IGC_CTRL, ctrl & ~(IGC_CTRL_VME | IGC_CTRL_RFCE | IGC_CTRL_TFCE));
+	igc_write32(regs, IGC_MRQC, 0); /* Default receive queue 0, RSS off. */
+	igc_write32(regs, IGC_RXCSUM, 0);
+	igc_write32(regs, IGC_RFCTL, IGC_RFCTL_IPV6_EX_DIS);
+	igc_write32(regs, IGC_RLPML, IGC_MAX_FRAME_LEN + IGC_FCS_LEN);
+
+	/* RAR0 is the station address. Clear additional host address filters. */
+	for (unsigned int i = 1; i < 16; i++) {
+		igc_write32(regs, IGC_RAH0 + i * 8, 0);
+		igc_write32(regs, IGC_RAL0 + i * 8, 0);
+	}
+	for (unsigned int i = 0; i < 128; i++) {
+		igc_write32(regs, IGC_MTA + i * 4, 0);
+		igc_write32(regs, IGC_UTA + i * 4, 0);
+	}
+
+	memset(page_address(dev->tx.descriptors), 0, IGC_RING_BYTES);
+	for (unsigned int i = 0; i < IGC_RING_COUNT; i++)
+		igc_post_rx_desc(dev, i);
+	dev->tx.next_to_clean = dev->tx.next_to_use = 0;
+	dev->rx.next_to_clean = 0;
+	/* RDT is exclusive. All slots are prepared; the initial tail leaves
+	 * one descriptor in reserve to distinguish an empty hardware queue.
+	 */
+	dev->rx.next_to_use = IGC_RING_COUNT - 1;
+	dev->rx_discarding = false;
+	dev->tx_link_lost = false;
+	dev->tx_progress_ns = 0;
+
+	if (!igc_program_ring(dev, &dev->rx, IGC_RX_QUEUE(0), "RX") ||
+	    !igc_program_ring(dev, &dev->tx, IGC_TX_QUEUE(0), "TX"))
+		return false;
+
+	u32 srrctl = IGC_SRRCTL_BSIZEPKT(IGC_BUFFER_SIZE) | IGC_SRRCTL_BSIZEHDR(256U) |
+		     IGC_SRRCTL_ADV_ONEBUF | IGC_SRRCTL_DROP_EN;
+
+	igc_write32(regs, IGC_RX_QUEUE(0) + IGC_RING_SRRCTL, srrctl);
+	u32 actual = igc_read32(regs, IGC_RX_QUEUE(0) + IGC_RING_SRRCTL);
+	u32 mask = IGC_SRRCTL_BSIZEPKT_MASK | IGC_SRRCTL_DESCTYPE_MASK |
+		   IGC_SRRCTL_TIMESTAMP | IGC_SRRCTL_DROP_EN;
+
+	if ((actual & mask) != (srrctl & mask)) {
+		pr_warn("igc: " PCI_BDF_FMT " SRRCTL readback failed (%08x expected %08x)\n",
+			PCI_BDF(dev->pci), actual, srrctl);
+		return false;
+	}
+	return true;
+}
+
+static bool igc_enable_master(struct igc_device *dev, u16 command, u32 ctrl_ext)
+{
+	u32 ctrl = igc_read32(dev->regs, IGC_CTRL);
+
+	if (ctrl == ~0U || ctrl_ext == ~0U || pci_read_config16(dev->pci, PCI_COMMAND) != command) {
+		pr_warn("igc: " PCI_BDF_FMT " unexpected state before bus mastering\n", PCI_BDF(dev->pci));
+		return false;
+	}
+	igc_write32(dev->regs, IGC_CTRL_EXT, ctrl_ext | IGC_CTRL_EXT_DRV_LOAD);
+	igc_write32(dev->regs, IGC_CTRL, ctrl & ~IGC_CTRL_GIO_MASTER_DISABLE);
+	if (!igc_wait32(dev, IGC_CTRL, IGC_CTRL_GIO_MASTER_DISABLE, 0,
+			IGC_HW_TIMEOUT, "PCIe master enable"))
+		return false;
+	/* Complete descriptor and buffer stores before allowing DMA. */
+	io_barrier();
+	if (!pci_set_command(dev->pci, command | PCI_COMMAND_MASTER)) {
+		pr_warn("igc: " PCI_BDF_FMT " cannot enable PCI bus mastering\n", PCI_BDF(dev->pci));
+		return false;
+	}
+	return true;
+}
+
+static bool igc_start_queues(struct igc_device *dev)
+{
+	volatile u8 *regs = dev->regs;
+	unsigned int rx_base = IGC_RX_QUEUE(0), tx_base = IGC_TX_QUEUE(0);
+
+	igc_write32(regs, IGC_TCTL, IGC_TCTL_EN | IGC_TCTL_PSP | IGC_TCTL_CT |
+		    IGC_TCTL_COLD | IGC_TCTL_RTLC);
+	igc_write32(regs, IGC_RCTL, IGC_RCTL_EN | IGC_RCTL_BAM | IGC_RCTL_DPF | IGC_RCTL_SECRC);
+	/* Single-packet polling: TX requests status on every descriptor
+	 * with WTHRESH=0, and RX has a one-descriptor writeback threshold.
+	 */
+	igc_write32(regs, tx_base + IGC_RING_DCTL,
+		    IGC_RING_ENABLE | IGC_DCTL_PTHRESH(8U) | IGC_DCTL_HTHRESH(1U));
+	igc_write32(regs, rx_base + IGC_RING_DCTL,
+		    IGC_RING_ENABLE | IGC_DCTL_PTHRESH(8U) | IGC_DCTL_HTHRESH(1U) |
+		    IGC_DCTL_WTHRESH(1U));
+	if (!igc_wait32(dev, IGC_TCTL, IGC_TCTL_EN, IGC_TCTL_EN, IGC_HW_TIMEOUT, "TX enable") ||
+	    !igc_wait32(dev, IGC_RCTL, IGC_RCTL_EN, IGC_RCTL_EN, IGC_HW_TIMEOUT, "RX enable") ||
+	    !igc_wait32(dev, tx_base + IGC_RING_DCTL, IGC_RING_ENABLE, IGC_RING_ENABLE,
+			IGC_HW_TIMEOUT, "TX queue enable") ||
+	    !igc_wait32(dev, rx_base + IGC_RING_DCTL, IGC_RING_ENABLE, IGC_RING_ENABLE,
+			IGC_HW_TIMEOUT, "RX queue enable"))
+		return false;
+	io_barrier();
+	igc_write32(regs, rx_base + IGC_RING_TAIL, dev->rx.next_to_use);
+	if (igc_read32(regs, rx_base + IGC_RING_TAIL) != dev->rx.next_to_use) {
+		pr_warn("igc: " PCI_BDF_FMT " RX tail readback failed\n", PCI_BDF(dev->pci));
+		return false;
+	}
+	pr_info("igc: " PCI_BDF_FMT " polling queues ready PCI Command=%04x RXDCTL0=%08x TXDCTL0=%08x RDT=%u\n",
+		PCI_BDF(dev->pci), pci_read_config16(dev->pci, PCI_COMMAND),
+		igc_read32(regs, rx_base + IGC_RING_DCTL), igc_read32(regs, tx_base + IGC_RING_DCTL),
+		dev->rx.next_to_use);
+	return true;
+}
+
 void igc_init_boot(bool direct_dma)
 {
 	struct igc_device *dev = &nic;
@@ -629,6 +872,7 @@ void igc_init_boot(bool direct_dma)
 	if (!direct_dma) {
 		pr_warn("igc: " PCI_BDF_FMT " direct DMA unavailable (remapping enabled or unverified)\n",
 			PCI_BDF(dev->pci));
+		dev->state = IGC_FAILED;
 		return;
 	}
 	u16 command = pci_read_config16(dev->pci, PCI_COMMAND);
@@ -636,11 +880,13 @@ void igc_init_boot(bool direct_dma)
 	if (command == (u16)~0U || (command & PCI_COMMAND_MASTER) ||
 	    !(command & PCI_COMMAND_MEMORY)) {
 		pr_warn("igc: " PCI_BDF_FMT " unexpected PCI Command=%04x\n", PCI_BDF(dev->pci), command);
+		dev->state = IGC_FAILED;
 		return;
 	}
 	dev->regs = ioremap(dev->pci->bars[0].address, dev->bar_size);
 	if (!dev->regs) {
 		pr_warn("igc: " PCI_BDF_FMT " cannot retain BAR0 mapping\n", PCI_BDF(dev->pci));
+		dev->state = IGC_FAILED;
 		return;
 	}
 	pr_info("igc: " PCI_BDF_FMT " initializing controller for polling DMA\n", PCI_BDF(dev->pci));
@@ -668,38 +914,26 @@ void igc_init_boot(bool direct_dma)
 		pr_warn("igc: " PCI_BDF_FMT " cannot allocate DMA rings and buffers\n", PCI_BDF(dev->pci));
 		goto fail;
 	}
-	if (!igc_program_ring(dev, &dev->rx, IGC_RX_QUEUE(0), "RX") ||
-	    !igc_program_ring(dev, &dev->tx, IGC_TX_QUEUE(0), "TX"))
+	if (!igc_prepare_queues(dev))
 		goto fail;
-
-	u32 ctrl = igc_read32(dev->regs, IGC_CTRL);
 
 	ctrl_ext = igc_read32(dev->regs, IGC_CTRL_EXT);
-	if (ctrl == ~0U || ctrl_ext == ~0U || pci_read_config16(dev->pci, PCI_COMMAND) != command) {
-		pr_warn("igc: " PCI_BDF_FMT " unexpected state before bus mastering\n", PCI_BDF(dev->pci));
+	if (ctrl_ext == ~0U)
 		goto fail;
-	}
-	igc_write32(dev->regs, IGC_CTRL_EXT, ctrl_ext | IGC_CTRL_EXT_DRV_LOAD);
 	driver_loaded = true;
-	igc_write32(dev->regs, IGC_CTRL, ctrl & ~IGC_CTRL_GIO_MASTER_DISABLE);
-	if (!igc_wait32(dev, IGC_CTRL, IGC_CTRL_GIO_MASTER_DISABLE, 0,
-			IGC_HW_TIMEOUT, "PCIe master enable"))
-		goto fail;
-	/* Publish the zeroed DMA area before allowing bus-master transactions. */
-	io_barrier();
 	master_attempted = true;
-	if (!pci_set_command(dev->pci, command | PCI_COMMAND_MASTER)) {
-		pr_warn("igc: " PCI_BDF_FMT " cannot enable PCI bus mastering\n", PCI_BDF(dev->pci));
+	if (!igc_enable_master(dev, command, ctrl_ext) || !igc_start_queues(dev))
 		goto fail;
-	}
-	pr_info("igc: " PCI_BDF_FMT " DMA ready command=%04x CTRL=%08x STATUS=%08x RXDCTL0=%08x TXDCTL0=%08x\n",
-		PCI_BDF(dev->pci), pci_read_config16(dev->pci, PCI_COMMAND),
-		igc_read32(dev->regs, IGC_CTRL), igc_read32(dev->regs, IGC_STATUS),
-		igc_read32(dev->regs, IGC_RX_QUEUE(0) + IGC_RING_DCTL),
-		igc_read32(dev->regs, IGC_TX_QUEUE(0) + IGC_RING_DCTL));
+	u32 status = igc_read32(dev->regs, IGC_STATUS);
+
+	if (status == ~0U)
+		goto fail;
+	dev->link_up = (status & IGC_STATUS_LU) != 0;
+	dev->state = IGC_RUNNING;
 	return;
 
 fail:
+	dev->state = IGC_FAILED;
 	pr_warn("igc: " PCI_BDF_FMT " controller initialization failed\n", PCI_BDF(dev->pci));
 	/* Once master enable was attempted, retain DMA memory unless the device
 	 * has stopped issuing requests and PCI Command is confirmed disabled.
@@ -715,10 +949,365 @@ fail:
 			PCI_BDF(dev->pci));
 		return;
 	}
+	if (master_attempted)
+		igc_disable_queues(dev);
 	if (driver_loaded)
 		igc_write32(dev->regs, IGC_CTRL_EXT, ctrl_ext);
 	igc_free_ring(&dev->tx);
 	igc_free_ring(&dev->rx);
 	iounmap(dev->regs);
 	dev->regs = NULL;
+}
+
+static unsigned int igc_next_slot(unsigned int slot)
+{
+	return (slot + 1) % IGC_RING_COUNT;
+}
+
+static unsigned int igc_tx_pending(const struct igc_device *dev)
+{
+	return (dev->tx.next_to_use + IGC_RING_COUNT - dev->tx.next_to_clean) % IGC_RING_COUNT;
+}
+
+static int igc_state_error(const struct igc_device *dev)
+{
+	switch (dev->state) {
+	case IGC_RUNNING:
+		return 0;
+	case IGC_RECOVERING:
+		return -EAGAIN;
+	case IGC_FAILED:
+		return -EIO;
+	case IGC_UNINITIALIZED:
+		return -ENODEV;
+	}
+	return -EIO;
+}
+
+/* All paths stop using the rings on failure. Keep their pages pinned,
+ * since device-side DMA completion may no longer be observable.
+ */
+static void igc_runtime_failure(struct igc_device *dev, const char *reason)
+{
+	if (dev->state == IGC_RUNNING)
+		dev->stats.tx_aborted += igc_tx_pending(dev);
+	dev->state = IGC_FAILED;
+	dev->link_up = false;
+
+	u16 command = pci_read_config16(dev->pci, PCI_COMMAND);
+
+	if (command != (u16)~0U && (command & PCI_COMMAND_MASTER))
+		pci_set_command(dev->pci, command & ~PCI_COMMAND_MASTER);
+	pr_warn("igc: " PCI_BDF_FMT " %s, DMA memory retained (command=%04x)\n",
+		PCI_BDF(dev->pci), reason, pci_read_config16(dev->pci, PCI_COMMAND));
+}
+
+/* The caller serializes access with the other ring operations. */
+static int igc_update_link(struct igc_device *dev)
+{
+	u32 status = igc_read32(dev->regs, IGC_STATUS);
+
+	if (status == ~0U) {
+		igc_runtime_failure(dev, "STATUS inaccessible");
+		return -EIO;
+	}
+	bool up = (status & IGC_STATUS_LU) != 0;
+
+	if (!up && igc_tx_pending(dev))
+		dev->tx_link_lost = true;
+	if (up != dev->link_up) {
+		if (up)
+			pr_info("igc: " PCI_BDF_FMT " link=up speed=%uMb/s duplex=%s\n",
+				PCI_BDF(dev->pci), link_speed(status), status & IGC_STATUS_FD ? "full" : "half");
+		else
+			pr_info("igc: " PCI_BDF_FMT " link=down\n", PCI_BDF(dev->pci));
+		dev->link_up = up;
+	}
+	return up;
+}
+
+int igc_get_mac(u8 mac[6])
+{
+	if (!mac)
+		return -EINVAL;
+	unsigned long flags = arch_local_irq_save();
+	int err = igc_state_error(&nic);
+
+	if (!err)
+		memcpy(mac, nic.mac, sizeof(nic.mac));
+	arch_local_irq_restore(flags);
+	return err;
+}
+
+int igc_link_status(void)
+{
+	unsigned long flags = arch_local_irq_save();
+	int ret = igc_state_error(&nic);
+
+	if (!ret)
+		ret = igc_update_link(&nic);
+	arch_local_irq_restore(flags);
+	return ret;
+}
+
+/* Caller owns the TX ring until the tail doorbell publishes the descriptor. */
+static int igc_submit_frame(struct igc_device *dev, const void *frame, size_t len)
+{
+	unsigned int slot = dev->tx.next_to_use;
+	unsigned int next = igc_next_slot(slot);
+
+	if (next == dev->tx.next_to_clean) {
+		dev->stats.tx_full++;
+		return -EAGAIN;
+	}
+	u8 *buffer = (u8 *)page_address(dev->tx.buffers) + (size_t)slot * IGC_BUFFER_SIZE;
+
+	memcpy(buffer, frame, len);
+	if (len < IGC_MIN_FRAME_LEN) {
+		memset(buffer + len, 0, IGC_MIN_FRAME_LEN - len);
+		len = IGC_MIN_FRAME_LEN;
+	}
+	volatile union igc_tx_desc *desc = page_address(dev->tx.descriptors);
+	u64 address = page_to_phys(dev->tx.buffers) + (u64)slot * IGC_BUFFER_SIZE;
+	u32 command = IGC_TXD_DATA | IGC_TXD_DEXT | IGC_TXD_EOP | IGC_TXD_IFCS | IGC_TXD_RS;
+
+	desc[slot].read.buffer_addr = cpu_to_le64(address);
+	desc[slot].read.cmd_type_len = cpu_to_le32(command | (u32)len);
+	desc[slot].read.olinfo_status = cpu_to_le32((u32)len << IGC_TXD_PAYLEN_SHIFT);
+	if (slot == dev->tx.next_to_clean)
+		dev->tx_progress_ns = monotonic_time_ns();
+	dev->tx.next_to_use = next;
+	dev->stats.tx_submitted++;
+	io_barrier();
+	igc_write32(dev->regs, IGC_TX_QUEUE(0) + IGC_RING_TAIL, next);
+	return 0;
+}
+
+int igc_tx_submit(const void *frame, size_t len)
+{
+	if (!frame)
+		return -EINVAL;
+	if (len < IGC_ETH_HEADER_LEN || len > IGC_MAX_FRAME_LEN)
+		return -EMSGSIZE;
+	unsigned long flags = arch_local_irq_save();
+	int err = igc_state_error(&nic);
+
+	if (!err) {
+		int link = igc_update_link(&nic);
+
+		if (link < 0)
+			err = link;
+		else if (!link)
+			err = -ENETDOWN;
+		else if (nic.tx_link_lost)
+			err = -EAGAIN;
+		else
+			err = igc_submit_frame(&nic, frame, len);
+	}
+	arch_local_irq_restore(flags);
+	return err;
+}
+
+static int igc_reclaim_tx(struct igc_device *dev)
+{
+	volatile union igc_tx_desc *desc = page_address(dev->tx.descriptors);
+	int completed = 0;
+
+	while (dev->tx.next_to_clean != dev->tx.next_to_use) {
+		unsigned int slot = dev->tx.next_to_clean;
+
+		if (!(le32_to_cpu(desc[slot].wb.status) & IGC_TXD_DD))
+			break;
+		/* The device has finished accessing this descriptor and buffer. */
+		io_barrier();
+		desc[slot].wb.status = 0;
+		dev->tx.next_to_clean = igc_next_slot(slot);
+		completed++;
+	}
+	if (completed) {
+		dev->stats.tx_completed += completed;
+		dev->tx_progress_ns = monotonic_time_ns();
+	}
+	if (!igc_tx_pending(dev))
+		dev->tx_link_lost = false;
+	return completed;
+}
+
+/* Called after stopping DMA when recovery is about to replace the RX ring. */
+static void igc_discard_rx(struct igc_device *dev)
+{
+	volatile union igc_rx_desc *desc = page_address(dev->rx.descriptors);
+	unsigned int slot = dev->rx.next_to_clean;
+	bool partial = dev->rx_discarding;
+
+	while (slot != dev->rx.next_to_use) {
+		u32 status = le32_to_cpu(desc[slot].wb.status_error);
+
+		if (!(status & IGC_RXD_DD))
+			break;
+		if (status & IGC_RXD_EOP)
+			dev->stats.rx_dropped++;
+		partial = !(status & IGC_RXD_EOP);
+		slot = igc_next_slot(slot);
+	}
+	if (partial)
+		dev->stats.rx_dropped++;
+}
+
+/* A link loss can leave TX descriptors with no future DD. Drain DMA,
+ * reset the MAC and rebuild the existing rings. The PHY can continue
+ * auto-negotiating independently while a cable is disconnected.
+ */
+static bool igc_recover_queues(struct igc_device *dev)
+{
+	u16 command = pci_read_config16(dev->pci, PCI_COMMAND);
+
+	if (command == (u16)~0U || !(command & PCI_COMMAND_MEMORY))
+		return false;
+	command &= ~PCI_COMMAND_MASTER;
+	command |= PCI_COMMAND_INTX_DISABLE;
+	if (!igc_reset(dev) || !igc_disable_pci_interrupts(dev->pci, command))
+		return false;
+
+	igc_discard_rx(dev);
+	u32 manc = igc_read32(dev->regs, IGC_MANC);
+
+	if (manc == ~0U || (!(manc & IGC_MANC_BLOCK_PHY_RST) && !igc_set_mac_autoneg(dev)))
+		return false;
+	if (!igc_restore_mac(dev) || !igc_disable_queues(dev) ||
+	    !igc_mask_interrupts(dev) || !igc_prepare_queues(dev))
+		return false;
+	return igc_enable_master(dev, command, igc_read32(dev->regs, IGC_CTRL_EXT)) &&
+	       igc_start_queues(dev);
+}
+
+int igc_poll_tx(void)
+{
+	struct igc_device *dev = &nic;
+	unsigned long flags = arch_local_irq_save();
+	int ret = igc_state_error(dev);
+
+	if (ret)
+		goto out;
+	ret = igc_update_link(dev);
+	if (ret < 0)
+		goto out;
+	ret = igc_reclaim_tx(dev);
+	unsigned int pending = igc_tx_pending(dev);
+
+	if (!pending || (!dev->tx_link_lost &&
+	    monotonic_time_ns() - dev->tx_progress_ns < IGC_TX_TIMEOUT))
+		goto out;
+
+	/* Block other callers during the bounded hardware waits. Keep local
+	 * interrupts in their original state while resetting the controller.
+	 */
+	const char *reason = dev->tx_link_lost ? "link lost" : "TX completion timeout";
+
+	dev->state = IGC_RECOVERING;
+	dev->stats.tx_aborted += pending;
+	arch_local_irq_restore(flags);
+	pr_warn("igc: " PCI_BDF_FMT " %s, resetting queues (%u TX pending TDH=%u TDT=%u)\n",
+		PCI_BDF(dev->pci), reason, pending,
+		igc_read32(dev->regs, IGC_TX_QUEUE(0) + IGC_RING_HEAD),
+		igc_read32(dev->regs, IGC_TX_QUEUE(0) + IGC_RING_TAIL));
+	bool ok = igc_recover_queues(dev);
+
+	flags = arch_local_irq_save();
+	if (ok) {
+		dev->stats.resets++;
+		dev->state = IGC_RUNNING;
+		if (igc_update_link(dev) < 0)
+			ret = -EIO;
+	} else {
+		igc_runtime_failure(dev, "queue recovery failed");
+		ret = -EIO;
+	}
+out:
+	arch_local_irq_restore(flags);
+	return ret;
+}
+
+static ssize_t igc_receive_frame(struct igc_device *dev, void *frame, size_t capacity)
+{
+	volatile union igc_rx_desc *desc = page_address(dev->rx.descriptors);
+	unsigned int recycled = 0;
+	ssize_t ret = 0;
+
+	/* At most count-1 descriptors were published at the start of this poll. */
+	for (unsigned int i = 0; i < IGC_RING_COUNT - 1; i++) {
+		unsigned int slot = dev->rx.next_to_clean;
+		u32 status = le32_to_cpu(desc[slot].wb.status_error);
+
+		if (!(status & IGC_RXD_DD))
+			break;
+		io_barrier();
+		u16 len = le16_to_cpu(desc[slot].wb.length);
+		bool eop = (status & IGC_RXD_EOP) != 0;
+
+		/* A standard frame fits in one descriptor. Discard all fragments
+		 * of a packet that unexpectedly spans multiple buffers.
+		 */
+		if (eop) {
+			if (dev->rx_discarding || (status & (IGC_RXD_RXE | IGC_RXD_TSIP)) ||
+			    len < IGC_MIN_FRAME_LEN || len > IGC_MAX_FRAME_LEN) {
+				dev->stats.rx_dropped++;
+			} else if (len > capacity) {
+				dev->stats.rx_dropped++;
+				ret = -EMSGSIZE;
+			} else {
+				const u8 *buffer = (const u8 *)page_address(dev->rx.buffers) +
+						   (size_t)slot * IGC_BUFFER_SIZE;
+
+				memcpy(frame, buffer, len);
+				dev->stats.rx_received++;
+				ret = len;
+			}
+		}
+		dev->rx_discarding = !eop;
+		igc_post_rx_desc(dev, slot);
+		dev->rx.next_to_clean = igc_next_slot(slot);
+		dev->rx.next_to_use = igc_next_slot(dev->rx.next_to_use);
+		recycled++;
+		if (ret)
+			break;
+	}
+	if (recycled) {
+		/* Data has been copied before restoring ownership of the buffers.
+		 * Moving the exclusive tail keeps one initialized slot in reserve.
+		 */
+		io_barrier();
+		igc_write32(dev->regs, IGC_RX_QUEUE(0) + IGC_RING_TAIL, dev->rx.next_to_use);
+		dev->stats.rx_recycled += recycled;
+	}
+	return ret;
+}
+
+ssize_t igc_poll_rx(void *frame, size_t capacity)
+{
+	if (!frame)
+		return -EINVAL;
+	unsigned long flags = arch_local_irq_save();
+	ssize_t ret = igc_state_error(&nic);
+
+	if (!ret)
+		ret = igc_receive_frame(&nic, frame, capacity);
+	arch_local_irq_restore(flags);
+	return ret;
+}
+
+int igc_get_stats(struct igc_stats *stats)
+{
+	if (!stats)
+		return -EINVAL;
+	unsigned long flags = arch_local_irq_save();
+	int err = igc_state_error(&nic);
+
+	/* Keep the final counters accessible after a hardware failure. */
+	if (!err || err == -EIO) {
+		*stats = nic.stats;
+		err = 0;
+	}
+	arch_local_irq_restore(flags);
+	return err;
 }

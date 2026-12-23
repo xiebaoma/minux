@@ -3,9 +3,39 @@
 
 #include <minux/types.h>
 
+#define IGC_RING_COUNT 64U
+#define IGC_MAX_FRAME_LEN 1514U
+
+struct igc_stats {
+	u64 tx_submitted, tx_completed, tx_full, tx_aborted;
+	u64 rx_received, rx_dropped, rx_recycled;
+	u64 resets;
+};
+
 /* Discover I226-V identities and link status before enabling any DMA queues. */
 void igc_probe_boot(void);
-/* After the monotonic clock starts, prepare the selected controller for direct DMA. */
+/* After the monotonic clock starts, initialize the selected controller and its queues. */
 void igc_init_boot(bool direct_dma);
+
+/* Copy the selected controller's MAC address. */
+int igc_get_mac(u8 mac[6]);
+/* Return 1 for link up, 0 for link down, or a negative error. */
+int igc_link_status(void);
+/* Submit a frame without FCS. Short frames are zero-padded. Returns 0 when queued,
+ * -EAGAIN when no slot is available, or -ENETDOWN if the link is down.
+ */
+int igc_tx_submit(const void *frame, size_t len);
+/* Poll from ordinary kernel context even when idle. Returns the number of TX
+ * completions observed. A stalled DMA queue may be reset during this call.
+ */
+int igc_poll_tx(void);
+/* Copy one complete frame without FCS. Returns its length, 0 if none is
+ * available, or a negative error. A frame that exceeds capacity is discarded.
+ */
+ssize_t igc_poll_rx(void *frame, size_t capacity);
+/* Snapshot software counters. tx_aborted counts unconfirmed TX on reset/failure.
+ * rx_recycled counts receive descriptors returned to the running queue.
+ */
+int igc_get_stats(struct igc_stats *stats);
 
 #endif

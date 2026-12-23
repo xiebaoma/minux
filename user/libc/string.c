@@ -391,6 +391,7 @@ char *strerror(int errnum)
 		[EAFNOSUPPORT] = "Address family not supported",
 		[EADDRINUSE] = "Address already in use",
 		[EADDRNOTAVAIL] = "Cannot assign requested address",
+		[ENETDOWN] = "Network is down",
 		[ENETUNREACH] = "Network is unreachable",
 		[ETIMEDOUT] = "Connection timed out",
 	};
