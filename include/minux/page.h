@@ -4,15 +4,21 @@
 #include <minux/types.h>
 
 /*
- * 架构提供页大小和 RAM 线性映射，映射须保持页内偏移及地址连续性，
- * 并在 buddy 初始化前建立，在分配器运行期间保持有效。
- * 线性映射建立后，arch_virt_to_phys() 按窗口基址换算物理地址，
- * 窗口之外返回 false，窗口内即使没有有效页表项也返回 true。
- * RAM 范围由 buddy 检查。
+ * Architecture code provides PAGE_SIZE and the direct linear RAM mapping.
+ * The mapping must preserve page offsets and physical contiguity, be active
+ * before buddy_init(), and remain valid for the lifetime of the allocator.
+ *
+ * Once established, arch_virt_to_phys() translates purely against the linear
+ * window bounds: it returns false outside the window and true inside it even
+ * without checking page tables. Validating RAM ranges is up to buddy.
  */
 #include <asm/page.h>
 
-/* 先除再向上取整，避免接近物理地址上限时溢出。 */
+/*
+ * Convert a byte address or length to a PFN / page count rounded up
+ * (ceil(address / PAGE_SIZE)). Divide first so values near ULLONG_MAX
+ * cannot overflow.
+ */
 static inline u64 pfn_up(u64 address)
 {
 	return address / PAGE_SIZE + (address % PAGE_SIZE != 0);

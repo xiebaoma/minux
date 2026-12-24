@@ -17,7 +17,10 @@ static bool add_range(struct memblock_type *type, u64 start, u64 size)
 
 	while (first < type->count && regions[first].end < start)
 		first++;
-	/* [first, last) 是与新区间重叠或相邻、需要合并的表项。 */
+	/*
+	 * [first, last) spans all existing entries that overlap or touch
+	 * [start, end) and can be coalesced into a single merged region.
+	 */
 	for (last = first; last < type->count && regions[last].start <= end;
 	     last++) {
 		if (regions[last].start < start)
@@ -25,6 +28,7 @@ static bool add_range(struct memblock_type *type, u64 start, u64 size)
 		if (regions[last].end > end)
 			end = regions[last].end;
 	}
+	/* A pure insertion needs a free slot; merging into existing entries does not. */
 	if (first == last && type->count == MEMBLOCK_MAX_REGIONS)
 		return false;
 	if (last < type->count)
@@ -51,6 +55,10 @@ u64 memblock_memory_pages(const struct memblock *map)
 
 	for (unsigned int i = 0; i < map->memory.count; i++) {
 		const struct memblock_region *ram = &map->memory.regions[i];
+		/*
+		 * Shrink RAM inward to complete pages: partial leading or
+		 * trailing pages extend outside RAM and cannot be handed out.
+		 */
 		u64 start = pfn_up(ram->start);
 		u64 end = ram->end / PAGE_SIZE;
 
@@ -65,7 +73,11 @@ void memblock_for_each_free_range(const struct memblock *map,
 {
 	for (unsigned int i = 0; i < map->memory.count; i++) {
 		const struct memblock_region *ram = &map->memory.regions[i];
-		/* RAM 只计完整的页，保留区覆盖与其相交的每一页。 */
+		/*
+		 * Asymmetric page rounding guarantees safety:
+		 * - RAM shrinks inward so only full RAM pages are exposed.
+		 * - Reservations expand outward so any touched page is excluded.
+		 */
 		u64 cursor = pfn_up(ram->start);
 		u64 end = ram->end / PAGE_SIZE;
 
@@ -75,6 +87,7 @@ void memblock_for_each_free_range(const struct memblock *map,
 			u64 res_start = res->start / PAGE_SIZE;
 			u64 res_end = pfn_up(res->end);
 
+			/* Reserved regions are sorted; the rest lie past this RAM bank. */
 			if (res_start >= end)
 				break;
 			if (res_end <= cursor)
@@ -97,7 +110,11 @@ static bool find_boot_pages(u64 start, u64 end, void *data)
 {
 	struct boot_page_request *request = data;
 
-	/* 申请结果会用作启动期指针，因此跳过物理地址 0。 */
+	/*
+	 * Never hand out physical page 0: early boot callers may treat physical
+	 * addresses as pointers (where 0 is NULL), and start_pfn == 0 also
+	 * serves as the "not found" sentinel for memblock_alloc_pages().
+	 */
 	if (!start)
 		start = 1;
 	if (start >= end || request->nr_pages > end - start)
@@ -113,7 +130,11 @@ bool memblock_alloc_pages(struct memblock *map, u64 nr_pages, u64 *phys)
 
 	if (!nr_pages)
 		return false;
-	/* 找到首个合适区间即结束遍历，再插入保留区。 */
+	/*
+	 * First-fit scan: find_boot_pages() stops on the first range large
+	 * enough, then we reserve it so subsequent scans (and buddy_init)
+	 * exclude these pages.
+	 */
 	memblock_for_each_free_range(map, find_boot_pages, &request);
 	if (!request.start_pfn)
 		return false;
