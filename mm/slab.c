@@ -5,28 +5,44 @@
 #include <minux/string.h>
 #include "page_internal.h"
 
-/* 每个小对象 slab 至少包含三个槽位，页首留给元数据。 */
+/*
+ * Small objects use power-of-two size classes from 16 bytes up to PAGE_SIZE/4.
+ * Each slab is an order-0 page dedicated to a single size class with its
+ * struct slab header embedded at page start; capping at a quarter page ensures
+ * at least three object slots fit in every slab.
+ */
 #define SLAB_MIN_SHIFT 4
 #define SLAB_MAX_SHIFT (PAGE_SHIFT - 2)
 #define SLAB_MIN_SIZE  (1UL << SLAB_MIN_SHIFT)
 #define SLAB_MAX_SIZE  (1UL << SLAB_MAX_SHIFT)
 #define SLAB_BITMAP_WORDS ((PAGE_SIZE / SLAB_MIN_SIZE + 63) / 64)
 
+/*
+ * Per-size-class cache. Only slabs with at least one free slot stay on
+ * @partial; full slabs are unlinked (located via virt_to_page() on free) and
+ * empty slabs are returned immediately to the buddy allocator.
+ */
 struct kmalloc_cache {
 	struct list_head partial;
 	size_t size;
 	unsigned int capacity;
 };
 
+/* Intrusive freelist node stored in the first bytes of a free object slot. */
 struct free_object {
 	struct free_object *next;
 };
 
+/*
+ * In-page slab descriptor located at page_address(page) of an order-0
+ * PAGE_OWNER_SLAB page. All slots in the page share @cache->size.
+ */
 struct slab {
 	struct list_head link;
 	struct kmalloc_cache *cache;
 	struct free_object *freelist;
 	unsigned int inuse;
+	/* Allocation bitmap used by kfree() to detect double frees. */
 	u64 allocated[SLAB_BITMAP_WORDS];
 };
 
@@ -38,7 +54,10 @@ _Static_assert(sizeof(struct free_object) <= SLAB_MIN_SIZE,
 static struct kmalloc_cache caches[SLAB_MAX_SHIFT - SLAB_MIN_SHIFT + 1];
 static size_t slab_active_objects;
 static bool slab_ready;
-/* 保护缓存和 slab 页的元数据，需要分配或归还页时再取得 buddy 锁。 */
+/*
+ * Protects all cache lists, slab headers, and slab_active_objects.
+ * Lock ordering when growing or reclaiming pages is slab_lock -> buddy_lock.
+ */
 static struct spinlock slab_lock = SPINLOCK_INIT;
 
 void slab_init(void)
@@ -57,7 +76,11 @@ void slab_init(void)
 
 static char *slab_objects(struct slab *slab)
 {
-	/* 对象从页尾向前排，每个槽位自然对齐到缓存的对象大小。 */
+	/*
+	 * Pack slots backward from the end of the page so every slot is
+	 * naturally aligned to cache->size (a power of two dividing PAGE_SIZE),
+	 * placing any padding between struct slab and slot 0.
+	 */
 	return (char *)slab + PAGE_SIZE - slab->cache->capacity * slab->cache->size;
 }
 
@@ -73,6 +96,7 @@ static struct slab *new_slab(struct kmalloc_cache *cache)
 	memset(slab, 0, sizeof(*slab));
 	slab->cache = cache;
 	objects = slab_objects(slab);
+	/* Push in reverse so initial allocations hand out slots in order. */
 	for (unsigned int i = cache->capacity; i > 0; i--) {
 		struct free_object *object = (void *)(objects + (i - 1) * cache->size);
 
@@ -84,21 +108,34 @@ static struct slab *new_slab(struct kmalloc_cache *cache)
 	return slab;
 }
 
+/*
+ * Requests larger than SLAB_MAX_SIZE bypass slab caches and take a contiguous
+ * 2^order block directly from buddy.
+ */
 static void *alloc_large(size_t size)
 {
 	unsigned int order = 0;
 	struct page *page;
 
-	/* 用 (size - 1) 算出覆盖请求所需的最小阶，避免向上取整时溢出。 */
+	/*
+	 * Derive the minimum order from (size - 1) / PAGE_SIZE to avoid
+	 * integer overflow when rounding @size up to whole pages.
+	 */
 	for (size_t pages = (size - 1) / PAGE_SIZE; pages; pages >>= 1)
 		order++;
 	page = alloc_pages(order);
 	if (!page)
 		return NULL;
+	/*
+	 * Distinguish kmalloc-owned blocks from direct alloc_pages() callers
+	 * so kfree() ignores PAGE_OWNER_BUDDY pages and get_page()/put_page()
+	 * reject kmalloc() allocations.
+	 */
 	page->owner = PAGE_OWNER_KMALLOC;
 	return page_address(page);
 }
 
+/* Caller validates 0 < size <= SLAB_MAX_SIZE and holds slab_lock. */
 static void *alloc_small(size_t size)
 {
 	struct kmalloc_cache *cache = caches;
@@ -122,6 +159,7 @@ static void *alloc_small(size_t size)
 	slab->allocated[slot / 64] |= 1ULL << (slot % 64);
 	slab->inuse++;
 	slab_active_objects++;
+	/* Unlink once full so cache->partial only holds slabs with free slots. */
 	if (!slab->freelist)
 		list_del(&slab->link);
 	return object;
@@ -147,6 +185,10 @@ void *kzalloc(size_t size)
 {
 	void *ptr = kmalloc(size);
 
+	/*
+	 * kmalloc() returns dirty memory (stale freelist links or prior object
+	 * data); zero-fill only the caller-requested @size bytes.
+	 */
 	if (ptr)
 		memset(ptr, 0, size);
 	return ptr;
@@ -160,21 +202,24 @@ static void free_object(struct page *page, struct slab *slab, const void *ptr)
 	unsigned int slot;
 	u64 mask;
 
+	/* Reject pointers into the slab header/padding or inside a slot. */
 	if (offset >= cache->capacity * cache->size || offset % cache->size)
 		return;
 	slot = offset / cache->size;
 	mask = 1ULL << (slot % 64);
-	/* 空闲对象仍位于有效槽位，检查位图后才能重新加入空闲链表。 */
+	/* Verify the slot is currently live before relinking to avoid cycles. */
 	if (!(slab->allocated[slot / 64] & mask))
 		return;
 
 	slab->allocated[slot / 64] &= ~mask;
+	/* Re-expose a previously full slab on cache->partial. */
 	if (!slab->freelist)
 		list_add(&slab->link, &cache->partial);
 	object = (void *)ptr;
 	object->next = slab->freelist;
 	slab->freelist = object;
 	slab_active_objects--;
+	/* Reclaim empty slabs immediately rather than caching empty pages. */
 	if (--slab->inuse == 0) {
 		list_del(&slab->link);
 		free_pages(page, 0);
@@ -194,8 +239,13 @@ void kfree(const void *ptr)
 		return;
 
 	flags = spin_lock_irqsave(&slab_lock);
+	/* Ignore free, reserved, and multi-page tail descriptors. */
 	if (page->state != PAGE_ALLOCATED_HEAD)
 		goto out_unlock;
+	/*
+	 * @page points into page_map, whereas @base is the page-aligned kernel
+	 * direct-map address where struct slab or a large allocation starts.
+	 */
 	base = page_address(page);
 	if (page->owner == PAGE_OWNER_SLAB)
 		free_object(page, base, ptr);
