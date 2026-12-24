@@ -10,47 +10,80 @@ enum vm_flags {
 	VM_READ  = 1U << 0,
 	VM_WRITE = 1U << 1,
 	VM_EXEC  = 1U << 2,
-	VM_ANON  = 1U << 3, /* 缺页时可以分配零页。 */
+	VM_ANON  = 1U << 3, /* Demand-allocate a zeroed page on fault. */
 };
 
 #define VM_ACCESS_MASK (VM_READ | VM_WRITE | VM_EXEC)
 
+/*
+ * Per-process user virtual address space.
+ * @pgd:        Root page table (empty user half; shares kernel high half).
+ * @mmap_limit: Upper bound for anonymous mmap allocations.
+ * @vmas:       Address-sorted, non-overlapping list of vm_area_struct nodes.
+ */
 struct mm_struct {
 	struct arch_pgd *pgd;
 	uintptr_t mmap_limit;
 	struct list_head vmas;
 };
 
+/*
+ * Contiguous virtual memory area [vm_start, vm_end).
+ * Both endpoints are strictly PAGE_SIZE-aligned.
+ */
 struct vm_area_struct {
-	uintptr_t vm_start;			//两个端点必须按 4KB 对齐
+	uintptr_t vm_start;
 	uintptr_t vm_end;
 	unsigned int vm_flags;
 	struct mm_struct *vm_mm;
 	struct list_head vm_link;
 };
 
-/* 在 buddy 和 slab 就绪后使用。运行期可在独占的 mm 上增删拆分 VMA；销毁时须未启用。 */
+/*
+ * Address space lifecycle (requires buddy and slab allocators).
+ * VMAs may be added, trimmed, or split on an exclusive mm at runtime;
+ * mm_destroy() must only be called on an inactive mm.
+ */
 struct mm_struct *mm_alloc(void);
 struct mm_struct *mm_dup(struct mm_struct *src);
 void mm_destroy(struct mm_struct *mm);
 
-/* 登记页对齐的 [start, end)。可写区间必须同时可读。返回的 VMA 由 mm 持有。 */
+/*
+ * Register a page-aligned [start, end) VMA. Writable mappings must also be
+ * readable. The returned VMA is owned by @mm.
+ */
 const struct vm_area_struct *mm_add_vma(struct mm_struct *mm, uintptr_t start,
 				       uintptr_t end, unsigned int flags);
-/* 在 [PAGE_SIZE, mm->mmap_limit) 内登记匿名映射，成功返回起始地址，失败返回 0 并写入负错误码。 */
+/*
+ * Register an anonymous mapping within [arch_user_base(), mm->mmap_limit).
+ * @hint is advisory; returns the mapped start address on success, or 0 with
+ * a negative errno stored in *@err on failure.
+ */
 uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 		       unsigned int vm_flags, int *err);
-/* 解除 [start, start + len) 向上页对齐范围内的映射，必要时裁剪或拆分 VMA。 */
+/*
+ * Unmap [start, align_up(start + len)), trimming or splitting overlapping VMAs
+ * and tearing down backing page table entries.
+ */
 int mm_munmap(struct mm_struct *mm, uintptr_t start, size_t len);
-/* 返回第一个满足 addr < vm_end 的 VMA，找不到时返回 NULL。 */
+/* Return the first VMA satisfying addr < vm_end, or NULL if none exists. */
 const struct vm_area_struct *find_vma(const struct mm_struct *mm, uintptr_t addr);
 
-/* 为 VMA 内未映射的页首地址分配零页。成功后页归 mm 持有，失败返回 NULL。 */
+/*
+ * Eagerly allocate and map a zeroed page at a page-aligned, unmapped address
+ * within an existing VMA. Ownership transfers to @mm on success.
+ */
 struct page *mm_populate_page(struct mm_struct *mm, uintptr_t addr);
 
-/* 处理合法匿名缺页或写时复制。成功后可重试指令。 */
+/*
+ * Resolve a valid anonymous demand-zero fault or COW write fault.
+ * Returns true if the faulting instruction may be retried.
+ */
 bool mm_handle_user_fault(struct mm_struct *mm, uintptr_t addr, unsigned int access);
-/* 借用可按 access 访问的用户页，必要时补匿名页或完成写时复制。页的所有权仍归 mm。 */
+/*
+ * Borrow a user page for kernel access (e.g. copy_from_user()), populating an
+ * anonymous page or resolving COW as needed. Ownership remains with @mm.
+ */
 struct page *mm_user_page(struct mm_struct *mm, uintptr_t addr, unsigned int access);
 
 #endif /* _MINUX_MM_H */

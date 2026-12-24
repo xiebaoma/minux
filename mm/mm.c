@@ -12,6 +12,10 @@ struct mm_struct *mm_alloc(void)
 
 	if (!mm)
 		return NULL;
+	/*
+	 * Allocates only the root page table (empty user half, shared kernel
+	 * high half); user subtables are populated lazily on map or fork.
+	 */
 	mm->pgd = arch_pgd_alloc();
 	if (!mm->pgd) {
 		kfree(mm);
@@ -28,6 +32,10 @@ void mm_destroy(struct mm_struct *mm)
 
 	if (!mm)
 		return;
+	/*
+	 * Recursively tears down user subtables, drops data page references,
+	 * and frees the root table without touching shared kernel mappings.
+	 */
 	arch_pgd_free(mm->pgd);
 	list_for_each_entry_safe(vma, next, &mm->vmas, vm_link) {
 		list_del(&vma->vm_link);
@@ -36,6 +44,7 @@ void mm_destroy(struct mm_struct *mm)
 	kfree(mm);
 }
 
+/* Insert a new VMA immediately before @pos (or at tail if @pos == &mm->vmas). */
 static struct vm_area_struct *insert_vma(struct mm_struct *mm, struct list_head *pos,
 					uintptr_t start, uintptr_t end, unsigned int flags)
 {
@@ -60,10 +69,15 @@ struct mm_struct *mm_dup(struct mm_struct *src)
 		return NULL;
 	dst->mmap_limit = src->mmap_limit;
 	list_for_each_entry(vma, &src->vmas, vm_link) {
-		/* 源链表已按地址排序，可直接追加到副本。 */
+		/* Source list is already address-sorted; append directly. */
 		if (!insert_vma(dst, &dst->vmas, vma->vm_start, vma->vm_end, vma->vm_flags))
 			goto fail;
 	}
+	/*
+	 * Clone user subtables into the empty dst->pgd, share data pages via
+	 * refcounts, and write-protect both sides for COW. On failure, @src
+	 * remains unmodified and mm_destroy() reclaims any partial clone.
+	 */
 	if (!arch_pgd_fork(dst->pgd, src->pgd))
 		goto fail;
 	return dst;
@@ -72,6 +86,11 @@ fail:
 	return NULL;
 }
 
+/*
+ * Check that [start, end) does not overlap any existing VMA and return the
+ * successor node before which to insert (or &mm->vmas for tail insertion).
+ * Returns NULL if [start, end) overlaps an existing VMA.
+ */
 static struct list_head *find_free_slot(struct mm_struct *mm, uintptr_t start,
 					uintptr_t end)
 {
@@ -121,6 +140,10 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 	if (limit > arch_user_limit())
 		limit = arch_user_limit();
 	limit &= ~(uintptr_t)(PAGE_SIZE - 1);
+	/*
+	 * Both @limit and @base are page-aligned, so checking len <= limit - base
+	 * also guarantees that rounding @len up to a page boundary cannot overflow.
+	 */
 	if (limit <= base || len > limit - base) {
 		if (err)
 			*err = -ENOMEM;
@@ -129,6 +152,7 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 	len = pfn_up(len) * PAGE_SIZE;
 	vm_flags |= VM_ANON;
 
+	/* Honor an advisory @hint when aligned and free; otherwise fall back. */
 	if (hint >= base && !(hint % PAGE_SIZE) && hint <= limit - len) {
 		pos = find_free_slot(mm, hint, hint + len);
 		if (pos) {
@@ -137,6 +161,11 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 		}
 	}
 
+	/*
+	 * Top-down search over the sorted VMA list. @ceiling tracks the upper
+	 * bound of the current candidate gap and @pos is the successor node to
+	 * insert before.
+	 */
 	ceiling = limit;
 	pos = &mm->vmas;
 	for (cur = mm->vmas.prev; cur != &mm->vmas; cur = cur->prev) {
@@ -166,6 +195,7 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 	start = ceiling - len;
 
 insert:
+	/* Only register the VMA; backing pages are demand-allocated on fault. */
 	if (!insert_vma(mm, pos, start, start + len, vm_flags)) {
 		if (err)
 			*err = -ENOMEM;
@@ -183,6 +213,10 @@ int mm_munmap(struct mm_struct *mm, uintptr_t start, size_t len)
 	uintptr_t end;
 	bool touched = false;
 
+	/*
+	 * @start may lie below arch_user_base() (e.g. 0); unmapping unmapped
+	 * holes is a valid no-op as long as @start is page-aligned and in range.
+	 */
 	if (!mm || !len || start % PAGE_SIZE || start >= limit ||
 	    len > limit - start)
 		return -EINVAL;
@@ -194,7 +228,10 @@ int mm_munmap(struct mm_struct *mm, uintptr_t start, size_t len)
 		if (vma->vm_start >= end)
 			break;
 		if (vma->vm_start < start && end < vma->vm_end) {
-			/* 先分配右侧新节点，失败时原 VMA 与页表均未被改动。 */
+			/*
+			 * Allocate the right split half first so OOM leaves the
+			 * original VMA and page tables unmodified.
+			 */
 			if (!insert_vma(mm, vma->vm_link.next, end,
 					vma->vm_end, vma->vm_flags))
 				return -ENOMEM;
@@ -229,6 +266,10 @@ const struct vm_area_struct *find_vma(const struct mm_struct *mm, uintptr_t addr
 	return NULL;
 }
 
+/*
+ * Allocate a zeroed page via the kernel's high-half linear direct mapping,
+ * then install the corresponding user PTE in the low half.
+ */
 static struct page *populate_vma_page(const struct vm_area_struct *vma, uintptr_t addr)
 {
 	struct page *page = alloc_pages(0);
@@ -249,13 +290,18 @@ struct page *mm_populate_page(struct mm_struct *mm, uintptr_t addr)
 
 	if (addr % PAGE_SIZE)
 		return NULL;
+	/* Validate @addr against an existing VMA and inherit its access flags. */
 	vma = find_vma(mm, addr);
 	if (!vma || addr < vma->vm_start)
 		return NULL;
 	return populate_vma_page(vma, addr);
 }
 
-// 在进程要写一个写时复制页时，给这个进程准备可写的映射。
+/*
+ * Break COW on a write to @addr. If @old is still shared, copy it into a new
+ * frame; otherwise reuse @old in place. User page tables are already private
+ * after fork, so arch_pgd_resolve_cow() only updates the leaf PTE in place.
+ */
 static struct page *resolve_cow(struct mm_struct *mm, uintptr_t addr, struct page *old)
 {
 	struct page *page = old;
@@ -266,13 +312,19 @@ static struct page *resolve_cow(struct mm_struct *mm, uintptr_t addr, struct pag
 			return NULL;
 		memcpy(page_address(page), page_address(old), PAGE_SIZE);
 	}
-	//修改页表项
 	arch_pgd_resolve_cow(mm->pgd, addr, page);
 	if (page != old)
 		put_page(old);
 	return page;
 }
 
+/*
+ * Resolve @addr to a backing page usable with @access, performing COW or
+ * anonymous demand-zero allocation when permitted.
+ *
+ * Shared by hardware fault handling (@fault == true) and active kernel access
+ * (@fault == false, e.g. copy_from_user()).
+ */
 static struct page *resolve_user_page(struct mm_struct *mm, uintptr_t addr,
 				      unsigned int access, bool fault)
 {
@@ -287,8 +339,14 @@ static struct page *resolve_user_page(struct mm_struct *mm, uintptr_t addr,
 	if (page && (access & VM_WRITE) && (mapped_access & PGD_COW) &&
 	    ((mapped_access | VM_WRITE) & access) == access)
 		return resolve_cow(mm, addr, page);
-	if (page)
+	if (page) {
+		/*
+		 * For a hardware fault, reaching an already-mapped non-COW page
+		 * means no PTE update was made; fail instead of retrying in an
+		 * infinite fault loop.
+		 */
 		return !fault && (mapped_access & access) == access ? page : NULL;
+	}
 	if (!(vma->vm_flags & VM_ANON))
 		return NULL;
 	return populate_vma_page(vma, addr & ~(PAGE_SIZE - 1));
@@ -299,8 +357,6 @@ bool mm_handle_user_fault(struct mm_struct *mm, uintptr_t addr, unsigned int acc
 	return resolve_user_page(mm, addr, access, true) != NULL;
 }
 
-//内核主动访问用户内存，例如 copy_from_user()	
-//权限符合就返回已有页	struct page *，供内核访问该页
 struct page *mm_user_page(struct mm_struct *mm, uintptr_t addr, unsigned int access)
 {
 	return resolve_user_page(mm, addr, access, false);
