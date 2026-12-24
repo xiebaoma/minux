@@ -3,28 +3,51 @@
 
 #include <minux/types.h>
 
-/* order n 表示 2^n 个连续页，最大阶数包含在范围内。 */
+/* Order n represents 2^n contiguous pages; BUDDY_MAX_ORDER is inclusive. */
 #define BUDDY_MAX_ORDER 10
 
 struct memblock;
 struct page;
 
-/* 启动时调用一次，先在 map 中保留页描述符，再接管剩余空闲页。 */
+/*
+ * Initialize the buddy allocator once during boot. Reserves space for the
+ * page descriptor array in @map first, then takes over all remaining free
+ * RAM ranges (memory - reserved).
+ */
 bool buddy_init(struct memblock *map);
 
-/* 单 hart 普通内核上下文使用。返回自然对齐的连续块首帧，失败返回 NULL。 */
+/*
+ * Allocate a naturally aligned block of 2^order contiguous physical pages
+ * (also contiguous in the kernel direct linear mapping). Returns the head
+ * page descriptor of the block, or NULL on failure.
+ */
 struct page *alloc_pages(unsigned int order);
-/* 传入原块首帧及分配时的 order。参数无效时返回 false。 */
+
+/*
+ * Free a block previously returned by alloc_pages() with the exact same head
+ * @page and @order. Returns false without modifying allocator state if the
+ * arguments are invalid or the page is still shared (refs > 1).
+ */
 bool free_pages(struct page *page, unsigned int order);
-/* 共享 order-0 数据页。分配时持有一个引用，最后一次 put_page 归还物理页。 */
+
+/*
+ * Reference counting for shared order-0 PAGE_OWNER_BUDDY pages (e.g. COW).
+ * A freshly allocated page starts with refs == 1; the final put_page()
+ * releases the physical page back to the buddy allocator.
+ */
 bool get_page(struct page *page);
 void put_page(struct page *page);
 unsigned int page_ref_count(const struct page *page);
 u64 page_to_phys(const struct page *page);
 
-/* 按页的物理地址计算线性映射窗口中的页首地址。 */
+/* Return the virtual address of @page in the kernel direct-map window. */
 void *page_address(const struct page *page);
-/* 查找 RAM 页描述符（含保留页）。线性映射窗口或 RAM 范围之外返回 NULL。 */
+
+/*
+ * Resolve a direct-mapped virtual address (including interior offsets) to its
+ * RAM page descriptor, including reserved RAM pages. Returns NULL outside the
+ * linear window or in physical address holes.
+ */
 struct page *virt_to_page(const void *addr);
 
 u64 buddy_managed_pages(void);

@@ -3,21 +3,37 @@
 
 #include <minux/list.h>
 
+/*
+ * Page lifecycle states:
+ * - PAGE_RESERVED:       RAM excluded from buddy management; never coalesced.
+ * - PAGE_BLOCK_TAIL:     non-head page inside a free or allocated block.
+ * - PAGE_FREE_HEAD:      head page of a free block on free_areas[order].
+ * - PAGE_ALLOCATED_HEAD: head page of an allocated block held by a caller.
+ */
 enum page_state {
-	PAGE_RESERVED,		/* buddy 不管理的保留页 */
-	PAGE_BLOCK_TAIL,	/* 空闲或已分配块的内部页 */
-	PAGE_FREE_HEAD,		/* 空闲块首帧 */
-	PAGE_ALLOCATED_HEAD,	/* 已分配块首帧 */
+	PAGE_RESERVED,
+	PAGE_BLOCK_TAIL,
+	PAGE_FREE_HEAD,
+	PAGE_ALLOCATED_HEAD,
 };
 
 enum page_owner {
-	PAGE_OWNER_BUDDY,	/* alloc_pages() 的直接调用者 */
-	PAGE_OWNER_SLAB,	/* 小对象共享的 order-0 页 */
-	PAGE_OWNER_KMALLOC,	/* kmalloc() 的大对象 */
+	PAGE_OWNER_BUDDY,	/* Direct alloc_pages() caller */
+	PAGE_OWNER_SLAB,	/* Order-0 page backing small slab objects */
+	PAGE_OWNER_KMALLOC,	/* Multi-page large kmalloc() allocation */
 };
 
+/*
+ * Per-page descriptor stored contiguously per RAM bank in page_map.
+ * Within a multi-page block, subsequent pages are addressed by pointer
+ * arithmetic (page + offset) rather than linked pointers; buddy_link only
+ * chains independent free block heads on the same order list.
+ */
 struct page {
-	/* 空闲块首帧使用链表节点，已分配块首帧记录归属与引用计数。 */
+	/*
+	 * Free block heads use buddy_link to sit on free_areas[order].blocks;
+	 * allocated block heads record ownership and reference count.
+	 */
 	union {
 		struct list_head buddy_link;
 		struct {

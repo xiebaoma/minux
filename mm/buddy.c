@@ -6,7 +6,11 @@
 #include <minux/spinlock.h>
 #include "page_internal.h"
 
-/* 每段只为实际存在的页建描述符，段之间的物理地址空洞不占空间。 */
+/*
+ * Index entry mapping one contiguous physical RAM region [start_pfn, end_pfn)
+ * to its tightly packed slice inside page_map. Physical holes between RAM
+ * regions consume no descriptor memory and act as coalescing boundaries.
+ */
 struct page_bank {
 	u64 start_pfn;
 	u64 end_pfn;
@@ -23,7 +27,12 @@ static u64 page_map_bytes;
 static u64 managed_pages;
 static struct page_bank banks[MEMBLOCK_MAX_REGIONS];
 static unsigned int nr_banks;
-/* 初始化完成后，锁保护空闲链表、块计数和页块状态。 */
+/*
+ * Protects all mutable buddy state (free_areas, block counts, and per-page
+ * state/order/refs) after buddy_init(). Lock ordering with slab is
+ * slab_lock -> buddy_lock. Read-only boot fields (page_map, banks,
+ * managed_pages, page->pfn) require no lock.
+ */
 static struct spinlock buddy_lock = SPINLOCK_INIT;
 static struct free_area free_areas[BUDDY_MAX_ORDER + 1];
 
@@ -36,6 +45,11 @@ static const struct page_bank *find_bank(u64 pfn)
 	return NULL;
 }
 
+/*
+ * Link an independent free block head onto free_areas[order]. Every entry on
+ * the freelist is the head of its own 2^order block (PAGE_FREE_HEAD), while
+ * the remaining 2^order - 1 pages of the block stay PAGE_BLOCK_TAIL.
+ */
 static void add_free_block(struct page *page, unsigned int order)
 {
 	struct free_area *area = &free_areas[order];
@@ -46,14 +60,25 @@ static void add_free_block(struct page *page, unsigned int order)
 	area->nr_blocks++;
 }
 
+/*
+ * Detach a free block head from its freelist while holding buddy_lock.
+ * Resetting state to PAGE_BLOCK_TAIL prepares the higher-PFN half to become
+ * an interior page upon coalescing; alloc_pages() overwrites it for the
+ * allocated head.
+ */
 static void remove_free_block(struct page *page)
 {
 	list_del(&page->buddy_link);
 	free_areas[page->order].nr_blocks--;
-	/* 摘下的首帧可能在合并后变成块内页。 */
 	page->state = PAGE_BLOCK_TAIL;
 }
 
+/*
+ * Memblock visitor that populates free_areas[] from one usable PFN range
+ * [start, end) (i.e. memory - reserved). Greedily splits the range into the
+ * largest blocks that both fit and are naturally aligned by absolute PFN so
+ * buddy XOR pairing works during future coalescing.
+ */
 static bool seed_range(u64 start, u64 end, void *data)
 {
 	const struct page_bank *bank = find_bank(start);
@@ -61,6 +86,7 @@ static bool seed_range(u64 start, u64 end, void *data)
 
 	(void)data;
 	managed_pages += end - start;
+	/* Mark usable pages as tails; block heads are promoted below. */
 	for (u64 pfn = start; pfn < end; pfn++)
 		pages[pfn - bank->start_pfn].state = PAGE_BLOCK_TAIL;
 
@@ -68,7 +94,7 @@ static bool seed_range(u64 start, u64 end, void *data)
 		unsigned int order = BUDDY_MAX_ORDER;
 		u64 nr_pages = 1ULL << order;
 
-		/* 每次选能完整放入剩余区间、且按绝对 PFN 对齐的最大块。 */
+		/* Pick the largest naturally PFN-aligned block that fits. */
 		while (nr_pages > end - start || (start & (nr_pages - 1))) {
 			order--;
 			nr_pages >>= 1;
@@ -88,7 +114,12 @@ bool buddy_init(struct memblock *map)
 	if (page_map || !nr_pages || nr_pages > SIZE_MAX / sizeof(*page_map))
 		return false;
 	bytes = nr_pages * sizeof(*page_map);
-	/* 先预留描述符占用的整页，后续遍历才会将这些页排除。 */
+	/*
+	 * Reserve the page_map array itself in @map before scanning free
+	 * ranges so its backing pages remain PAGE_RESERVED. All complete RAM
+	 * pages (including reserved ones) receive descriptors to keep bank
+	 * indexing O(1) and allow virt_to_page() on reserved RAM.
+	 */
 	if (!memblock_alloc_pages(map, pfn_up(bytes), &phys))
 		return false;
 	page_map = arch_phys_to_virt(phys);
@@ -127,7 +158,12 @@ struct page *alloc_pages(unsigned int order)
 
 	page = list_first_entry(&free_areas[current].blocks, struct page, buddy_link);
 	remove_free_block(page);
-	/* 保留左半块继续拆分，右半块归还到刚降到的阶。 */
+	/*
+	 * Split down to the requested order: keep the lower-PFN half for
+	 * further splitting and return each upper-PFN half to the next lower
+	 * freelist. Pointer arithmetic is valid because a block never crosses
+	 * a page_bank boundary.
+	 */
 	while (current > order) {
 		current--;
 		add_free_block(page + (1ULL << current), current);
@@ -150,7 +186,10 @@ static bool release_pages(struct page *page, unsigned int order, bool put_ref)
 	unsigned long flags;
 	bool freed = false;
 
-	/* 先验证描述符的地址，再读取块状态，失败时链表不变。 */
+	/*
+	 * Validate descriptor bounds and alignment before dereferencing @page.
+	 * Any failed check leaves allocator state unchanged.
+	 */
 	if (order > BUDDY_MAX_ORDER || addr < base || addr - base >= page_map_bytes ||
 	    (addr - base) % sizeof(*page))
 		return false;
@@ -158,6 +197,10 @@ static bool release_pages(struct page *page, unsigned int order, bool put_ref)
 	if (page->state != PAGE_ALLOCATED_HEAD || page->order != order ||
 	    (put_ref && page->owner != PAGE_OWNER_BUDDY))
 		goto out_unlock;
+	/*
+	 * Shared pages (refs > 1) are only released via put_page(); a direct
+	 * free_pages() call is rejected to prevent premature reclamation.
+	 */
 	if (page->refs > 1) {
 		if (put_ref) {
 			page->refs--;
@@ -172,7 +215,11 @@ static bool release_pages(struct page *page, unsigned int order, bool put_ref)
 		u64 buddy_pfn = page->pfn ^ (1ULL << order);
 		struct page *buddy;
 
-		/* 翻转阶数对应的 PFN 位找到同一父块的另一半。 */
+		/*
+		 * Flip bit @order of the absolute PFN to locate the buddy
+		 * sharing the same (order + 1) parent block. Never coalesce
+		 * across bank boundaries or into non-free/mismatched blocks.
+		 */
 		if (buddy_pfn < bank->start_pfn || buddy_pfn >= bank->end_pfn)
 			break;
 		buddy = &bank->pages[buddy_pfn - bank->start_pfn];
@@ -208,7 +255,7 @@ bool get_page(struct page *page)
 	return ok;
 }
 
-//最后一个 put page 应用减为0
+/* Drop one reference on a shared order-0 page, freeing it when refs hits 0. */
 void put_page(struct page *page)
 {
 	BUG_ON(!release_pages(page, 0, true));
@@ -250,6 +297,7 @@ u64 buddy_managed_pages(void)
 	return managed_pages;
 }
 
+/* Hold buddy_lock so summing across all orders sees a consistent snapshot. */
 u64 buddy_free_pages(void)
 {
 	u64 pages = 0;
@@ -261,6 +309,7 @@ u64 buddy_free_pages(void)
 	return pages;
 }
 
+/* Hold buddy_lock for a data-race-free count outside splits/coalescing. */
 u64 buddy_free_blocks(unsigned int order)
 {
 	unsigned long flags;
