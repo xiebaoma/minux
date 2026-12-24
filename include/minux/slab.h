@@ -3,19 +3,28 @@
 
 #include <minux/types.h>
 
-/* 启动时在 buddy_init() 之后调用。 */
+/* Initialize kernel slab caches once during boot, after buddy_init(). */
 void slab_init(void);
 
 /*
- * 单 hart 普通内核和中断上下文均可使用。分配不会睡眠，返回至少 16 字节对齐的地址。
- * 零长度、超出 buddy 最大块或分配失败时返回 NULL。
+ * Allocate @size bytes of kernel memory (never exposed directly to user space).
+ * Safe in both normal kernel and interrupt context; never sleeps. Returns an
+ * uninitialized buffer aligned to at least 16 bytes, or NULL if @size is 0,
+ * exceeds the maximum buddy block size, or memory is exhausted.
  */
 void *kmalloc(size_t size);
-/* 清零请求的 size 字节。 */
+
+/* Allocate @size bytes like kmalloc() and zero-fill the requested @size bytes. */
 void *kzalloc(size_t size);
 
-/* ptr 是 kmalloc()/kzalloc() 返回的尚未释放的地址，或 NULL。 */
+/*
+ * Free a pointer previously returned by kmalloc() or kzalloc(). NULL,
+ * invalid/interior pointers, double frees, and pages owned directly by buddy
+ * callers are safely ignored.
+ */
 void kfree(const void *ptr);
+
+/* Return the number of currently allocated small slab objects. */
 size_t slab_allocated_objects(void);
 
 #endif /* _MINUX_SLAB_H */
