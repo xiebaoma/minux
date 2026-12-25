@@ -32,25 +32,18 @@ void x86_serial_init(void)
     uart_write_reg(UART_MCR, 0x03); /* DTR and RTS. */
 }
 
-static void serial_putc(char byte)
-{
-    while (!(uart_read_reg(UART_LSR) & UART_LSR_THRE))
-        __asm__ volatile("pause");
-    uart_write_reg(UART_DATA, (uint8_t)byte);
-}
-
 void x86_serial_write(const char *message)
 {
     while (*message)
-        serial_putc(*message++);
+        uart16550_putc(*message++);
 }
 
 void early_console_write(const char *message, size_t size)
 {
     while (size--) {
         if (*message == '\n')
-            serial_putc('\r');
-        serial_putc(*message++);
+            uart16550_putc('\r');
+        uart16550_putc(*message++);
     }
 }
 

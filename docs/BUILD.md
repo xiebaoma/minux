@@ -81,6 +81,8 @@ make test-network            # 仅运行网络测试（可传 PCAP=... 保存抓
 make test-ext2-persistence   # 仅运行 ext2 写入与重启持久化测试
 ```
 
+持久化测试还会让 shell 脚本删除自身和当前工作目录，在仍持有引用时分别执行 `reboot` 和 `poweroff`。每轮结束后，宿主机用 `e2fsck -fn` 检查临时磁盘副本。
+
 ### x86-64
 
 ```sh
@@ -88,6 +90,8 @@ make ARCH=x86_64 test
 ```
 
 自动构建并冷启动正式镜像与 5 个自测镜像，通过 COM1 验证 shell、内存、缺页、时钟、调度和用户态功能。串口回归会逐字节核对 `cat init`（按 TTY 规则将 LF 转成 CRLF），并检查连续发送时的 Ctrl-C 和后续命令。正式镜像额外使用含 PCIe 桥、多功能设备和两张模拟网卡的拓扑启动一次，通过 QMP 对照 PCI 功能、桥拓扑和 BAR 地址。原始串口日志保存在 `build-x86_64/test-logs/<内存大小>/`，PCI 枚举日志为 `pci.log`。
+
+串口回归还会执行 `reboot`，在新启动的 shell 中运行命令，再执行 `poweroff` 并确认 QEMU 正常退出。x86-64 关机需要可用的 PM1 控制寄存器和静态的根作用域 `\_S5` 包。内核只解析部分 AML，不执行固件方法。缺少支持时 `poweroff` 返回 `ENOTSUP`，等待固件进入 ACPI 模式超时则返回 `ETIMEDOUT`，两种情况下 shell 均可继续使用。
 
 时钟和调度自测使用 QEMU 的指令计数时钟，使高频调度 tick 和亚毫秒定时等待的验证具有可重复性。
 
@@ -99,7 +103,7 @@ make ARCH=x86_64 test X86_QEMU_MEMORY=5G
 
 如需单独启动某个自测镜像手动查看（支持传入 `X86_QEMU_MEMORY=5G`）：
 
-- `make ARCH=x86_64 run-memory-test`：内存分配器与用户页表自测
+- `make ARCH=x86_64 run-memory-test` 运行内存分配器、用户页表和 ACPI 关机自测
 - `make ARCH=x86_64 run-fault-test`：高半区缺页异常诊断自测
 - `make ARCH=x86_64 run-timer-test`：时钟中断自测
 - `make ARCH=x86_64 run-sched-test`：内核线程与抢占调度自测

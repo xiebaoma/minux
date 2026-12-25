@@ -122,6 +122,9 @@ static long dispatch_syscall(struct pt_regs *regs)
         return sys_getpgid((int)regs->rdi);
     case __NR_rt_sigpending:
         return sys_rt_sigpending(regs->rdi, regs->rsi);
+    case __NR_reboot:
+        return sys_reboot((int)regs->rdi, (int)regs->rsi,
+                          (unsigned int)regs->rdx, regs->r10);
     case __NR_getdents64:
         return sys_getdents64((int)regs->rdi, regs->rsi, regs->rdx);
     case __NR_clock_gettime:

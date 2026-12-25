@@ -16,6 +16,8 @@ struct igc_stats {
 void igc_probe_boot(void);
 /* After the monotonic clock starts, initialize the selected controller and its queues. */
 void igc_init_boot(bool direct_dma);
+/* Quiesce any initialized I226-V controller and disable PCIe DMA before poweroff or reboot. */
+void igc_shutdown(void);
 
 /* Copy the selected controller's MAC address. */
 int igc_get_mac(u8 mac[6]);

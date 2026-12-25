@@ -569,6 +569,10 @@ void x86_run_memory_tests(void)
     test_ioremap();
     report_suite("x86 ioremap");
 
+    pr_info("[ RUN      ] x86 ACPI power\n");
+    test_x86_power();
+    report_suite("x86 ACPI power");
+
     pr_info("[ RUN      ] memblock\n");
     test_memblock();
     report_suite("memblock");

@@ -12,6 +12,12 @@ void machine_halt(void)
 		asm volatile("wfi");
 }
 
+int machine_prepare_power_off(void)
+{
+	/* OpenSBI accepts the shutdown request directly through SRST. */
+	return 0;
+}
+
 void machine_power_off(void)
 {
 	sbi_shutdown();

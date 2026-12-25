@@ -18,11 +18,18 @@ static void set_tx_irq(bool enabled)
 	uart_write_reg(UART_IER, UART_IER_RX | (enabled ? UART_IER_TX : 0));
 }
 
+void uart16550_putc(u8 byte)
+{
+	while (!(uart_read_reg(UART_LSR) & UART_LSR_THRE))
+		;
+	uart_write_reg(UART_DATA, byte);
+}
+
 void uart16550_enable_irqs(void)
 {
 	/* PC 上 OUT2 门控中断输出。初始只开 RX，首个写者打开 THRE。 */
 	uart_write_reg(UART_MCR, uart_read_reg(UART_MCR) | UART_MCR_OUT2);
-	tty_bind_output(set_tx_irq);
+	tty_bind_output(set_tx_irq, uart16550_putc);
 	set_tx_irq(false);
 }
 

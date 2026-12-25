@@ -17,14 +17,16 @@ static size_t head, tail;
 static bool sent_cr;
 static struct wait_queue writers;
 static void (*set_tx_irq)(bool);
+static void (*put_byte)(u8);
 
 /* 只在启动期、队列为空时绑定发送端。 */
-void tty_bind_output(void (*enable)(bool))
+void tty_bind_output(void (*enable)(bool), void (*send)(u8))
 {
 	init_wait_queue(&writers);
 	head = tail = 0;
 	sent_cr = false;
 	set_tx_irq = enable;
+	put_byte = send;
 }
 
 static bool has_room(void *arg)
@@ -72,22 +74,14 @@ void tty_echo(const char *buf, size_t len)
 	try_queue(buf, len);
 }
 
-/* 关机或重启前同步排空串口队列，避免已输出的字符停留在内存缓冲中。 */
+/* 与中断发送共用换行转换状态，FIFO 可能刚发完 CR。 */
 void tty_flush_output(void)
 {
 	unsigned long irq = arch_local_irq_save();
+	u8 byte;
 
-	if (set_tx_irq)
-		set_tx_irq(false);
-	sent_cr = false;
-	while (head != tail) {
-		size_t pos = head % TX_SIZE;
-		size_t chunk = tail - head;
-		if (chunk > TX_SIZE - pos)
-			chunk = TX_SIZE - pos;
-		early_console_write(output + pos, chunk);
-		head += chunk;
-	}
+	while (head != tail && tty_tx_pull(&byte, 1))
+		put_byte(byte);
 	arch_local_irq_restore(irq);
 }
 
