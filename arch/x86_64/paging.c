@@ -31,9 +31,6 @@
 #define CPUID_EXT_FEATURES 0x80000001U
 #define CPUID_ADDRESS_WIDTH 0x80000008U
 #define CPUID_NX (1U << 20)
-#define CPUID_PAT (1U << 16)
-#define MSR_PAT 0x277U
-#define PAT_UC 0U
 #define MSR_EFER 0xc0000080U
 #define EFER_NXE (UINT64_C(1) << 11)
 #define CR0_WP (UINT64_C(1) << 16)
@@ -559,64 +556,41 @@ void arch_pgd_free(struct arch_pgd *pgd)
     put_page(virt_to_page(pgd));
 }
 
-/* All roots share this PDPT. Its entry and the page itself outlive every mapping. */
-static struct x86_page_table *io_pdpt;
-static unsigned int uc_index;
-
-const char *x86_init_io_paging(void)
+uint64_t x86_physical_limit(void)
 {
-    uint32_t features;
-    x86_cpuid(1, &features);
-    if (!(features & CPUID_PAT))
-        return "CPU does not support PAT";
-    uint64_t pat = x86_read_msr(MSR_PAT);
-    for (uc_index = 0; uc_index < 8; uc_index++) {
-        if ((uint8_t)(pat >> (uc_index * 8)) == PAT_UC)
-            break;
-    }
-    if (uc_index == 8)
-        return "active PAT has no UC entry";
+    return kernel_paging.physical_limit;
+}
 
+struct x86_page_table *x86_alloc_kernel_data_pdpt(uintptr_t base)
+{
     struct x86_page_table *root = arch_phys_to_virt(kernel_paging.root_pa);
-    uint64_t *entry = &root->entries[table_index(X86_IOMAP_BASE, X86_PML4_SHIFT)];
+    uint64_t *entry = &root->entries[table_index(base, X86_PML4_SHIFT)];
 
-    BUG_ON(*entry);
+    BUG_ON(base < X86_DIRECT_MAP_BASE || base % (UINT64_C(1) << X86_PML4_SHIFT) || *entry);
     struct page *page = alloc_pages(0);
     if (!page)
-        return "cannot allocate I/O window page table";
-    io_pdpt = memset(page_address(page), 0, PAGE_SIZE);
+        return NULL;
+    struct x86_page_table *pdpt = memset(page_address(page), 0, PAGE_SIZE);
     *entry = page_to_phys(page) | PTE_PRESENT | PTE_WRITABLE | PTE_NX;
-    ioremap_init(X86_IOMAP_BASE, X86_IOMAP_SIZE, X86_LARGE_PAGE_SIZE, kernel_paging.physical_limit);
-    return NULL;
+    return pdpt;
 }
 
-void arch_iounmap_pages(uintptr_t va, size_t size)
+size_t x86_map_kernel_data_leaf(struct x86_page_table *pdpt, uintptr_t va, uint64_t pa,
+                                size_t size, bool writable, unsigned int pat_index)
 {
-    unmap_runtime_range(io_pdpt, X86_PML4_SHIFT - PT_INDEX_BITS, va, va + size, true, false);
+    unsigned int shift = leaf_shift(va, pa, size);
+    uint64_t leaf = pa | PTE_PRESENT | PTE_NX | pat_flags(pat_index, shift);
+
+    if (shift == X86_LARGE_PAGE_SHIFT)
+        leaf |= PTE_LARGE;
+    if (writable)
+        leaf |= PTE_WRITABLE;
+    if (!map_runtime_leaf(pdpt, va, X86_PML4_SHIFT - PT_INDEX_BITS, shift, leaf))
+        return 0;
+    return 1UL << shift;
 }
 
-bool arch_ioremap_pages(uintptr_t va, u64 pa, size_t size, enum ioremap_type type)
+void x86_unmap_kernel_range(struct x86_page_table *pdpt, uintptr_t start, uintptr_t end)
 {
-    uintptr_t start = va;
-    bool writable = type == IOREMAP_MMIO;
-    unsigned int pat = writable ? uc_index : 0;
-
-    while (size) {
-        unsigned int shift = leaf_shift(va, pa, size);
-        size_t step = 1UL << shift;
-        uint64_t leaf = pa | PTE_PRESENT | PTE_NX | pat_flags(pat, shift);
-
-        if (shift == X86_LARGE_PAGE_SHIFT)
-            leaf |= PTE_LARGE;
-        if (writable)
-            leaf |= PTE_WRITABLE;
-        if (!map_runtime_leaf(io_pdpt, va, X86_PML4_SHIFT - PT_INDEX_BITS, shift, leaf)) {
-            arch_iounmap_pages(start, va - start);
-            return false;
-        }
-        va += step;
-        pa += step;
-        size -= step;
-    }
-    return true;
+    unmap_runtime_range(pdpt, X86_PML4_SHIFT - PT_INDEX_BITS, start, end, true, false);
 }
