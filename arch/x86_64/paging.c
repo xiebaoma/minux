@@ -65,9 +65,21 @@ struct arch_pgd {
 
 _Static_assert(sizeof(struct x86_page_table) == PAGE_SIZE, "x86 page table size");
 
-/* The loader maps the whole ELF image writable, including this part of its BSS. */
+/*
+ * Static early-boot page table pool in BSS. The buddy allocator is not ready
+ * yet (it relies on the direct map built here), while the loader already maps
+ * the entire kernel ELF image writable and reserves it in boot_memblock.
+ */
 _Alignas(PAGE_SIZE) static struct x86_page_table boot_tables[BOOT_TABLE_COUNT];
 
+/*
+ * Boot-time page-table construction state, saved into @kernel_paging once
+ * active for runtime lookups.
+ * @root_pa:        Physical address of the kernel PML4 root.
+ * @physical_limit: Architectural physical address ceiling (1ULL << phys_bits).
+ * @tables_used:    Bump counter into boot_tables[].
+ * @ram_mapped:     Sticky status tracking whether all free RAM fit in the map.
+ */
 struct boot_paging {
     uint64_t root_pa;
     uint64_t physical_limit;
@@ -77,6 +89,7 @@ struct boot_paging {
 
 static struct boot_paging kernel_paging;
 
+/* Extract the 9-bit table index for @va at level @shift (39/30/21/12). */
 static unsigned int table_index(uintptr_t va, unsigned int shift)
 {
     return (va >> shift) & (PT_ENTRIES - 1);
@@ -97,6 +110,15 @@ static struct x86_page_table *allocate_table(struct boot_paging *paging)
     return table;
 }
 
+/*
+ * Install a single boot-time leaf (@va -> @pa) at granularity @shift
+ * (PAGE_SHIFT for 4 KiB, X86_LARGE_PAGE_SHIFT for 2 MiB).
+ *
+ * Runs before jumping to the high half, so table pointers are accessed via
+ * physical identity addresses and missing intermediate tables (up to 3 for
+ * 4 KiB, 2 for 2 MiB) are carved out of boot_tables[]. Rejects large-page
+ * splits and conflicting remaps; identical remaps (ignoring A/D) succeed.
+ */
 static bool map_boot_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
                           unsigned int shift, uint64_t flags)
 {
@@ -128,6 +150,11 @@ static bool map_boot_leaf(struct boot_paging *paging, uint64_t va, uint64_t pa,
     return true;
 }
 
+/*
+ * Encode a 3-bit MSR_PAT entry index into PTE memory-type bits (PWT/PCD/PAT).
+ * Bit 7 is PAT for 4 KiB PTEs, whereas 2 MiB PDEs use bit 7 for PTE_LARGE and
+ * place PAT at bit 12.
+ */
 static uint64_t pat_flags(unsigned int index, unsigned int shift)
 {
     uint64_t flags = 0;
@@ -141,6 +168,10 @@ static uint64_t pat_flags(unsigned int index, unsigned int shift)
     return flags;
 }
 
+/*
+ * Prefer 2 MiB large pages whenever size and both addresses are 2 MiB-aligned
+ * to conserve static boot tables and reduce TLB pressure.
+ */
 static unsigned int leaf_shift(uintptr_t va, uint64_t pa, size_t size)
 {
     return size >= X86_LARGE_PAGE_SIZE && !((va | pa) % X86_LARGE_PAGE_SIZE)
@@ -166,6 +197,7 @@ static bool map_boot_range(struct boot_paging *paging, uint64_t va, uint64_t pa,
     return true;
 }
 
+/* Map physical range [@pa, @pa + @size) into the 64 TiB high-half direct map. */
 static bool map_direct_range(struct boot_paging *paging, uint64_t pa, uint64_t size, uint64_t flags)
 {
     return pa < X86_DIRECT_MAP_SIZE && size <= X86_DIRECT_MAP_SIZE - pa &&
@@ -178,6 +210,7 @@ static bool map_boot_aliases(struct boot_paging *paging, uint64_t pa, uint64_t s
     return map_direct_range(paging, pa, size, flags) && map_boot_range(paging, pa, pa, size, flags);
 }
 
+/* memblock_for_each_free_range() callback: map free physical RAM RW and NX. */
 static bool map_ram(u64 start_pfn, u64 end_pfn, void *data)
 {
     struct boot_paging *paging = data;
@@ -188,6 +221,11 @@ static bool map_ram(u64 start_pfn, u64 end_pfn, void *data)
     return paging->ram_mapped;
 }
 
+/*
+ * Enable EFER.NXE before loading CR3 so PTE_NX (bit 63) is interpreted as
+ * execute-disable rather than a reserved bit, and enable CR0.WP so ring 0
+ * honors read-only mappings.
+ */
 static void activate_tables(uint64_t root)
 {
     uint64_t efer = x86_read_msr(MSR_EFER) | EFER_NXE;
@@ -208,7 +246,7 @@ const char *x86_paging_init(const struct x86_boot_info *info)
     uint64_t data = (uintptr_t)_kernel_data;
     uint64_t end = (uintptr_t)_kernel_end;
 
-    //检查校验
+    /* Verify 4-level paging, NX support, physical address width, and kernel layout. */
     __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
     if (cr4 & CR4_LA57)
         return "firmware handoff is using five-level paging";
@@ -227,7 +265,7 @@ const char *x86_paging_init(const struct x86_boot_info *info)
         !(start < rodata && rodata < data && data < end) || end > X86_DIRECT_MAP_SIZE)
         return "invalid kernel segment layout";
 
-    //分配根页表
+    /* Allocate the kernel PML4 root from the static boot table pool. */
     struct boot_paging paging = {
         .physical_limit = UINT64_C(1) << physical_bits,
         .ram_mapped = true,
@@ -247,7 +285,7 @@ const char *x86_paging_init(const struct x86_boot_info *info)
         !map_boot_aliases(&paging, info->memory_map.base, info->memory_map.size, PTE_NX))
         return "cannot map early boot data";
 
-    //把空闲 RAM 映射到直接映射区
+    /* Map all free physical RAM into the high-half direct map. */
     memblock_for_each_free_range(&boot_memblock, map_ram, &paging);
     if (!paging.ram_mapped)
         return "RAM layout does not fit the boot page tables";
@@ -262,7 +300,11 @@ void x86_paging_finish(void)
 {
     struct x86_page_table *root = arch_phys_to_virt(kernel_paging.root_pa);
 
-    /* The boot processor is now executing entirely on the high aliases. */
+    /*
+     * The boot processor is now executing entirely on the high aliases.
+     * Clear the temporary low-half identity entries and reload the same CR3
+     * to flush stale non-global TLB and paging-structure cache entries.
+     */
     memset(root->entries, 0, sizeof(root->entries) / 2);
     write_cr3(kernel_paging.root_pa);
 }
@@ -282,6 +324,12 @@ uintptr_t arch_user_limit(void)
     return X86_USER_LIMIT;
 }
 
+/*
+ * Allocate a new user root PML4 in kernel direct-map RAM (supervisor-only).
+ * The user low half starts empty; the high half shallow-copies the kernel
+ * PML4 entries so all roots share the kernel's lower-level page tables
+ * (including pinned kernel subtrees such as the I/O PDPT).
+ */
 struct arch_pgd *arch_pgd_alloc(void)
 {
     const unsigned int half = PT_ENTRIES / 2;
@@ -305,6 +353,7 @@ static uint64_t pgd_phys(const struct arch_pgd *pgd)
     return phys;
 }
 
+/* Return true if @pgd is the root table currently loaded in CR3. */
 static bool pgd_active(const struct arch_pgd *pgd)
 {
     return (x86_read_cr3() & PTE_ADDRESS_MASK) == pgd_phys(pgd);
@@ -312,16 +361,28 @@ static bool pgd_active(const struct arch_pgd *pgd)
 
 void arch_pgd_activate(struct arch_pgd *pgd)
 {
-    /* Every root uses PCID zero and a flushing CR3 write. */
+    /*
+     * Every root uses PCID zero and a flushing CR3 write.
+     * Passing NULL switches back to the kernel-only root.
+     */
     write_cr3(pgd ? pgd_phys(pgd) : kernel_paging.root_pa);
 }
 
+/* Invalidate the TLB entry for @va without flushing the entire CR3 context. */
 static void invalidate_page(uintptr_t va)
 {
     __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
 }
 
-/* Install a leaf atomically, building missing descendants before publishing them. */
+/*
+ * Recursively walk from @table at level @shift down to @leaf_shift and install
+ * the pre-built @leaf PTE (pa | flags).
+ *
+ * Missing child tables are allocated via alloc_pages(0) and fully populated
+ * before publishing the parent entry, so an OOM failure unwinds cleanly without
+ * leaving empty intermediate tables behind. Existing present leaves are never
+ * overwritten.
+ */
 static bool map_runtime_leaf(struct x86_page_table *table, uintptr_t va, unsigned int shift,
                              unsigned int leaf_shift, uint64_t leaf)
 {
@@ -376,6 +437,13 @@ bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
     return true;
 }
 
+/*
+ * Software 4-level page-table walk for user address @va.
+ *
+ * Returns a pointer to the 4 KiB leaf PTE slot (or NULL if unmapped or not
+ * user-accessible) and optionally stores the effective permissions intersected
+ * across all four levels (matching hardware rules) plus PGD_COW in *@access.
+ */
 static const uint64_t *find_user_leaf(const struct arch_pgd *pgd, uintptr_t va,
                                       unsigned int *access)
 {
@@ -414,11 +482,21 @@ struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
     return entry ? virt_to_page(arch_phys_to_virt(*entry & PTE_ADDRESS_MASK)) : NULL;
 }
 
+/*
+ * Downgrade a writable user leaf to read-only and tag it with PTE_COW for fork.
+ * Purely read-only (and already COW-tagged) leaves are preserved unchanged.
+ */
 static uint64_t write_protect(uint64_t entry)
 {
     return (entry & PTE_WRITABLE) ? (entry & ~PTE_WRITABLE) | PTE_COW : entry;
 }
 
+/*
+ * Recursively clone user-half page tables from @entry into @dst for fork.
+ * Intermediate tables are freshly allocated for the child, while 4 KiB leaf
+ * frames are shared with bumped refcounts and COW write protection.
+ * Only @dst is mutated here so @src remains intact if an OOM aborts fork.
+ */
 static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
 {
     if (!(entry & PTE_PRESENT))
@@ -501,6 +579,15 @@ static bool table_empty(const struct x86_page_table *table)
     return true;
 }
 
+/*
+ * Recursively unmap [@start, @end) from @table at level @shift, clearing leaf
+ * PTEs and reclaiming any intermediate page table that becomes empty.
+ *
+ * When @active is true, TLB and paging-structure caches are invalidated after
+ * clearing each slot and before releasing its frame. Both empty child tables
+ * and user leaf frames are released via put_page(); kernel I/O leaf frames
+ * (!child && !user) point to MMIO/firmware addresses and must not be freed.
+ */
 static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift,
                                 uintptr_t start, uintptr_t end, bool active, bool user)
 {
@@ -561,6 +648,11 @@ uint64_t x86_physical_limit(void)
     return kernel_paging.physical_limit;
 }
 
+/*
+ * Allocate and pin a supervisor-only, NX PDPT at the unused high-half PML4
+ * slot for @base. Must run before arch_pgd_alloc() so every user root copies
+ * this PML4 entry and observes later subtree mappings automatically.
+ */
 struct x86_page_table *x86_alloc_kernel_data_pdpt(uintptr_t base)
 {
     struct x86_page_table *root = arch_phys_to_virt(kernel_paging.root_pa);
