@@ -14,8 +14,6 @@ task 按照优先级进行调度
 
 /disk/bin/child 感觉没什么用，不应该存在
 
-/tmp/fd-demo 感觉没什么用，不应该存在
-
 日志
 
 x86 的磁盘持久化
@@ -33,8 +31,6 @@ map_boot_leaf() 和 map_runtime_leaf() 的差异
 ## 用户程序
 
 C语言编译器
-
-在 G31XC-N100 与 Mac 串口上复测 `cat init` 和发送中按 Ctrl-C。中断发送已通过 [x86-64 QEMU 回归](BUILD.md#x86-64)。
 
 ## 网络
 

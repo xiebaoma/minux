@@ -257,6 +257,37 @@ static void test_file_status_flags(void)
 	REQUIRE(close(tty) == 0);
 }
 
+static void test_shared_fd_across_exec(void)
+{
+	const char *path = "/tmp/libc-shared-fd";
+	char fd_arg[16];
+	char ch = 0;
+	int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+
+	REQUIRE(fd >= 0 && write(fd, "abc", 3) == 3 && close(fd) == 0);
+	int shared = open(path, O_RDONLY);
+	int independent = open(path, O_RDONLY);
+	REQUIRE(shared >= 0 && independent >= 0);
+	REQUIRE(read(shared, &ch, 1) == 1 && ch == 'a');
+	REQUIRE(read(independent, &ch, 1) == 1 && ch == 'a');
+	REQUIRE(close(independent) == 0);
+
+	REQUIRE(snprintf(fd_arg, sizeof(fd_arg), "%d", shared) > 0);
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		char *child_argv[] = { "/test/libc", "--read-fd", fd_arg, NULL };
+
+		execve(child_argv[0], child_argv, NULL);
+		_exit(127);
+	}
+	int status = -1;
+	REQUIRE(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	REQUIRE(read(shared, &ch, 1) == 1 && ch == 'c');
+	REQUIRE(read(shared, &ch, 1) == 0);
+	REQUIRE(close(shared) == 0 && unlink(path) == 0);
+}
+
 static void test_formatting(void)
 {
 	char buf[128];
@@ -521,10 +552,20 @@ static void test_regex(void)
 	REQUIRE(regerror(REG_EBRACK, NULL, errbuf, sizeof(errbuf)) > 1 && errbuf[0] != '\0');
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	if (argc == 3 && !strcmp(argv[1], "--read-fd")) {
+		char *end = NULL;
+		long fd = strtol(argv[2], &end, 10);
+		char ch = 0;
+
+		REQUIRE(end && *end == '\0' && fd >= 0 && fd <= INT_MAX);
+		REQUIRE(read((int)fd, &ch, 1) == 1 && ch == 'b');
+		return 0;
+	}
 	test_stdio_streams();
 	test_file_status_flags();
+	test_shared_fd_across_exec();
 	test_formatting();
 	test_helpers();
 	test_regex();
