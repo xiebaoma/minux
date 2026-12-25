@@ -1,6 +1,5 @@
 #include <asm/unistd.h>
 #include <minux/buddy.h>
-#include <minux/console.h>
 #include <minux/elf.h>
 #include <minux/errno.h>
 #include <minux/fs.h>
@@ -17,6 +16,7 @@
 #include <minux/syscall.h>
 #include <minux/task.h>
 #include <minux/timer.h>
+#include <minux/tty.h>
 #include "../paging.h"
 #include "../trap.h"
 #include "user_probe.h"

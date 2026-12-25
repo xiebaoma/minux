@@ -413,6 +413,7 @@ wait_probe_tty:
     li      t0, 0x0a75
     bne     t0, t1, .Lfail
     tty_read sp, 8, -EAGAIN
+    probe_action WAIT_PROBE_TTY_TX
     j       .Ldone
 
     .globl wait_probe_files

@@ -34,7 +34,7 @@ map_boot_leaf() 和 map_runtime_leaf() 的差异
 
 C语言编译器
 
-cat init 在 Mac 串口卡死
+在 G31XC-N100 与 Mac 串口上复测 `cat init` 和发送中按 Ctrl-C。中断发送已通过 [x86-64 QEMU 回归](BUILD.md#x86-64)。
 
 ## 网络
 

@@ -1,5 +1,6 @@
 #include <minux/console.h>
 #include <minux/printk.h>
+#include <minux/uart16550.h>
 #include "acpi.h"
 #include "cpu.h"
 #include "ioapic.h"
@@ -7,36 +8,35 @@
 #include "timer.h"
 #include "trap.h"
 
-#define UART_DATA 0
-#define UART_INTERRUPT_ENABLE 1
-#define UART_FIFO_CONTROL 2
-#define UART_LINE_CONTROL 3
-#define UART_MODEM_CONTROL 4
-#define UART_LINE_STATUS 5
-#define UART_DLAB 0x80
 #define UART_8N1 0x03
-#define UART_RX_READY 0x01
-#define UART_TX_EMPTY 0x20
-#define UART_IER_RX 0x01
-#define UART_MCR_OUT2 0x08
+
+u8 uart_read_reg(unsigned int reg)
+{
+    return x86_inb(X86_COM1_PORT + reg);
+}
+
+void uart_write_reg(unsigned int reg, u8 value)
+{
+    x86_outb(X86_COM1_PORT + reg, value);
+}
 
 void x86_serial_init(void)
 {
-    x86_outb(X86_COM1_PORT + UART_LINE_CONTROL, UART_8N1);
-    x86_outb(X86_COM1_PORT + UART_INTERRUPT_ENABLE, 0);
-    x86_outb(X86_COM1_PORT + UART_LINE_CONTROL, UART_DLAB);
-    x86_outb(X86_COM1_PORT + UART_DATA, 1); /* 115200 baud. */
-    x86_outb(X86_COM1_PORT + UART_INTERRUPT_ENABLE, 0);
-    x86_outb(X86_COM1_PORT + UART_LINE_CONTROL, UART_8N1);
-    x86_outb(X86_COM1_PORT + UART_FIFO_CONTROL, 0x07); /* Enable and clear FIFOs. */
-    x86_outb(X86_COM1_PORT + UART_MODEM_CONTROL, 0x03); /* DTR and RTS. */
+    uart_write_reg(UART_LCR, UART_8N1);
+    uart_write_reg(UART_IER, 0);
+    uart_write_reg(UART_LCR, UART_LCR_DLAB);
+    uart_write_reg(UART_DATA, 1); /* 115200 baud. */
+    uart_write_reg(UART_IER, 0);
+    uart_write_reg(UART_LCR, UART_8N1);
+    uart_write_reg(UART_FCR, 0x07); /* Enable and clear FIFOs. */
+    uart_write_reg(UART_MCR, 0x03); /* DTR and RTS. */
 }
 
 static void serial_putc(char byte)
 {
-    while (!(x86_inb(X86_COM1_PORT + UART_LINE_STATUS) & UART_TX_EMPTY))
+    while (!(uart_read_reg(UART_LSR) & UART_LSR_THRE))
         __asm__ volatile("pause");
-    x86_outb(X86_COM1_PORT + UART_DATA, (uint8_t)byte);
+    uart_write_reg(UART_DATA, (uint8_t)byte);
 }
 
 void x86_serial_write(const char *message)
@@ -54,21 +54,17 @@ void early_console_write(const char *message, size_t size)
     }
 }
 
-void x86_com1_enable_rx(const struct x86_acpi_platform *platform)
+void x86_com1_enable_irqs(const struct x86_acpi_platform *platform)
 {
     x86_ioapic_route(platform->com1_ioapic, platform->com1_pin, platform->apic_id,
                      X86_VECTOR_COM1, platform->com1_irq_flags);
-    /* OUT2 gates the UART's IRQ on PC hardware. Enable only receive interrupts. */
-    x86_outb(X86_COM1_PORT + UART_MODEM_CONTROL,
-             x86_inb(X86_COM1_PORT + UART_MODEM_CONTROL) | UART_MCR_OUT2);
-    x86_outb(X86_COM1_PORT + UART_INTERRUPT_ENABLE, UART_IER_RX);
+    uart16550_enable_irqs();
     pr_info("Minux: COM1 IRQ %u -> GSI %u, I/O APIC pin %u, vector 0x%x\n",
             X86_COM1_IRQ, platform->com1_gsi, platform->com1_pin, X86_VECTOR_COM1);
 }
 
 void x86_com1_interrupt(void)
 {
-    while (x86_inb(X86_COM1_PORT + UART_LINE_STATUS) & UART_RX_READY)
-        tty_receive_char(x86_inb(X86_COM1_PORT + UART_DATA));
+    uart16550_interrupt();
     x86_lapic_eoi();
 }

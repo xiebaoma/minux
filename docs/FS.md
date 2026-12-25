@@ -49,13 +49,13 @@
 
 `pipe2(fds, O_NONBLOCK)` 同时为两端开启非阻塞模式。空管道有存活写端时读立即返回 `-EAGAIN`。不超过 4096 字节的写入需要一次容纳全部字节，空间不足时返回 `-EAGAIN`。更大的写入可以按剩余空间短写，空间为零时返回 `-EAGAIN`。EOF 与 `-EPIPE` 仍由对端关闭触发。
 
-非阻塞 TTY 读在无可读取输入时返回 `-EAGAIN`。规范模式等换行或 Ctrl-D 提交输入，原始模式收到字节即可读取。提示符下的 Tab 补齐仍通过 TTY ioctl 处理。
+非阻塞 TTY 读在无可读取输入时返回 `-EAGAIN`。规范模式等换行或 Ctrl-D 提交输入，原始模式收到字节即可读取。非阻塞写在发送队列没有空间时返回 `-EAGAIN`，有空间时可以短写。
 
 ### v3.2 多路复用
 
 libc 的 `<poll.h>` 提供 `ppoll(fds, nfds, timeout, sigmask)`。每次调用最多检查 64 项，返回 `revents` 非零的项数。负 fd 被跳过，无效的非负 fd 返回 `POLLNVAL`。错误与挂断状态可直接写入 `revents`，普通事件由 `events` 选择。零超时立即检查，正超时到期返回 0，`NULL` 超时表示无限等待。libc 传给原始系统调用的是超时副本。
 
-管道读端有数据时报 `POLLIN`，最后一个写端关闭时报 `POLLHUP`，两种状态可以同时出现。写端有空间时报 `POLLOUT`，最后一个读端关闭时报 `POLLERR`。TTY 输入按 `read` 的就绪条件报告，规范模式下换行和 Ctrl-D 提交后可读，原始模式下收到字节即可读。TTY 输出始终可写，普通文件的读写事件始终就绪。 [定时等待与信号掩码](SCHED.md#v32-单调时钟与定时等待)
+管道读端有数据时报 `POLLIN`，最后一个写端关闭时报 `POLLHUP`，两种状态可以同时出现。写端有空间时报 `POLLOUT`，最后一个读端关闭时报 `POLLERR`。TTY 输入按 `read` 的就绪条件报告，规范模式下换行和 Ctrl-D 提交后可读，原始模式下收到字节即可读。TTY 只在发送队列还有用户可用空间时报告 `POLLOUT` 和 `POLLWRNORM`。普通文件的读写事件始终就绪。 [定时等待与信号掩码](SCHED.md#v32-单调时钟与定时等待)
 
 ## v3.2 只读 procfs
 
@@ -89,11 +89,13 @@ Minux libc 提供带缓冲的 `FILE` 标准流（`stdin`/`stdout`/`stderr`、`fo
 
 ## 串口按行输入与前台进程组
 
-内核在启动 `/init` 时将控制台前台进程组 `tty_fg_pgrp` 设为其 `pgid`。`ioctl`（29）通过 `stream_operations->ioctl` 在 `/dev/console` 上支持 `TIOCGPGRP`（`0x540f`）、`TIOCSPGRP`（`0x5410`，要求 `pgrp > 0` 且对应进程组存在，否则分别返回 `-EINVAL` 或 `-ESRCH`）以及 `TIOCGWINSZ`（`0x5413`，串口没有真实窗口尺寸，返回 80×24 的默认值供工具排版）；对普通文件、目录、管道或未知命令调用 `ioctl` 返回 `-ENOTTY`。libc 据此提供 `tcgetpgrp`、`tcsetpgrp` 与 `isatty`。
+[控制台设备](../fs/console.c) 将读写、`poll` 和 `ioctl` 接到 TTY。启动 `/init` 时内核把它的进程组设为前台组。`TIOCGPGRP`、`TIOCSPGRP` 支持查询与交接前台组。设置非正组号返回 `-EINVAL`，组不存在时返回 `-ESRCH`。`TIOCGWINSZ` 报告 80×24，未知命令返回 `-ENOTTY`。libc 据此实现 `tcgetpgrp`、`tcsetpgrp` 和 `isatty`。
 
-UART 接收中断把字节交给 TTY。左右方向键在当前未提交的行内移动光标。输入字符会插在光标处，退格（BS 或 DEL）删除光标左侧的字符。行内编辑时，TTY 重绘这一行并将光标放回编辑位置。回车或 LF 提交一行，唤醒等待输入的读者。`read(0, …)` 使用可中断等待，每次最多返回一行并保留换行符；被未忽略信号打断时返回 `-EINTR` 且不消费输入环中的字节。缓冲区较小时，剩余部分留给下一次读取。
+[TTY 输入规程](../drivers/tty/tty.c) 在规范模式下即时回显，BS 和 DEL 删除行尾字符，回车或 LF 提交一行。512 字节的输入环为换行或 Ctrl-D 预留一个位置。`read` 每次最多取一行并保留换行符，读不完的部分留待下次读取。Ctrl-D 提交此前的字节，空行首的 Ctrl-D 使一次读取返回 0。Ctrl-C 清空输入、回显 `^C` 并向前台进程组发送 `SIGINT`。
 
-Ctrl-C（`0x03`）清空输入环、回显 `^C\n`，并向前台进程组 `tty_fg_pgrp` 广播 `SIGINT`。Ctrl-D 提交当前行，读者只收到此前输入的字节。空行首的 Ctrl-D 使一次非零长度读取返回 0，因此无参数的 `cat` 会退出。TTY 的 512 字节环形队列由已提交的行和正在编辑的行共用。空队列最多接受 511 个普通字节，留一个位置给换行或 Ctrl-D。超过容量的输入字符会被忽略。[TTY 实现](../fs/console.c)
+`TIOCGMODE` 和 `TIOCSMODE` 查询与切换输入模式。两种原始模式都逐字节交付输入并关闭内核回显。`vim` 使用的 `MINUX_TTY_RAW` 保留 Ctrl-C 信号。[交互式 shell](../user/sh_edit.c) 仅在读命令时使用 `MINUX_TTY_RAW_NOISIG`，自行处理 Ctrl-C、方向键、UTF-8 行编辑、16 条历史和 Tab 补全。执行命令前 shell 恢复原模式，提前输入的字节仍可由前台作业读取。原始模式的持有者异常退出时，内核恢复规范模式。
+
+[TTY 输出队列](../drivers/tty/output.c) 保存 2048 个原始字节，其中 128 个位置预留给回显、终端恢复和日志。用户写满队列后进入可中断等待，发送中断腾出空间时唤醒写者和 `ppoll`。若遇到信号或用户内存错误，已经写入的字节数优先返回，零进度才返回 `-EINTR` 或 `-EFAULT`。出队时将 LF 扩展成 CRLF，其余字节原样发送。中断回显不睡眠，预留空间也耗尽时会跳过回显，仍处理输入和信号。
 
 ## 从 ext2 文件偏移到扇区
 

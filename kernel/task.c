@@ -1,6 +1,5 @@
 #include <minux/buddy.h>
 #include <minux/bug.h>
-#include <minux/console.h>
 #include <minux/errno.h>
 #include <minux/irq.h>
 #include <minux/limits.h>
@@ -12,6 +11,7 @@
 #include <minux/string.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
+#include <minux/tty.h>
 #include <minux/wait.h>
 #include "task_internal.h"
 

@@ -45,7 +45,7 @@ USER_LDFLAGS := -T $(USER_LDSCRIPT) $(ARCH_LDFLAGS) -s
 
 # 自动收集这些目录下的源文件：新建 .c 文件后无需改 Makefile。
 # 链接顺序无所谓：_start 位于 .text.entry 段，链接脚本保证它排在最前。
-SRC_DIRS := $(ARCH_DIR) init lib kernel mm fs block net $(ARCH_DRIVER_DIRS)
+SRC_DIRS := $(ARCH_DIR) init lib kernel mm fs block net drivers/tty $(ARCH_DRIVER_DIRS)
 SRCS := $(foreach d,$(SRC_DIRS),$(wildcard $(d)/*.c $(d)/*.S))
 ifeq ($(TEST),1)
 SRCS     += $(wildcard tests/*.c) $(ARCH_TEST_SRCS)
@@ -177,7 +177,7 @@ USER_LIBDIR := $(BUILD)/user/libc
 USER_CRT := $(BUILD)/$(ARCH_CRT_SRC:.S=.o)
 USER_SYSCALLS := $(BUILD)/$(ARCH_SYSCALLS_SRC:.S=.o)
 USER_OBJS := $(addprefix $(BUILD)/user/,$(addsuffix .o,$(USER_COMMANDS)))
-USER_OBJS += $(BUILD)/user/sh_parse.o $(BUILD)/user/sh_complete.o
+USER_OBJS += $(BUILD)/user/sh_edit.o $(BUILD)/user/sh_parse.o $(BUILD)/user/sh_complete.o
 USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o \
                        $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o \
                        $(BUILD)/tests/user/cksum.o $(BUILD)/tests/user/libc.o \
@@ -195,11 +195,12 @@ $(USER_LIBDIR)/libc.a: $(LIBC_OBJS)
 	rm -f $@
 	$(AR) rcs $@ $^
 
+$(ROOTDIR)/bin/sh: $(BUILD)/user/sh_edit.o
 $(ROOTDIR)/bin/sh $(ROOTDIR)/test/commands: $(BUILD)/user/sh_parse.o $(BUILD)/user/sh_complete.o
 $(ROOTDIR)/test/commands: USER_LDFLAGS += --wrap=write
 
 # 在第二次 fork 处精确重现建组中断或启动失败，运行同一份 shell 执行器。
-$(ROOTDIR)/test/sh: $(USER_CRT) $(BUILD)/user/sh.o $(BUILD)/user/sh_parse.o $(BUILD)/user/sh_complete.o $(BUILD)/tests/user/sh_fork.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
+$(ROOTDIR)/test/sh: $(USER_CRT) $(BUILD)/user/sh.o $(BUILD)/user/sh_edit.o $(BUILD)/user/sh_parse.o $(BUILD)/user/sh_complete.o $(BUILD)/tests/user/sh_fork.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) --wrap=fork -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 

@@ -1,6 +1,5 @@
 #include <asm/elf.h>
 #include <minux/buddy.h>
-#include <minux/console.h>
 #include <minux/elf.h>
 #include <minux/errno.h>
 #include <minux/fs.h>
@@ -15,6 +14,7 @@
 #include <minux/switch_to.h>
 #include <minux/syscall.h>
 #include <minux/task.h>
+#include <minux/tty.h>
 #include <minux/uaccess.h>
 
 #define EXEC_MAX_STRINGS 32

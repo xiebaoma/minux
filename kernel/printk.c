@@ -5,7 +5,7 @@
  *   - 支持 KERN_EMERG ~ KERN_DEBUG 日志级别
  *   - 支持 console_loglevel 过滤
  *   - 使用 vsnprintf 格式化字符串
- *   - 通过 early_console_write 输出到早期控制台
+ *   - 普通日志与 TTY 输出保持顺序，紧急日志直接使用早期控制台
  *   - 使用栈上缓冲区，避免静态缓冲区的重入问题
  *
  * 暂不支持：
@@ -60,7 +60,7 @@ int printk(const char *fmt, ...)
 	if (len >= sizeof(buf))
 		len = sizeof(buf) - 1;
 
-	early_console_write(buf, len);
+	console_write_log(buf, len, level == 0);
 
 	return (int)len;
 }
