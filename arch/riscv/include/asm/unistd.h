@@ -27,6 +27,7 @@
 #define __NR_rt_sigaction   134
 #define __NR_rt_sigprocmask 135
 #define __NR_rt_sigpending  136
+#define __NR_reboot         142
 #define __NR_setpgid        154
 #define __NR_getpgid        155
 #define __NR_getpid         172

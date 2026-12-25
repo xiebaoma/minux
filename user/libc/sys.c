@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <stddef.h>
@@ -401,4 +402,10 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
 int munmap(void *addr, size_t len)
 {
 	return __syscall_ret(__syscall2(__NR_munmap, (long)addr, len));
+}
+
+int reboot(int cmd)
+{
+	return __syscall_ret(__syscall4(__NR_reboot, (long)LINUX_REBOOT_MAGIC1,
+					(long)LINUX_REBOOT_MAGIC2, (unsigned int)cmd, 0));
 }

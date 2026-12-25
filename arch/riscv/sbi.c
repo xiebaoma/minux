@@ -33,12 +33,22 @@ long sbi_set_timer(u64 deadline)
 			 (unsigned long)deadline, 0).error;
 }
 
-void sbi_shutdown(void)
+static void __attribute__((noreturn))
+sbi_system_reset(unsigned long type, unsigned long reason)
 {
-	sbi_ecall(SBI_EXT_SRST, SBI_SRST_RESET,
-		  SBI_SRST_TYPE_SHUTDOWN, SBI_SRST_REASON_NONE);
+	sbi_ecall(SBI_EXT_SRST, SBI_SRST_RESET, type, reason);
 
-	/* 关机失败时不能返回，原地停住 */
+	/* 关机或重启失败时不能返回，原地停住 */
 	for (;;)
 		asm volatile("wfi");
+}
+
+void sbi_shutdown(void)
+{
+	sbi_system_reset(SBI_SRST_TYPE_SHUTDOWN, SBI_SRST_REASON_NONE);
+}
+
+void sbi_reboot(void)
+{
+	sbi_system_reset(SBI_SRST_TYPE_COLD_REBOOT, SBI_SRST_REASON_NONE);
 }

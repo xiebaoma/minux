@@ -23,5 +23,6 @@ void tty_bind_output(void (*set_tx_irq)(bool));
 void tty_receive_char(u8 ch);
 size_t tty_tx_pull(u8 *buf, size_t capacity);
 void tty_echo(const char *buf, size_t len);
+void tty_flush_output(void);
 
 #endif
