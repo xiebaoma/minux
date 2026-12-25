@@ -431,6 +431,12 @@ def run(args, net=None, peer=None, reply=None):
             exited = wait_for(b": exit 0\r\n", restored)
             prompt = wait_for(PROMPT, exited)
 
+        # Boot must leave /tmp clean (no leftover /tmp/fd-demo).
+        tmp_listing = command_output(b"ls -a /tmp")
+        if not re.search(rb"user task (\d+): exec /bin/ls\r\n\.  \.\.\r\nuser task \1: exit 0\r\n",
+                         tmp_listing):
+            raise RuntimeError(f"expected /tmp to start empty without /tmp/fd-demo: {tmp_listing!r}")
+
         # New file: arrows are parsed by vim, erase/Enter edit data, and :w writes exact bytes.
         screen = open_vim(b"/tmp/vim-test", b"[New File]")
         send(b"iabc\x1b[D\x7f\rB\t\x1b[A\x1b[B\x1b[C\x1b[D\x1b:w\r")
@@ -926,7 +932,7 @@ def run(args, net=None, peer=None, reply=None):
     print("Pre-buddy kernel, DTB and firmware reservations passed")
     print("Boot disk, rootfs, interrupt setup and /init startup order passed")
     print("Minux libc startup, argv/envp, write and main returning 37 passed")
-    print("/tmp ramfs I/O, independent opens and shared fd across fork/exec passed")
+    print("/tmp starts empty without /tmp/fd-demo")
     print(f"/init reaped /disk/bin/child with expected exit code {expected.decode()}")
     print("anonymous pipe, EOF and stdout via /dev/console passed")
     print("UART/PLIC, canonical stdin, echo, erase and Ctrl-D integration test passed")
