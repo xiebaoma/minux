@@ -87,7 +87,8 @@ def boot(args, target, log_dir):
         try:
             yield terminal
         except Exception:
-            print(terminal.output[-5000:].decode(errors="replace"), flush=True)
+            tail = bytes(terminal.output[-5000:])
+            print(repr(tail) if b"\0" in tail else tail.decode(errors="replace"), flush=True)
             raise
         finally:
             if proc.poll() is None:
@@ -101,9 +102,43 @@ def boot(args, target, log_dir):
             log.write_bytes(terminal.output)
 
 
-def test_shell(terminal):
+def test_serial_tx(terminal, init):
+    # Match the complete ELF, including NULs and control bytes, after TTY ONLCR.
+    payload = init.replace(b"\n", b"\r\n")
+    start = len(terminal.output)
+    terminal.send(b"cat init\r")
+    start = terminal.wait_for(b"cat init\r\n", start)
+    end = terminal.wait_for(PROMPT, start, timeout=15) - len(PROMPT)
+    if terminal.output[start:end] != payload:
+        raise RuntimeError(f"cat init: expected {len(payload)} bytes on COM1, got {end - start}")
+
+    # Wait for actual TX progress before injecting RX on the same IRQ.
+    command = b"cat" + b" init" * 16
+    start = len(terminal.output)
+    terminal.send(command + b"\r")
+    start = terminal.wait_for(command + b"\r\n", start)
+    terminal.wait_for(payload[:4096], start)
+    terminal.send(b"\x03")
+    end = terminal.wait_for(PROMPT, start, timeout=5)
+    reply = terminal.output[start:end]
+    if len(reply) >= 16 * len(payload) or b"^C\r\n" not in reply or b": signal 2\r\n" not in reply:
+        raise RuntimeError("Ctrl-C failed to interrupt COM1 output")
+    terminal.command(b"echo tx-recovered", b"tx-recovered")
+    print(f"[       OK ] COM1 cat init ({len(payload)} bytes), Ctrl-C during TX and recovery", flush=True)
+
+
+def test_shell(terminal, init):
     route = terminal.wait_for(b"Minux: COM1 IRQ 4 -> GSI 4, I/O APIC pin 4, vector 0x24")
     terminal.wait_for(PROMPT, route)
+    test_serial_tx(terminal, init)
+    terminal.command(b"ec\tuser-edit", b"user-edit")
+    terminal.command(b"\x1b[A", b"user-edit")
+    # A single UART burst can contain the shell command and its child's input.
+    start = len(terminal.output)
+    terminal.send(b"cat\rtype-ahead\r\x04")
+    end = terminal.wait_for(PROMPT, start, timeout=5)
+    if terminal.output[start:end].count(b"type-ahead\r\n") != 2:
+        raise RuntimeError("shell lost input during canonical mode handoff to cat")
     terminal.command(b"ls /", b"bin  dev  init  proc  tmp")
     terminal.command(b"echo ok | wc -l", b"1")
 
@@ -331,7 +366,7 @@ def run(args):
     print(f"[ x86-64 QEMU {args.memory} ]", flush=True)
     with boot(args, "", log_dir) as terminal:
         terminal.wait_for(timer)
-        test_shell(terminal)
+        test_shell(terminal, (args.build_dir / "rootfs/init").read_bytes())
     test_pci(args, log_dir)
     with boot(args, "fault-test", log_dir) as terminal:
         test_fault(terminal)

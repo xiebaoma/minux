@@ -42,6 +42,8 @@ make ARCH=x86_64 run
 
 构建 UEFI 引导器 `build-x86_64/BOOTX64.EFI`、内核 `build-x86_64/minux.elf` 和 FAT32 启动镜像 `build-x86_64/boot-fat32.img`，以只读虚拟 USB 方式在 QEMU `q35` + OVMF 下启动，COM1 串口接入当前终端。
 
+实机串口使用 115200、8N1。用 macOS 串口工具验证 `cat init` 时，请关闭 XON/XOFF 软件流控。ELF 中含有 `0x13` 等控制字节，启用流控可能导致串口工具暂停发送按键。二进制数据也可能改变终端显示，建议用原始串口日志核对输出。
+
 常用命令：
 
 | 命令 | 说明 |
@@ -85,7 +87,7 @@ make test-ext2-persistence   # 仅运行 ext2 写入与重启持久化测试
 make ARCH=x86_64 test
 ```
 
-自动构建并冷启动正式镜像与 5 个自测镜像，通过 COM1 验证 shell、内存、缺页、时钟、调度和用户态功能。正式镜像额外使用含 PCIe 桥、多功能设备和两张模拟网卡的拓扑启动一次，通过 QMP 对照 PCI 功能、桥拓扑和 BAR 地址。原始串口日志保存在 `build-x86_64/test-logs/<内存大小>/`，PCI 枚举日志为 `pci.log`。
+自动构建并冷启动正式镜像与 5 个自测镜像，通过 COM1 验证 shell、内存、缺页、时钟、调度和用户态功能。串口回归会逐字节核对 `cat init`（按 TTY 规则将 LF 转成 CRLF），并检查连续发送时的 Ctrl-C 和后续命令。正式镜像额外使用含 PCIe 桥、多功能设备和两张模拟网卡的拓扑启动一次，通过 QMP 对照 PCI 功能、桥拓扑和 BAR 地址。原始串口日志保存在 `build-x86_64/test-logs/<内存大小>/`，PCI 枚举日志为 `pci.log`。
 
 时钟和调度自测使用 QEMU 的指令计数时钟，使高频调度 tick 和亚毫秒定时等待的验证具有可重复性。
 

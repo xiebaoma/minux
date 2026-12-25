@@ -38,7 +38,7 @@ Minux 需要同时支持 RISC-V（OpenSBI + FDT）和 x86-64（UEFI + ACPI + PCI
 | `kernel` / `firmware_blob` | 内核镜像物理区间 / DTB 物理区间 | ELF 加载区间 / 已校验的 ACPI RSDP 物理区间 |
 | `initramfs` | `/chosen/linux,initrd-start..end`（可选） | 内置 initramfs 随内核镜像加载，外部 initramfs 未设置 |
 | `cpus[]` / `boot_cpu` | `/cpus/cpu@*`（`hw_id` 为 `hartid`） | 目前登记启动 CPU 的 Local APIC ID |
-| `console` | `/soc/serial@10000000`（`ns16550a`，MMIO，IRQ 10） | COM1（`ns16550`，PIO `0x3f8`，轮询输出、I/O APIC 中断输入，IRQ 资源记录实际 GSI） |
+| `console` | `/soc/serial@10000000`（`ns16550a`，MMIO，IRQ 10） | COM1（`ns16550`，PIO `0x3f8`，I/O APIC 中断收发，IRQ 资源记录实际 GSI） |
 | `devices[]` | UART、8 个 `virtio-mmio` 槽、`goldfish-rtc` | COM1 |
 | `pci_hosts[]` | `/soc/pci@30000000`（ECAM `seg=0`, `bus 0..255`） | ACPI `MCFG` 的 segment、总线范围与 ECAM 物理窗口 |
 

@@ -10,7 +10,7 @@ struct x86_acpi_platform;
 
 void x86_serial_init(void);
 void x86_serial_write(const char *message);
-void x86_com1_enable_rx(const struct x86_acpi_platform *platform);
+void x86_com1_enable_irqs(const struct x86_acpi_platform *platform);
 void x86_com1_interrupt(void);
 
 #endif

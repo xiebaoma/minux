@@ -1,16 +1,20 @@
 #include <minux/buddy.h>
 #include <minux/console.h>
 #include <minux/errno.h>
+#include <minux/fcntl.h>
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/page.h>
+#include <minux/poll.h>
 #include <minux/ramfs.h>
 #include <minux/selftest.h>
+#include <minux/signal.h>
 #include <minux/slab.h>
 #include <minux/sprintf.h>
 #include <minux/string.h>
 #include <minux/task.h>
 #include <minux/timer.h>
+#include <minux/tty.h>
 #include <minux/virtio_net.h>
 #include <minux/wait.h>
 #include "test.h"
@@ -105,6 +109,75 @@ static long spawn_child(const char *entry, bool run_first)
 	return pid;
 }
 
+/* 此时硬件 IRQ 尚未开启，用手动取数的发送端稳定复现队列满。 */
+static bool tx_irq;
+
+static void set_tx_irq(bool enabled)
+{
+	tx_irq = enabled;
+}
+
+static void interrupt_writer(void *arg)
+{
+	struct task_struct *writer = arg;
+
+	check(writer->state == TASK_INTERRUPTIBLE, "tty: full queue puts the writer to sleep");
+	signal_send_pid(writer->pid, SIGINT);
+}
+
+static void drain_fifo(void *arg)
+{
+	struct task_struct *writer = arg;
+	unsigned long irq = arch_local_irq_save();
+	u8 buf[16];
+
+	check(writer->state == TASK_INTERRUPTIBLE, "tty: writer waits for TX space");
+	tty_tx_pull(buf, sizeof(buf));
+	arch_local_irq_restore(irq);
+}
+
+static void test_tty_tx(void)
+{
+	const struct stream_operations *ops = console_get_operations();
+	struct file file = { .access = O_WRONLY, .flags = O_NONBLOCK };
+	struct task_struct *self = task_current();
+	u8 buf[16];
+
+	tty_bind_output(set_tx_irq);
+	/* 探针的代码页是已映射的可读用户缓冲区。 */
+	ssize_t n = ops->write(&file, WAIT_PROBE_CODE, PAGE_SIZE);
+	check(n > 0 && (size_t)n < PAGE_SIZE && tx_irq, "tty: short nonblocking write starts TX");
+	check(!(ops->poll(&file, NULL) & POLLOUT) &&
+	      ops->write(&file, WAIT_PROBE_CODE, 1) == -EAGAIN,
+	      "tty: full queue clears POLLOUT and returns EAGAIN");
+	file.flags = 0;
+	/* 分别打断没有进展的写和已有部分进展的写。 */
+	for (int progress = 0; progress <= 1; progress++) {
+		if (progress)
+			tty_tx_pull(buf, sizeof(buf));
+		u64 saved = self->sig_pending;
+		struct task_struct *sender = task_create(interrupt_writer, self);
+		check(sender != NULL, "tty: create a signal sender");
+		if (!sender)
+			break;
+		ssize_t written = ops->write(&file, WAIT_PROBE_CODE, PAGE_SIZE);
+		check(progress ? written > 0 && written <= (ssize_t)sizeof(buf) : written == -EINTR,
+		      "tty: SIGINT preserves partial progress or returns EINTR");
+		self->sig_pending = saved;
+	}
+	check(task_create(drain_fifo, self) && ops->write(&file, WAIT_PROBE_CODE, 1) == 1,
+	      "tty: TX interrupt wakes a blocked writer");
+	check(ops->poll(&file, NULL) & POLLOUT, "tty: draining a FIFO restores POLLOUT");
+	while (tty_tx_pull(buf, sizeof(buf)))
+		;
+	check(!tx_irq, "tty: empty queue disables TX");
+	tty_echo("\n", 1);
+	check(tx_irq && tty_tx_pull(buf, 1) == 1 && buf[0] == '\r' && tx_irq &&
+	      tty_tx_pull(buf, 1) == 1 && buf[0] == '\n' && !tx_irq,
+	      "tty: echo restarts TX and CRLF can span interrupts");
+	tty_bind_output(NULL);
+}
+
 long selftest_user_wait(unsigned long action)
 {
 	struct task_struct *parent = task_current()->parent;
@@ -136,6 +209,9 @@ long selftest_user_wait(unsigned long action)
 	}
 	case WAIT_PROBE_TTY_NEWLINE:
 		tty_receive_char('\n');
+		return 0;
+	case WAIT_PROBE_TTY_TX:
+		test_tty_tx();
 		return 0;
 	default:
 		return -1;

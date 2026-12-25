@@ -8,6 +8,7 @@
 #define WAIT_PROBE_PARENT_DONE    4
 #define WAIT_PROBE_TTY_INTR       5
 #define WAIT_PROBE_TTY_NEWLINE    6
+#define WAIT_PROBE_TTY_TX         7
 
 #define FORK_PROBE_ROUNDS         8
 #define WAIT_PROBE_PAGE_BYTES     4096

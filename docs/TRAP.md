@@ -30,11 +30,13 @@ x86-64 的 `stat` 使用 144 字节布局，`st_nlink` 和 `st_blksize` 为 64 �
 
 x86-64 用户态 libc 提供 `user/libc/arch/x86_64/crt0.S`，按 System V AMD64 ABI 保持 `call main` 前 16 字节栈对齐、设置 `environ` 并将 `main` 返回值交给 `exit`，刷新缓冲流后调用 `_exit`。`syscalls.S` 将 C 7 参数 `__syscall6` 转为 Linux x86-64 `syscall` 约定。用户 C 程序采用 `-mgeneral-regs-only` 整数寄存器编译，浮点（x87）与 SIMD（SSE）指令经 `CR0.TS` 作为设备不可用异常终止对应用户任务。
 
-### x86-64 I/O APIC 与 COM1 接收
+### x86-64 I/O APIC 与 COM1 收发
 
 COM1 使用 PC 的 PIO 地址 `0x3f8` 和 ISA IRQ 4，以 115200 波特、8N1 初始化。内核从 ACPI MADT 读取 I/O APIC 寄存器地址、GSI 基址和 COM1 的中断源覆盖项，确定触发方式、极性与对应的重定向表项。先屏蔽固件留下的 I/O APIC 路由，完成 TTY、LAPIC 和 IDT 初始化后，将对应表项指向启动 CPU 的向量 `0x24`，再开启 UART 接收中断。
 
-`x86_com1_interrupt()` 在关中断时读空接收 FIFO，逐字节调用通用 `tty_receive_char()`，最后向 LAPIC 写 EOI。TTY 完成回显、行编辑、阻塞读唤醒和向前台进程组发送 SIGINT。QEMU q35 实测 IRQ 4 对应 GSI 4、I/O APIC pin 4，目标机器的 COM1 资源和实机路由待核对。 [v4.6 验收基线](BASELINE-v4.6.md)
+`x86_com1_interrupt()` 调用[共用 16550 驱动](../drivers/tty/uart16550.c)，循环读取 IIR，处理完挂起的收发事件后再向 LAPIC 写 EOI。RX 和接收超时中断将 FIFO 中的字节交给 `tty_receive_char()`。TTY 发送队列从空变为非空时打开 THRE 中断，发送 FIFO 空时一次装入最多 16 字节，未启用 FIFO 时只写一个字节。队列排空即关闭 THRE，始终保留 RX 中断。
+
+x86-64 系统调用入口会清除 IF。队列满时，写者通过 `wait_event_interruptible()` 让出 CPU，使其他任务或 idle 能接收串口中断。Ctrl-C 可通过 RX 中断向正在等待发送的前台组发送 `SIGINT`。[COM1 回归](../tests/test_qemu_x86.py) 核对 `cat init` 的完整输出，并在连续发送时注入 Ctrl-C。
 
 ## 系统调用与用户异常
 
@@ -46,7 +48,7 @@ U 模式的 `ecall` 进入 RISC-V 系统调用分发。Linux RV64 ABI 使用 `a7
 | 文件与管道 | `dup3`（24）、`fcntl`（25）、`close`（57）、`pipe2`（59）、`lseek`（62）、`read`（63）、`write`（64） | `dup3` 的 flags 需为 0。`fcntl` 支持 `F_GETFL` 和 `F_SETFL`。`pipe2` 支持 `O_NONBLOCK`，管道容量为 4096 字节。`lseek` 支持 `SEEK_SET`、`SEEK_CUR` 和 `SEEK_END`，对流设备返回 `-ESPIPE`。普通文件支持 `O_APPEND` 原子追加写。 [文件状态标志与非阻塞 I/O](FS.md#v32-文件状态标志与非阻塞-io) |
 | 多路复用 | `ppoll`（73） | 支持管道与 TTY 就绪、挂断及错误事件，以及 UDP 和 ICMP 数据报套接字的 `POLLIN`。支持相对超时和临时信号掩码。原始调用在传入掩码时要求第五个参数为 8 字节。 [多路复用](FS.md#v32-多路复用) |
 | IPv4 数据报 | `socket`（198）、`bind`（200）、`sendto`（206）、`recvfrom`（207） | `AF_INET`、`SOCK_DGRAM` 支持 `SOCK_NONBLOCK`，协议可用 `0`（UDP）、`IPPROTO_UDP` 或 `IPPROTO_ICMP`。每个套接字的接收队列最多容纳 16 个数据报，支持 `MSG_DONTWAIT` 和接收端的 `MSG_TRUNC`。最后一个 fd 引用关闭时释放绑定和待收数据报。 |
-| 控制台 | `ioctl`（29） | 串口 TTY 支持 `TIOCGPGRP`、`TIOCSPGRP` 和 `TIOCGWINSZ`（固定 80×24）。[串口与前台进程组](FS.md#串口按行输入与前台进程组) |
+| 控制台 | `ioctl`（29） | 串口 TTY 支持 `TIOCGPGRP`、`TIOCSPGRP`、`TIOCGMODE`、`TIOCSMODE` 和 `TIOCGWINSZ`（固定 80×24）。[串口与前台进程组](FS.md#串口按行输入与前台进程组) |
 | 进程 | `exit`（93）、`getpid`（172）、`clone`（220）、`execve`（221）、`wait4`（260） | `clone` 提供 `fork` 语义，flags 为 `SIGCHLD`，栈参数为 0。`execve` 加载静态 RV64 ELF。`wait4` 支持阻塞等待和 `WNOHANG`，`rusage` 需为 `NULL`。[退出与等待](SCHED.md#v06-退出与等待) · [ELF 与初始栈](MM.md#v06-静态-elf-与初始栈) |
 | 时间 | `nanosleep`（101）、`clock_gettime`（113） | 支持相对时长的可中断睡眠和 `CLOCK_MONOTONIC`。 [单调时钟与定时等待](SCHED.md#v32-单调时钟与定时等待) |
 | 信号与进程组 | `kill`（129）、`rt_sigaction`（134）、`rt_sigprocmask`（135）、`rt_sigpending`（136）、`setpgid`（154）、`getpgid`（155） | 信号处理方式支持 `SIG_DFL` 和 `SIG_IGN`，信号位图参数为 8 字节。[进程组与信号](SCHED.md#v14-进程组与信号) · [挂起信号查询](SCHED.md#v15-挂起信号查询) |
@@ -78,13 +80,13 @@ SBI TIME 接收绝对计数值。内核在下一个周期 tick 和最早的睡�
 
 串口自测镜像在 idle 循环中报告首个 `CONFIG_HZ` tick，并在 shell 退出且至少经过 `2 * CONFIG_HZ` tick 后记录最终计数并关机。被切出的线程重新运行时，从自己内核栈上的 trap 现场恢复。 [SBI TIME 规范](https://docs.riscv.org/reference/sbi/v3.0/ext-time.html) · [内核线程与调度](SCHED.md)
 
-## PLIC 与 UART 接收
+## PLIC 与 UART 收发
 
 `virt_probe_devices()` 再次遍历 DTB，读取 `/soc` 下的 PLIC 和 `ns16550a` UART 地址、UART 中断号以及 PLIC 的 S 模式上下文。当前只支持 QEMU `virt` 的单 hart 配置：`/soc/ranges` 必须为空，PLIC 的 `interrupts-extended` 每项按一个 phandle cell 加一个中断 cell 解析。探测时还会确认 UART 的 `interrupt-parent` 指向该 PLIC。当前 QEMU 配置得到 PLIC `0x0c000000`、S 上下文 1、UART `0x10000000`、IRQ 10。
 
-PLIC 为 UART IRQ 设置正优先级、打开 S 上下文的 enable 位，并把阈值设为 0。UART 保留 OpenSBI 配置的波特率，开启接收 FIFO 与接收数据中断；最后打开 `sie.SEIE`。收到字符时，UART 向 PLIC 请求中断，CPU 进入 `scause=9` 的 trap。处理代码从 PLIC 认领 IRQ，读空 UART 接收 FIFO 并逐字节调用 `tty_receive_char()`，再向 PLIC 写回同一 IRQ 号表示完成。PLIC 寄存器布局和认领流程见 [PLIC 规范](https://docs.riscv.org/reference/hardware/plic/_attachments/riscv-plic.pdf)。
+PLIC 为 UART IRQ 设置正优先级、打开 S 上下文的 enable 位，并把阈值设为 0。UART 保留 OpenSBI 配置的波特率，开启接收 FIFO 与接收数据中断；最后打开 `sie.SEIE`。UART 请求中断时，CPU 进入 `scause=9` 的 trap。处理代码从 PLIC 认领 IRQ，通过 MMIO 调用与 COM1 相同的 16550 收发逻辑，再向 PLIC 写回同一 IRQ 号表示完成。PLIC 寄存器布局和认领流程见 [PLIC 规范](https://docs.riscv.org/reference/hardware/plic/_attachments/riscv-plic.pdf)。
 
-通用 TTY 代码负责输入缓冲、行编辑、回显和唤醒读者。回显和日志都通过早期控制台输出。[串口按行输入](FS.md#串口按行输入与前台进程组)
+UART 中断启用后，回显与用户写共用发送队列。早期控制台用于启动输出和内核诊断，紧急日志可直接输出。[串口按行输入](FS.md#串口按行输入与前台进程组)
 
 ## 验证
 
