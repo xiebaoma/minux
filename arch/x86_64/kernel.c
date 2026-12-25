@@ -42,15 +42,24 @@ void machine_halt(void)
         __asm__ volatile("cli; hlt");
 }
 
+int machine_prepare_power_off(void)
+{
+    return x86_acpi_prepare_power_off(&acpi_platform);
+}
+
 void machine_power_off(void)
 {
-    /* Halt during early boot, before ACPI power-off is available. */
+    __asm__ volatile("cli");
+    igc_shutdown();
+    x86_acpi_power_off(&acpi_platform);
     machine_halt();
 }
 
 void machine_restart(void)
 {
-    /* Halt until ACPI reset is implemented for x86-64. */
+    __asm__ volatile("cli");
+    igc_shutdown();
+    x86_acpi_restart(&acpi_platform);
     machine_halt();
 }
 

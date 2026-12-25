@@ -56,11 +56,25 @@ void *task_stack_top(const struct task_struct *task)
 	return base + (PAGE_SIZE << TASK_STACK_ORDER);
 }
 
+static void task_release_files(struct task_struct *task)
+{
+	fdtable_release(&task->files);
+	vfs_fs_release(&task->fs);
+}
+
+void task_shutdown_files(void)
+{
+	struct task_struct *task;
+
+	/* 单核关中断后不会再调度，最后一个引用释放时同步回收已 unlink 的 inode。 */
+	list_for_each_entry(task, &all_tasks, task_node)
+		task_release_files(task);
+}
+
 static void task_release_resources(struct task_struct *task)
 {
 	tty_task_exit(task);
-	fdtable_release(&task->files);
-	vfs_fs_release(&task->fs);
+	task_release_files(task);
 	mm_destroy(task->mm);
 	BUG_ON(!free_pages(task->stack_page, TASK_STACK_ORDER));
 	task->mm = NULL;

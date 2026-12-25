@@ -18,8 +18,11 @@ unsigned int tty_get_mode(void);
 int tty_set_mode(unsigned int mode);
 void tty_task_exit(struct task_struct *task);
 
-/* 串口驱动在关本地中断时调用。发送队列从空变为非空时开启 TX 中断。 */
-void tty_bind_output(void (*set_tx_irq)(bool));
+/*
+ * 串口驱动在关本地中断时调用。发送队列从空变为非空时开启 TX 中断。
+ * 同步发送端直接写出 tty_tx_pull 已转换的字节。
+ */
+void tty_bind_output(void (*set_tx_irq)(bool), void (*put_byte)(u8));
 void tty_receive_char(u8 ch);
 size_t tty_tx_pull(u8 *buf, size_t capacity);
 void tty_echo(const char *buf, size_t len);

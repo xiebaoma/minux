@@ -15,6 +15,14 @@ long sys_getpid(void)
 	return task_current()->pid;
 }
 
+static void prepare_shutdown(const char *message)
+{
+	arch_local_irq_save();
+	task_shutdown_files();
+	tty_flush_output();
+	pr_emerg("Minux: %s\n", message);
+}
+
 long sys_reboot(int magic1, int magic2, unsigned int cmd, uintptr_t arg)
 {
 	(void)arg;
@@ -27,20 +35,19 @@ long sys_reboot(int magic1, int magic2, unsigned int cmd, uintptr_t arg)
 		return -EINVAL;
 
 	switch (cmd) {
-	case LINUX_REBOOT_CMD_POWER_OFF:
-		arch_local_irq_save();
-		tty_flush_output();
-		pr_emerg("Minux: power off\n");
+	case LINUX_REBOOT_CMD_POWER_OFF: {
+		int err = machine_prepare_power_off();
+
+		if (err)
+			return err;
+		prepare_shutdown("power off");
 		machine_power_off();
+	}
 	case LINUX_REBOOT_CMD_RESTART:
-		arch_local_irq_save();
-		tty_flush_output();
-		pr_emerg("Minux: reboot\n");
+		prepare_shutdown("reboot");
 		machine_restart();
 	case LINUX_REBOOT_CMD_HALT:
-		arch_local_irq_save();
-		tty_flush_output();
-		pr_emerg("Minux: system halted\n");
+		prepare_shutdown("system halted");
 		machine_halt();
 	default:
 		return -EINVAL;

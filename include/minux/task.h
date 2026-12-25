@@ -62,6 +62,8 @@ struct task_struct {
 void task_init(void);
 struct task_struct *task_current(void);
 bool task_has_user_tasks(void);
+/* 仅用于关机，须保持关中断且不再调度。 */
+void task_shutdown_files(void);
 /*
  * 登记无父进程用户任务完成回收后的通知回调（传 NULL 取消）。
  * 回调在任务切换回收的关本地中断上下文中执行，不得睡眠或触发调度。

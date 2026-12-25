@@ -1,3 +1,4 @@
+#include <minux/errno.h>
 #include <minux/hwinfo.h>
 #include <minux/io.h>
 #include <minux/page.h>
@@ -6,6 +7,7 @@
 #include <minux/printk.h>
 #include <minux/stddef.h>
 #include <minux/string.h>
+#include <minux/timer.h>
 #include "acpi.h"
 #include "boot.h"
 #include "cpu.h"
@@ -15,6 +17,13 @@
 #include "serial.h"
 
 #define ACPI_SYSTEM_MEMORY 0
+#define ACPI_SYSTEM_IO 1
+#define FADT_RESET_REG_SUP (1U << 10)
+#define FADT_HW_REDUCED_ACPI (1U << 20)
+#define ACPI_PM1_SCI_EN (1U << 0)
+#define ACPI_PM1_SLP_TYP_SHIFT 10U
+#define ACPI_PM1_SLP_TYP_MASK (7U << ACPI_PM1_SLP_TYP_SHIFT)
+#define ACPI_PM1_SLP_EN (1U << 13)
 #define MADT_PCAT_COMPAT 1U
 #define MADT_IOAPIC 1
 #define MADT_INTERRUPT_OVERRIDE 2
@@ -108,6 +117,70 @@ struct acpi_dmar_drhd {
     uint64_t address;
 } __attribute__((packed));
 
+struct acpi_gas {
+    uint8_t address_space;
+    uint8_t bit_width;
+    uint8_t bit_offset;
+    uint8_t access_size;
+    uint64_t address;
+} __attribute__((packed));
+
+struct acpi_fadt_v1 {
+    struct acpi_header header;
+    uint32_t firmware_ctrl;
+    uint32_t dsdt;
+    uint8_t reserved0;
+    uint8_t preferred_pm_profile;
+    uint16_t sci_int;
+    uint32_t smi_cmd;
+    uint8_t acpi_enable;
+    uint8_t acpi_disable;
+    uint8_t s4bios_req;
+    uint8_t pstate_cnt;
+    uint32_t pm1a_evt_blk;
+    uint32_t pm1b_evt_blk;
+    uint32_t pm1a_cnt_blk;
+    uint32_t pm1b_cnt_blk;
+    uint32_t pm2_cnt_blk;
+    uint32_t pm_tmr_blk;
+    uint32_t gpe0_blk;
+    uint32_t gpe1_blk;
+    uint8_t pm1_evt_len;
+    uint8_t pm1_cnt_len;
+    uint8_t pm2_cnt_len;
+    uint8_t pm_tmr_len;
+    uint8_t gpe0_blk_len;
+    uint8_t gpe1_blk_len;
+    uint8_t gpe1_base;
+    uint8_t cst_cnt;
+    uint16_t p_lvl2_lat;
+    uint16_t p_lvl3_lat;
+    uint16_t flush_size;
+    uint16_t flush_stride;
+    uint8_t duty_offset;
+    uint8_t duty_width;
+    uint8_t day_alrm;
+    uint8_t mon_alrm;
+    uint8_t century;
+    uint16_t iapc_boot_arch;
+    uint8_t reserved1;
+    uint32_t flags;
+} __attribute__((packed));
+
+struct acpi_fadt {
+    struct acpi_fadt_v1 v1;
+    struct acpi_gas reset_reg;
+    uint8_t reset_value;
+    uint16_t arm_boot_arch;
+    uint8_t fadt_minor_version;
+    uint64_t x_firmware_ctrl;
+    uint64_t x_dsdt;
+    struct acpi_gas x_pm1a_evt_blk;
+    struct acpi_gas x_pm1b_evt_blk;
+    struct acpi_gas x_pm1a_cnt_blk;
+    struct acpi_gas x_pm1b_cnt_blk;
+} __attribute__((packed));
+
 _Static_assert(offsetof(struct acpi_rsdp, length) == X86_BOOT_RSDP_SIZE, "ACPI 1.0 RSDP size");
 _Static_assert(sizeof(struct acpi_rsdp) == 36, "ACPI 2.0 RSDP size");
 _Static_assert(sizeof(struct acpi_header) == 36, "ACPI table header size");
@@ -117,6 +190,16 @@ _Static_assert(sizeof(struct acpi_mcfg) == 44, "MCFG fixed header size");
 _Static_assert(sizeof(struct acpi_mcfg_allocation) == 16, "MCFG allocation size");
 _Static_assert(sizeof(struct acpi_dmar) == 48, "DMAR fixed header size");
 _Static_assert(sizeof(struct acpi_dmar_drhd) == 16, "DMAR DRHD fixed header size");
+_Static_assert(sizeof(struct acpi_gas) == 12, "ACPI GAS size");
+_Static_assert(sizeof(struct acpi_fadt_v1) == 116, "ACPI 1.0 FADT size");
+_Static_assert(offsetof(struct acpi_fadt_v1, pm1a_cnt_blk) == 64, "FADT PM1a_CNT offset");
+_Static_assert(offsetof(struct acpi_fadt_v1, flags) == 112, "FADT flags offset");
+_Static_assert(offsetof(struct acpi_fadt, reset_reg) == 116, "FADT RESET_REG offset");
+_Static_assert(offsetof(struct acpi_fadt, reset_value) == 128, "FADT RESET_VALUE offset");
+_Static_assert(offsetof(struct acpi_fadt, x_dsdt) == 140, "FADT X_DSDT offset");
+_Static_assert(offsetof(struct acpi_fadt, x_pm1a_cnt_blk) == 172, "FADT X_PM1a_CNT offset");
+_Static_assert(offsetof(struct acpi_fadt, x_pm1b_cnt_blk) == 184, "FADT X_PM1b_CNT offset");
+_Static_assert(sizeof(struct acpi_fadt) == 196, "ACPI FADT parsed prefix size");
 
 static bool checksum_ok(const void *table, size_t size)
 {
@@ -179,7 +262,8 @@ static size_t mcfg_allocation_count(size_t length)
 }
 
 struct acpi_tables {
-    const struct acpi_header *root, *madt, *hpet, *mcfg, *dmar;
+    const struct acpi_header *root, *madt, *hpet, *mcfg, *dmar, *fadt;
+    bool use_xsdt;
     bool dma_unverified;
 };
 
@@ -201,6 +285,7 @@ static const char *find_tables(const struct x86_boot_info *info, struct acpi_tab
         return "invalid ACPI root table signature or address";
     const struct acpi_header *root = map_sdt(address, header.length);
     tables->root = root;
+    tables->use_xsdt = use_xsdt;
     if (!root || (root->length - sizeof(*root)) % entry_size)
         return "invalid ACPI root table length or checksum";
 
@@ -258,6 +343,11 @@ static const char *find_tables(const struct x86_boot_info *info, struct acpi_tab
                     pr_warn("Minux: invalid ACPI DMAR length or checksum\n");
                 }
             }
+        } else if (!tables->fadt && memcmp(header.signature, "FACP", 4) == 0) {
+            if (header.length >= sizeof(struct acpi_fadt_v1))
+                tables->fadt = map_sdt(table_address, header.length);
+            if (!tables->fadt)
+                pr_warn("Minux: invalid ACPI FADT length or checksum\n");
         } else if (memcmp(header.signature, "IVRS", 4) == 0) {
             tables->dma_unverified = true;
             pr_warn("Minux: AMD IOMMU translation state is unsupported\n");
@@ -536,6 +626,253 @@ static const char *init_controllers(const struct acpi_madt *madt, const struct a
     return map_ioapics(madt, hpet_size, platform);
 }
 
+static bool find_s5_in_table_addr(uint64_t address, const char *sig, uint8_t *slp_typa, uint8_t *slp_typb)
+{
+    struct acpi_header header;
+
+    if (!address || !read_acpi(address, &header, sizeof(header)) || memcmp(header.signature, sig, 4) != 0)
+        return false;
+    const struct acpi_header *table = map_sdt(address, header.length);
+
+    if (!table)
+        return false;
+    bool found = x86_aml_find_s5((const uint8_t *)(table + 1), header.length - sizeof(*table),
+                                slp_typa, slp_typb);
+
+    iounmap(table);
+    return found;
+}
+
+static bool find_s5_in_ssdts(const struct acpi_tables *tables, uint8_t *slp_typa, uint8_t *slp_typb)
+{
+    const struct acpi_header *root = tables->root;
+    size_t entry_size = tables->use_xsdt ? sizeof(uint64_t) : sizeof(uint32_t);
+
+    for (size_t offset = sizeof(*root); offset < root->length; offset += entry_size) {
+        uint64_t table_address = 0;
+
+        memcpy(&table_address, (const uint8_t *)root + offset, entry_size);
+        if (find_s5_in_table_addr(table_address, "SSDT", slp_typa, slp_typb))
+            return true;
+    }
+    return false;
+}
+
+static bool init_acpi_reg(struct x86_acpi_reg *out, struct acpi_gas gas,
+                          uint32_t legacy_port, size_t width_bytes)
+{
+    *out = (struct x86_acpi_reg){0};
+    if (gas.address) {
+        if (gas.bit_offset)
+            return false;
+        if (gas.address_space == ACPI_SYSTEM_IO) {
+            if (gas.address > UINT16_MAX)
+                return false;
+            out->valid = true;
+            out->port = (uint16_t)gas.address;
+            out->phys = gas.address;
+            return true;
+        }
+        if (gas.address_space == ACPI_SYSTEM_MEMORY) {
+            if (gas.address % width_bytes)
+                return false;
+            volatile void *mmio = ioremap(gas.address, width_bytes);
+
+            if (!mmio)
+                return false;
+            out->valid = true;
+            out->is_mmio = true;
+            out->mmio = mmio;
+            out->phys = gas.address;
+            return true;
+        }
+        return false;
+    }
+    if (legacy_port && legacy_port <= UINT16_MAX) {
+        out->valid = true;
+        out->port = (uint16_t)legacy_port;
+        out->phys = legacy_port;
+        return true;
+    }
+    return false;
+}
+
+static void parse_fadt(const struct acpi_tables *tables, struct x86_acpi_platform *platform)
+{
+    const struct acpi_header *header = tables->fadt;
+
+    if (!header) {
+        pr_info("Minux: ACPI FADT table missing\n");
+        return;
+    }
+    struct acpi_fadt_v1 v1;
+
+    memcpy(&v1, header, sizeof(v1));
+    size_t length = header->length;
+
+    /* Reset register (ACPI 2.0+). */
+    if ((v1.flags & FADT_RESET_REG_SUP) &&
+        length >= offsetof(struct acpi_fadt, reset_value) + sizeof(uint8_t)) {
+        struct acpi_gas reset_gas;
+        uint8_t reset_value;
+
+        memcpy(&reset_gas, (const uint8_t *)header + offsetof(struct acpi_fadt, reset_reg), sizeof(reset_gas));
+        memcpy(&reset_value, (const uint8_t *)header + offsetof(struct acpi_fadt, reset_value), sizeof(reset_value));
+        if ((reset_gas.bit_width == 8 || reset_gas.bit_width == 0) &&
+            init_acpi_reg(&platform->reset_reg, reset_gas, 0, sizeof(uint8_t))) {
+            platform->reset_value = reset_value;
+            pr_info("Minux: ACPI FADT: reset=%s:0x%llx val=0x%02x\n",
+                    platform->reset_reg.is_mmio ? "mmio" : "io",
+                    (unsigned long long)platform->reset_reg.phys, platform->reset_value);
+        }
+    }
+
+    if (v1.flags & FADT_HW_REDUCED_ACPI) {
+        pr_warn("Minux: ACPI FADT is hardware-reduced; legacy S5 poweroff unavailable\n");
+        return;
+    }
+    if (v1.smi_cmd <= UINT16_MAX) {
+        platform->smi_cmd = (uint16_t)v1.smi_cmd;
+        platform->acpi_enable = v1.acpi_enable;
+    }
+    if (v1.pm1_cnt_len < sizeof(uint16_t))
+        return;
+
+    struct acpi_gas x_pm1a = {0}, x_pm1b = {0};
+
+    if (length >= offsetof(struct acpi_fadt, x_pm1a_cnt_blk) + sizeof(x_pm1a))
+        memcpy(&x_pm1a, (const uint8_t *)header + offsetof(struct acpi_fadt, x_pm1a_cnt_blk), sizeof(x_pm1a));
+    if (length >= offsetof(struct acpi_fadt, x_pm1b_cnt_blk) + sizeof(x_pm1b))
+        memcpy(&x_pm1b, (const uint8_t *)header + offsetof(struct acpi_fadt, x_pm1b_cnt_blk), sizeof(x_pm1b));
+
+    if (!init_acpi_reg(&platform->pm1a_cnt, x_pm1a, v1.pm1a_cnt_blk, sizeof(uint16_t)))
+        return;
+    if ((x_pm1b.address || v1.pm1b_cnt_blk) &&
+        !init_acpi_reg(&platform->pm1b_cnt, x_pm1b, v1.pm1b_cnt_blk, sizeof(uint16_t)))
+        return;
+
+    uint64_t dsdt_addr = v1.dsdt;
+
+    if (length >= offsetof(struct acpi_fadt, x_dsdt) + sizeof(uint64_t)) {
+        uint64_t x_dsdt = 0;
+
+        memcpy(&x_dsdt, (const uint8_t *)header + offsetof(struct acpi_fadt, x_dsdt), sizeof(x_dsdt));
+        if (x_dsdt)
+            dsdt_addr = x_dsdt;
+    }
+    if (!find_s5_in_table_addr(dsdt_addr, "DSDT", &platform->slp_typa, &platform->slp_typb) &&
+        !find_s5_in_ssdts(tables, &platform->slp_typa, &platform->slp_typb)) {
+        pr_warn("Minux: ACPI _S5 sleep package not found in DSDT/SSDT\n");
+        return;
+    }
+    platform->has_poweroff = true;
+    pr_info("Minux: ACPI FADT: poweroff=%s:0x%llx slp_typ=%u/%u\n",
+            platform->pm1a_cnt.is_mmio ? "mmio" : "io",
+            (unsigned long long)platform->pm1a_cnt.phys, platform->slp_typa, platform->slp_typb);
+}
+
+static void wait_ms(uint64_t ms)
+{
+    u64 start = monotonic_time_ns();
+    u64 timeout = ms * 1000000ULL;
+
+    for (unsigned int i = 0; i < 10000000U; i++) {
+        if (start && monotonic_time_ns() - start >= timeout)
+            break;
+        __asm__ volatile("pause");
+    }
+}
+
+static uint16_t acpi_reg_read16(const struct x86_acpi_reg *reg)
+{
+    return reg->is_mmio ? mmio_read16((uintptr_t)reg->mmio) : x86_inw(reg->port);
+}
+
+static void acpi_reg_write16(const struct x86_acpi_reg *reg, uint16_t value)
+{
+    if (reg->is_mmio)
+        mmio_write16((uintptr_t)reg->mmio, value);
+    else
+        x86_outw(reg->port, value);
+}
+
+static void acpi_reg_write8(const struct x86_acpi_reg *reg, uint8_t value)
+{
+    if (reg->is_mmio)
+        mmio_write8((uintptr_t)reg->mmio, value);
+    else
+        x86_outb(reg->port, value);
+}
+
+int x86_acpi_prepare_power_off(const struct x86_acpi_platform *platform)
+{
+    if (!platform || !platform->has_poweroff || !platform->pm1a_cnt.valid)
+        return -ENOTSUP;
+    if (acpi_reg_read16(&platform->pm1a_cnt) & ACPI_PM1_SCI_EN)
+        return 0;
+    if (!platform->smi_cmd || !platform->acpi_enable)
+        return -ENOTSUP;
+
+    x86_outb(platform->smi_cmd, platform->acpi_enable);
+    u64 start = monotonic_time_ns();
+
+    /* Bound the poll even when the clock is unavailable during early panic. */
+    for (unsigned int i = 0; i < 10000000U; i++) {
+        if (acpi_reg_read16(&platform->pm1a_cnt) & ACPI_PM1_SCI_EN)
+            return 0;
+        if (monotonic_time_ns() - start >= NSEC_PER_SEC)
+            break;
+        __asm__ volatile("pause");
+    }
+    return -ETIMEDOUT;
+}
+
+static void enter_s5(const struct x86_acpi_reg *reg, uint8_t type)
+{
+    uint16_t value = acpi_reg_read16(reg) & ~ACPI_PM1_SLP_TYP_MASK;
+
+    acpi_reg_write16(reg, value | (type << ACPI_PM1_SLP_TYP_SHIFT) | ACPI_PM1_SLP_EN);
+}
+
+void x86_acpi_power_off(const struct x86_acpi_platform *platform)
+{
+    /* Panic may bypass the syscall's preflight. */
+    if (x86_acpi_prepare_power_off(platform))
+        return;
+
+    enter_s5(&platform->pm1a_cnt, platform->slp_typa);
+    if (platform->pm1b_cnt.valid)
+        enter_s5(&platform->pm1b_cnt, platform->slp_typb);
+
+    wait_ms(200);
+}
+
+void x86_acpi_restart(const struct x86_acpi_platform *platform)
+{
+    /* 1. Standard ACPI FADT reset register (I/O port or MMIO). */
+    if (platform && platform->reset_reg.valid) {
+        acpi_reg_write8(&platform->reset_reg, platform->reset_value);
+        wait_ms(100);
+    }
+
+    /* 2. Intel ICH/PCH reset control port (0xCF9): full system reset. */
+    uint8_t cf9 = x86_inb(0x0cf9) & ~0x06U;
+
+    x86_outb(0x0cf9, cf9 | 0x02U);
+    wait_ms(10);
+    x86_outb(0x0cf9, cf9 | 0x06U);
+    wait_ms(100);
+
+    /* 3. Legacy 8042 keyboard controller CPU reset pulse. */
+    for (unsigned int i = 0; i < 100000U; i++) {
+        if (!(x86_inb(0x64) & 0x02U))
+            break;
+        __asm__ volatile("pause");
+    }
+    x86_outb(0x64, 0xfe);
+    wait_ms(100);
+}
+
 const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_platform *platform,
                           struct hw_info *hw)
 {
@@ -551,14 +888,19 @@ const char *x86_acpi_init(const struct x86_boot_info *info, struct x86_acpi_plat
     }
     if (!error) {
         discovered.direct_dma = vtd_direct_dma(&tables);
+        parse_fadt(&tables, &discovered);
         error = init_controllers((const void *)tables.madt, (const void *)tables.hpet, &discovered, hw);
     }
+    iounmap(tables.fadt);
     iounmap(tables.dmar);
     iounmap(tables.mcfg);
     iounmap(tables.hpet);
     iounmap(tables.madt);
     iounmap(tables.root);
     if (error) {
+        iounmap(discovered.pm1b_cnt.mmio);
+        iounmap(discovered.pm1a_cnt.mmio);
+        iounmap(discovered.reset_reg.mmio);
         iounmap(discovered.com1_ioapic);
         iounmap(discovered.hpet);
         iounmap(discovered.lapic);

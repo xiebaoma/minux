@@ -1465,3 +1465,25 @@ void igc_dump_state(void)
 out:
 	arch_local_irq_restore(flags);
 }
+
+void igc_shutdown(void)
+{
+	struct igc_device *dev = &nic;
+	unsigned long flags = arch_local_irq_save();
+
+	if (!dev->pci || !dev->regs)
+		goto out;
+	u16 command = pci_read_config16(dev->pci, PCI_COMMAND);
+
+	if (command != (u16)~0U && (command & PCI_COMMAND_MEMORY)) {
+		(void)igc_mask_interrupts(dev);
+		igc_write32(dev->regs, IGC_RCTL, 0);
+		igc_write32(dev->regs, IGC_TCTL, IGC_TCTL_PSP);
+		(void)igc_disable_master(dev);
+	}
+	if (command != (u16)~0U && (command & PCI_COMMAND_MASTER))
+		(void)pci_set_command(dev->pci, command & ~PCI_COMMAND_MASTER);
+	dev->state = IGC_UNINITIALIZED;
+out:
+	arch_local_irq_restore(flags);
+}

@@ -22,11 +22,13 @@ class SerialConsole:
         self.proc = proc
         self.output = bytearray()
 
-    def read(self, timeout):
+    def read(self, timeout, *, expect_exit=False):
         if not select.select([self.proc.stdout], [], [], timeout)[0]:
             return
         chunk = os.read(self.proc.stdout.fileno(), 8192)
         if not chunk:
+            if expect_exit:
+                return self.proc.wait(timeout=timeout)
             raise RuntimeError(f"QEMU exited unexpectedly ({self.proc.poll()})")
         self.output.extend(chunk)
         if re.search(rb"(?:Kernel panic - not syncing:|\[  FAILED  \])[^\n]*\n", self.output):
@@ -43,6 +45,16 @@ class SerialConsole:
         for _ in range(count - 1):
             end = self.output.find(marker, end) + len(marker)
         return end
+
+    def wait_exit(self, timeout=15):
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("timed out waiting for QEMU exit")
+            status = self.read(remaining, expect_exit=True)
+            if status is not None:
+                return status
 
     def send(self, keys):
         self.proc.stdin.write(keys)
@@ -78,6 +90,8 @@ def boot(args, target, log_dir):
     log = log_dir / f"{target or 'shell'}.log"
     with tempfile.TemporaryDirectory(prefix="minux-x86-") as directory:
         command = boot_command(args, target, directory)
+        if target:
+            command.append("-no-reboot")
         # Instruction-counted time makes sub-millisecond timer checks reproducible.
         if target in ("timer-test", "sched-test"):
             command.extend(["-icount", "shift=3,sleep=off"])
@@ -202,7 +216,22 @@ def test_shell(terminal, init):
     if not re.search(rb"\r\nup \d+\.\d{2} seconds\r\n", terminal.command(b"uptime")):
         raise RuntimeError("uptime did not report the monotonic clock")
     terminal.command(b"ping -c 1 127.0.0.1", b"1 packets transmitted, 1 received")
-    print("[       OK ] COM1 shell, TTY editing, pipes, files and Ctrl-C", flush=True)
+
+    start = len(terminal.output)
+    terminal.send(b"reboot\r")
+    restarted = terminal.wait_for(b"Minux: reboot\r\n", start, timeout=15)
+    booted = terminal.wait_for(b"Minux: COM1 IRQ 4 -> GSI 4, I/O APIC pin 4, vector 0x24", restarted, timeout=30)
+    terminal.wait_for(PROMPT, booted, timeout=15)
+    terminal.command(b"echo after-reboot", b"after-reboot")
+    if b"Minux: ACPI FADT: poweroff=" not in terminal.output[restarted:booted]:
+        raise RuntimeError("missing ACPI FADT poweroff discovery")
+
+    start = len(terminal.output)
+    terminal.send(b"poweroff\r")
+    status = terminal.wait_exit(timeout=15)
+    if status != 0 or b"Minux: power off\r\n" not in terminal.output[start:]:
+        raise RuntimeError(f"poweroff did not exit QEMU cleanly (status={status})")
+    print("[       OK ] COM1 shell, TTY editing, pipes, files, Ctrl-C, reboot and poweroff", flush=True)
 
 
 def test_fault(terminal):

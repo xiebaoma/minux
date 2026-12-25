@@ -44,7 +44,7 @@ def boot(qemu, image, phase, verbose):
     print(f"{marker[0]} and QEMU exited normally", flush=True)
 
 
-def run_shell_session(qemu, image, readonly, commands, verbose):
+def run_shell_session(qemu, image, readonly, commands, verbose, *, shutdown=None):
     drive = str(image).replace(",", ",,") + (",readonly=on" if readonly else "")
     command = [arg.replace(IMAGE, drive) for arg in qemu] + ["-append", "minux.test=ext2-shell"]
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -79,13 +79,23 @@ def run_shell_session(qemu, image, readonly, commands, verbose):
             proc.stdin.flush()
             prompt_at = read_until(PROMPT, start)
             outputs.append(bytes(buf[start:prompt_at]))
-        proc.stdin.write(b"\x04")
-        proc.stdin.flush()
+        if shutdown:
+            # The shell and its child still reference the removed script and cwd.
+            proc.stdin.write(b"sh < /disk/pending\n")
+            proc.stdin.flush()
+            marker = b"Minux: reboot" if shutdown == b"reboot" else b"Minux: power off"
+            end = read_until(marker + b"\r\n", prompt_at)
+            if b": exit 0\r\n" not in buf[prompt_at:end]:
+                raise RuntimeError("the shutdown script failed to remove its file and cwd")
+            if shutdown == b"reboot":
+                read_until(PROMPT, end)
+        if shutdown != b"poweroff":
+            proc.stdin.write(b"\x04")
         proc.stdin.close()
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                raise RuntimeError("timed out waiting for QEMU power-off after shell EOF")
+                raise RuntimeError("timed out waiting for QEMU power-off")
             ready, _, _ = select.select([proc.stdout], [], [], rem)
             if not ready:
                 if proc.poll() is not None:
@@ -175,6 +185,19 @@ def main(args):
         boot(args.qemu, image, "verify", args.verbose)
         verify_shell_persistence(args.qemu, image, args.verbose)
         check_disk(e2fsck, image, args.verbose)
+        for action in (b"reboot", b"poweroff"):
+            commands = [
+                b"mkdir /disk/working",
+                b"cd /disk/working",
+                b"echo rm -r /disk/working /disk/pending > /disk/pending",
+                b"echo " + action + b" >> /disk/pending",
+                b"pwd",
+            ]
+            outputs = run_shell_session(args.qemu, image, False, commands, args.verbose, shutdown=action)
+            if b"\r\n/disk/working\r\n" not in outputs[-1]:
+                raise RuntimeError("shutdown test did not enter the temporary directory")
+            check_disk(e2fsck, image, args.verbose)
+            print(f"[       OK ] ext2 unlinked file and cwd across {action.decode()}")
 
 
 if __name__ == "__main__":

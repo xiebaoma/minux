@@ -111,6 +111,15 @@ static long spawn_child(const char *entry, bool run_first)
 
 /* 此时硬件 IRQ 尚未开启，用手动取数的发送端稳定复现队列满。 */
 static bool tx_irq;
+static u8 flushed[4];
+static size_t flushed_count;
+
+static void capture_byte(u8 byte)
+{
+	if (flushed_count < sizeof(flushed))
+		flushed[flushed_count] = byte;
+	flushed_count++;
+}
 
 static void set_tx_irq(bool enabled)
 {
@@ -143,7 +152,7 @@ static void test_tty_tx(void)
 	struct task_struct *self = task_current();
 	u8 buf[16];
 
-	tty_bind_output(set_tx_irq);
+	tty_bind_output(set_tx_irq, capture_byte);
 	/* 探针的代码页是已映射的可读用户缓冲区。 */
 	ssize_t n = ops->write(&file, WAIT_PROBE_CODE, PAGE_SIZE);
 	check(n > 0 && (size_t)n < PAGE_SIZE && tx_irq, "tty: short nonblocking write starts TX");
@@ -175,7 +184,14 @@ static void test_tty_tx(void)
 	check(tx_irq && tty_tx_pull(buf, 1) == 1 && buf[0] == '\r' && tx_irq &&
 	      tty_tx_pull(buf, 1) == 1 && buf[0] == '\n' && !tx_irq,
 	      "tty: echo restarts TX and CRLF can span interrupts");
-	tty_bind_output(NULL);
+	flushed_count = 0;
+	tty_echo("123456789abcdef\nX\n", 18);
+	check(tty_tx_pull(buf, sizeof(buf)) == 16 && buf[15] == '\r',
+	      "tty: first FIFO ends with CR");
+	tty_flush_output();
+	check(!tx_irq && flushed_count == 4 && !memcmp(flushed, "\nX\r\n", 4),
+	      "tty: shutdown completes a split CRLF exactly once");
+	tty_bind_output(NULL, NULL);
 }
 
 long selftest_user_wait(unsigned long action)

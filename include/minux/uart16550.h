@@ -18,6 +18,7 @@
 /* 平台提供控制台 UART 的寄存器访问和中断路由。 */
 u8 uart_read_reg(unsigned int reg);
 void uart_write_reg(unsigned int reg, u8 value);
+void uart16550_putc(u8 byte);
 void uart16550_enable_irqs(void);
 void uart16550_interrupt(void);
 

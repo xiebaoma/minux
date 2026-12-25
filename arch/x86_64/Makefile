@@ -42,7 +42,7 @@ X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm
     kernel/panic.o kernel/printk.o kernel/hwinfo.o kernel/task.o kernel/sched.o kernel/syscall.o kernel/elf.o kernel/exec.o kernel/signal.o kernel/time.o \
     fs/vfs.o fs/ramfs.o fs/initramfs.o fs/fdtable.o fs/console.o fs/poll.o fs/pipe.o fs/procfs.o fs/ext2.o block/block.o init/main.o init/rootfs.o \
     lib/string.o lib/vsprintf.o drivers/pci/pci.o drivers/net/igc.o) $(patsubst %.c,$(ARCH_BUILD_DIR)/%.o,$(wildcard net/*.c drivers/tty/*.c))
-X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o ioremap.o acpi.o irq.o ioapic.o serial.o \
+X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o ioremap.o acpi.o aml.o irq.o ioapic.o serial.o \
     trap.o trap_entry.o syscall.o timer.o switch_to.o init/images.o) $(X86_COMMON_OBJECTS)
 X86_SELFTEST_MAIN := $(ARCH_BUILD_DIR)/selftest/main.o
 X86_SELFTEST_OBJECTS := $(filter-out $(ARCH_BUILD_DIR)/init/main.o,$(X86_OBJECTS)) $(X86_SELFTEST_MAIN)
@@ -51,7 +51,7 @@ X86_FAULT_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/fault-test/,start.o page_faul
 X86_FAULT_KERNEL := $(ARCH_BUILD_DIR)/fault-test/minux.elf
 X86_FAULT_IMAGE := $(ARCH_BUILD_DIR)/fault-test/boot-fat32.img
 X86_MEMORY_SUITES := $(addprefix $(ARCH_BUILD_DIR)/memory-test/tests/,test_memblock.o test_buddy.o test_slab.o)
-X86_MEMORY_ARCH_TESTS := $(addprefix $(ARCH_BUILD_DIR)/memory-test/,allocator.o user_paging.o)
+X86_MEMORY_ARCH_TESTS := $(addprefix $(ARCH_BUILD_DIR)/memory-test/,allocator.o user_paging.o power.o)
 X86_MEMORY_OBJECTS := $(ARCH_BUILD_DIR)/memory-test/start.o $(X86_MEMORY_ARCH_TESTS) $(X86_MEMORY_SUITES)
 X86_MEMORY_KERNEL := $(ARCH_BUILD_DIR)/memory-test/minux.elf
 X86_MEMORY_IMAGE := $(ARCH_BUILD_DIR)/memory-test/boot-fat32.img
@@ -73,7 +73,7 @@ UEFI_PROBE := $(ARCH_BUILD_DIR)/probe/BOOTX64.EFI
 UEFI_PROBE_IMAGE := $(ARCH_BUILD_DIR)/probe/boot-fat32.img
 X86_QEMU_CONSOLE ?= -nographic
 X86_QEMU_MEMORY ?= 256M
-x86_qemu_boot = $(QEMU) -machine q35 -accel tcg -smp 1 -no-reboot -m "$(X86_QEMU_MEMORY)" -nic none \
+x86_qemu_boot = $(QEMU) -machine q35 -accel tcg -smp 1 -m "$(X86_QEMU_MEMORY)" -nic none \
     -drive if=pflash,format=raw,readonly=on,file="$(OVMF_CODE)" \
     -drive if=pflash,format=raw,file="$(1)" \
     -drive if=none,id=boot,format=raw,readonly=on,file="$(2)" \
@@ -333,13 +333,14 @@ run-timer-test: $(X86_TIMER_TEST_IMAGE)
 run-sched-test: $(X86_SCHED_TEST_IMAGE)
 run-user-test: $(X86_USER_TEST_IMAGE)
 run-igc-test: $(X86_IGC_TEST_IMAGE)
+run-fault-test run-memory-test run-timer-test run-sched-test run-user-test run-igc-test: X86_REBOOT_FLAGS := -no-reboot
 run-timer-test run-sched-test: X86_TIMING_FLAGS := -icount shift=3,sleep=off
 run run-fault-test run-memory-test run-timer-test run-sched-test run-user-test run-igc-test:
 	@set -e; \
 	    vars=$$(mktemp "$(ARCH_BUILD_DIR)/ovmf-vars.XXXXXX"); \
 	    trap 'rm -f -- "$$vars"' EXIT; \
 	    cp "$(OVMF_VARS)" "$$vars"; \
-	    $(call x86_qemu_boot,$$vars,$<) $(X86_TIMING_FLAGS) $(X86_QEMU_CONSOLE)
+	    $(call x86_qemu_boot,$$vars,$<) $(X86_REBOOT_FLAGS) $(X86_TIMING_FLAGS) $(X86_QEMU_CONSOLE)
 
 clean:
 	rm -f -- $(foreach file,$(KERNEL_CONFIG_HEADER) $(UEFI_OBJECTS) $(X86_OBJECTS) $(X86_OBJECTS:.o=.d) $(UEFI_LOADER) $(X86_KERNEL) \
