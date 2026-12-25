@@ -49,6 +49,7 @@ long sys_rt_sigpending(uintptr_t set, size_t sigsetsize);
 long sys_setpgid(int pid, int pgid);
 long sys_getpgid(int pid);
 long sys_getpid(void);
+long sys_reboot(int magic1, int magic2, unsigned int cmd, uintptr_t arg);
 void sys_exit(int code) __noreturn;
 long sys_wait4(int pid, uintptr_t status_addr, int options, uintptr_t rusage_addr);
 #endif

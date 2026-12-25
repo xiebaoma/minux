@@ -48,6 +48,12 @@ void machine_power_off(void)
     machine_halt();
 }
 
+void machine_restart(void)
+{
+    /* Halt until ACPI reset is implemented for x86-64. */
+    machine_halt();
+}
+
 _Noreturn void x86_kernel_exception(const struct pt_regs *frame, uint64_t cr2)
 {
     x86_serial_write("Minux: x86 exception vector=");

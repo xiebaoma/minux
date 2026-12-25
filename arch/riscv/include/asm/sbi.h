@@ -18,10 +18,13 @@
 #define SBI_EXT_SRST                0x53525354  /* "SRST" */
 #define SBI_SRST_RESET              0
 #define SBI_SRST_TYPE_SHUTDOWN      0
+#define SBI_SRST_TYPE_COLD_REBOOT   1
+#define SBI_SRST_TYPE_WARM_REBOOT   2
 #define SBI_SRST_REASON_NONE        0
 
 void sbi_console_putchar(int ch);
 long sbi_set_timer(u64 deadline);
 void sbi_shutdown(void) __attribute__((noreturn));
+void sbi_reboot(void) __attribute__((noreturn));
 
 #endif /* _ASM_RISCV_SBI_H */

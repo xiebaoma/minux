@@ -1,15 +1,50 @@
 #include <minux/errno.h>
+#include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/mman.h>
 #include <minux/printk.h>
+#include <minux/reboot.h>
 #include <minux/signal.h>
 #include <minux/syscall.h>
 #include <minux/task.h>
+#include <minux/tty.h>
 #include <minux/uaccess.h>
 
 long sys_getpid(void)
 {
 	return task_current()->pid;
+}
+
+long sys_reboot(int magic1, int magic2, unsigned int cmd, uintptr_t arg)
+{
+	(void)arg;
+	if ((unsigned int)magic1 != LINUX_REBOOT_MAGIC1)
+		return -EINVAL;
+	if ((unsigned int)magic2 != LINUX_REBOOT_MAGIC2 &&
+	    (unsigned int)magic2 != LINUX_REBOOT_MAGIC2A &&
+	    (unsigned int)magic2 != LINUX_REBOOT_MAGIC2B &&
+	    (unsigned int)magic2 != LINUX_REBOOT_MAGIC2C)
+		return -EINVAL;
+
+	switch (cmd) {
+	case LINUX_REBOOT_CMD_POWER_OFF:
+		arch_local_irq_save();
+		tty_flush_output();
+		pr_emerg("Minux: power off\n");
+		machine_power_off();
+	case LINUX_REBOOT_CMD_RESTART:
+		arch_local_irq_save();
+		tty_flush_output();
+		pr_emerg("Minux: reboot\n");
+		machine_restart();
+	case LINUX_REBOOT_CMD_HALT:
+		arch_local_irq_save();
+		tty_flush_output();
+		pr_emerg("Minux: system halted\n");
+		machine_halt();
+	default:
+		return -EINVAL;
+	}
 }
 
 long sys_setpgid(int pid, int pgid)

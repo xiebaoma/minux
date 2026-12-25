@@ -72,6 +72,25 @@ void tty_echo(const char *buf, size_t len)
 	try_queue(buf, len);
 }
 
+/* 关机或重启前同步排空串口队列，避免已输出的字符停留在内存缓冲中。 */
+void tty_flush_output(void)
+{
+	unsigned long irq = arch_local_irq_save();
+
+	if (set_tx_irq)
+		set_tx_irq(false);
+	sent_cr = false;
+	while (head != tail) {
+		size_t pos = head % TX_SIZE;
+		size_t chunk = tail - head;
+		if (chunk > TX_SIZE - pos)
+			chunk = TX_SIZE - pos;
+		early_console_write(output + pos, chunk);
+		head += chunk;
+	}
+	arch_local_irq_restore(irq);
+}
+
 /* 已排队的用户输出应先于随后的 exec/exit 日志。日志本身不得阻塞等待中断。 */
 void console_write_log(const char *buf, size_t len, bool emergency)
 {

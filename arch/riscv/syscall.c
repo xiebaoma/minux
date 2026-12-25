@@ -64,6 +64,9 @@ static long dispatch_syscall(struct pt_regs *regs)
 					  regs->x[12], regs->x[13]);
 	case __NR_rt_sigpending:
 		return sys_rt_sigpending(regs->x[10], regs->x[11]);
+	case __NR_reboot:
+		return sys_reboot((int)regs->x[10], (int)regs->x[11],
+				  (unsigned int)regs->x[12], regs->x[13]);
 	case __NR_setpgid:
 		return sys_setpgid((int)regs->x[10], (int)regs->x[11]);
 	case __NR_getpgid:

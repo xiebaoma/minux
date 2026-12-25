@@ -31,6 +31,7 @@
 #define __NR_setpgid        109
 #define __NR_getpgid        121
 #define __NR_rt_sigpending  127
+#define __NR_reboot         169
 #define __NR_getdents64     217
 #define __NR_clock_gettime  228
 #define __NR_openat         257
