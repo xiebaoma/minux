@@ -5,6 +5,7 @@
 
 struct x86_boot_info;
 
+/* Install the shared I/O window before creating user roots. */
 const char *x86_ioremap_init(const struct x86_boot_info *info);
 
 /* Read-only ACPI reclaim/NVS memory. Release with iounmap(). */
