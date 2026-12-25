@@ -28,6 +28,8 @@ x86 的磁盘持久化
 
 x86 PML4[385...511] 空闲
 
+map_boot_leaf() 和 map_runtime_leaf() 的差异
+
 ## 用户程序
 
 C语言编译器
