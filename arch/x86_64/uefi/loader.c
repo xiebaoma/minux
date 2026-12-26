@@ -80,9 +80,40 @@ static uint64_t find_rsdp(const struct efi_system_table *st)
     return acpi1;
 }
 
-static efi_status read_kernel(void *image, struct efi_boot_services *bs,
-                              void **buffer, size_t *size)
+static efi_status read_cmdline(struct efi_file *root, struct x86_boot_info *info)
 {
+    struct efi_file *file;
+    size_t size = sizeof(info->cmdline);
+    efi_status status = root->open(root, &file, u"\\EFI\\BOOT\\MINUX.CFG", EFI_FILE_MODE_READ, 0);
+    if (status == EFI_NOT_FOUND)
+        return EFI_SUCCESS;
+    if (status != EFI_SUCCESS)
+        return status;
+
+    /* Read one extra byte so a truncated option can never take effect. */
+    status = file->read(file, &size, info->cmdline);
+    file->close(file);
+    if (status != EFI_SUCCESS)
+        return status;
+    if (size >= sizeof(info->cmdline))
+        return EFI_BUFFER_TOO_SMALL;
+    for (size_t i = 0; i < size; i++) {
+        char c = info->cmdline[i];
+        if (c == '\r' || c == '\n' || c == '\t')
+            info->cmdline[i] = ' ';
+        else if (c < ' ' || c > '~')
+            return EFI_INVALID_PARAMETER;
+    }
+    while (size && info->cmdline[size - 1] == ' ')
+        size--;
+    info->cmdline[size] = '\0';
+    return EFI_SUCCESS;
+}
+
+static efi_status read_boot_files(void *image, const struct efi_system_table *st,
+                                  struct x86_boot_info *info, void **buffer, size_t *size)
+{
+    struct efi_boot_services *bs = st->boot_services;
     struct efi_file *root, *file;
     void *interface;
     uint64_t length;
@@ -119,6 +150,10 @@ static efi_status read_kernel(void *image, struct efi_boot_services *bs,
             status = EFI_LOAD_ERROR;
     }
     file->close(file);
+    if (status == EFI_SUCCESS && read_cmdline(root, info) != EFI_SUCCESS) {
+        info->cmdline[0] = '\0';
+        message(st, u"Minux: ignoring unreadable or invalid MINUX.CFG\r\n");
+    }
     root->close(root);
     return status;
 }
@@ -211,21 +246,10 @@ efi_status EFIAPI efi_main(void *image, struct efi_system_table *st)
     size_t file_size = 0;
 
     message(st, u"Minux v4.2 UEFI loader\r\n");
-    efi_status status = read_kernel(image, bs, &file, &file_size);
-    if (status == EFI_SUCCESS)
-        status = load_kernel_elf(bs, file, file_size, &kernel, &entry);
-    if (file)
-        bs->free_pool(file);
-    if (status != EFI_SUCCESS) {
-        message(st, u"Minux: cannot load \\EFI\\BOOT\\MINUX.ELF\r\n");
-        return status;
-    }
-
     bootstrap.size = page_count(sizeof(struct boot_storage)) * X86_BOOT_PAGE_SIZE;
-    status = bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
-                                page_count(bootstrap.size), &bootstrap.base);
+    efi_status status = bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA,
+                                           page_count(bootstrap.size), &bootstrap.base);
     if (status != EFI_SUCCESS) {
-        free_range(bs, &kernel);
         message(st, u"Minux: cannot allocate bootstrap memory\r\n");
         return status;
     }
@@ -234,6 +258,17 @@ efi_status EFIAPI efi_main(void *image, struct efi_system_table *st)
         ((uint8_t *)storage)[i] = 0;
 
     struct x86_boot_info *info = &storage->info;
+    status = read_boot_files(image, st, info, &file, &file_size);
+    if (status == EFI_SUCCESS)
+        status = load_kernel_elf(bs, file, file_size, &kernel, &entry);
+    if (file)
+        bs->free_pool(file);
+    if (status != EFI_SUCCESS) {
+        free_range(bs, &bootstrap);
+        message(st, u"Minux: cannot load \\EFI\\BOOT\\MINUX.ELF\r\n");
+        return status;
+    }
+
     info->magic = X86_BOOT_MAGIC;
     info->version = X86_BOOT_VERSION;
     info->size = sizeof(*info);

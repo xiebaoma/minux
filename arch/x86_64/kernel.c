@@ -20,6 +20,7 @@
 #define EFI_MEMORY_RUNTIME (UINT64_C(1) << 63)
 
 _Static_assert(PAGE_SIZE == X86_BOOT_PAGE_SIZE, "x86 boot page size");
+_Static_assert(X86_BOOT_CMDLINE_MAX <= HW_CMDLINE_MAX, "x86 command line fits hwinfo");
 
 static struct x86_acpi_platform acpi_platform;
 static const char *acpi_error;
@@ -142,6 +143,7 @@ static const char *init_boot_memblock(const struct x86_boot_info *info)
 static struct hw_device_info *init_boot_hwinfo(const struct x86_boot_info *info)
 {
     hwinfo_init(&boot_hwinfo, HW_FW_UEFI_ACPI);
+    hwinfo_set_cmdline(&boot_hwinfo, info->cmdline, sizeof(info->cmdline));
     boot_hwinfo.kernel = (struct hw_mem_range){info->kernel.base, info->kernel.base + info->kernel.size};
 
     /* Conventional PC COM1 resources; the GSI is resolved from the MADT. */

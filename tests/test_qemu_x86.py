@@ -77,8 +77,13 @@ class SerialConsole:
         return reply
 
 
-def boot_command(args, target, directory):
+def boot_command(args, target, directory, config=None):
     image = args.build_dir / target / "boot-fat32.img"
+    if config is not None:
+        image = shutil.copyfile(image, Path(directory) / image.name)
+        cfg = Path(directory) / "MINUX.CFG"
+        cfg.write_bytes(config)
+        subprocess.run(["mcopy", "-i", image, cfg, "::/EFI/BOOT/MINUX.CFG"], check=True)
     variables = Path(directory) / "ovmf-vars.fd"
     shutil.copyfile(args.ovmf_vars, variables)
     return [arg.replace("{vars}", str(variables)).replace("{image}", str(image))
@@ -86,10 +91,10 @@ def boot_command(args, target, directory):
 
 
 @contextmanager
-def boot(args, target, log_dir):
-    log = log_dir / f"{target or 'shell'}.log"
+def boot(args, target, log_dir, *, config=None, name=None):
+    log = log_dir / f"{name or target or 'shell'}.log"
     with tempfile.TemporaryDirectory(prefix="minux-x86-") as directory:
-        command = boot_command(args, target, directory)
+        command = boot_command(args, target, directory, config)
         if target:
             command.append("-no-reboot")
         # Instruction-counted time makes sub-millisecond timer checks reproducible.
@@ -232,6 +237,24 @@ def test_shell(terminal, init):
     if status != 0 or b"Minux: power off\r\n" not in terminal.output[start:]:
         raise RuntimeError(f"poweroff did not exit QEMU cleanly (status={status})")
     print("[       OK ] COM1 shell, TTY editing, pipes, files, Ctrl-C, reboot and poweroff", flush=True)
+
+
+def test_boot_config(args, log_dir):
+    ip = b"minux.ip=192.168.77.2/24"
+    for name, config, expected in (
+        ("config", ip + b"\r\n", b"IPv4: minux.ip ignored, no eth0"),
+        ("config-invalid", ip + b",192.168.78.1", b"IPv4: invalid minux.ip"),
+        # The complete IP option would survive a silent truncation.
+        ("config-overflow", (ip + b" ").ljust(256, b"x"), b"Minux: ignoring unreadable or invalid MINUX.CFG"),
+    ):
+        with boot(args, "", log_dir, config=config, name=name) as terminal:
+            terminal.wait_for(PROMPT)
+            if expected not in terminal.output:
+                raise RuntimeError(f"{name}: missing {expected!r}")
+            if name == "config-overflow" and b"hwinfo: cmdline=" in terminal.output:
+                raise RuntimeError("oversized MINUX.CFG was partially applied")
+            terminal.command(b"ping -c 1 127.0.0.1", b"1 packets transmitted, 1 received")
+    print("[       OK ] UEFI MINUX.CFG, invalid IP, oversized input and loopback", flush=True)
 
 
 def test_fault(terminal):
@@ -396,6 +419,7 @@ def run(args):
     with boot(args, "", log_dir) as terminal:
         terminal.wait_for(timer)
         test_shell(terminal, (args.build_dir / "rootfs/init").read_bytes())
+    test_boot_config(args, log_dir)
     test_pci(args, log_dir)
     with boot(args, "fault-test", log_dir) as terminal:
         test_fault(terminal)

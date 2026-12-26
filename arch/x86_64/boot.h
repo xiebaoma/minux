@@ -4,7 +4,8 @@
 #include <stdint.h>
 
 #define X86_BOOT_MAGIC UINT64_C(0x4d494e5558424f4f)
-#define X86_BOOT_VERSION 1
+#define X86_BOOT_VERSION 2
+#define X86_BOOT_CMDLINE_MAX 256
 #define X86_BOOT_PAGE_SIZE 4096
 #define X86_BOOT_RSDP_SIZE 20
 
@@ -26,6 +27,7 @@ struct x86_boot_info {
     uint32_t descriptor_version;
     uint32_t reserved;
     uint64_t rsdp;
+    char cmdline[X86_BOOT_CMDLINE_MAX];
 };
 
 /* The common prefix of a UEFI version 1 memory descriptor. */
@@ -38,7 +40,7 @@ struct x86_efi_memory_descriptor {
     uint64_t attributes;
 };
 
-_Static_assert(sizeof(struct x86_boot_info) == 96, "x86 boot ABI");
+_Static_assert(sizeof(struct x86_boot_info) == 352, "x86 boot ABI");
 _Static_assert(sizeof(struct x86_efi_memory_descriptor) == 40, "UEFI memory descriptor");
 
 enum x86_efi_memory_type {
