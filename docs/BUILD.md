@@ -4,8 +4,6 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 
 ## 依赖环境
 
-建议直接让 AI 搞定
-
 通用工具：GNU Make、`cpio`（支持 `-o -H newc`）、Python 3。
 
 - **RISC-V**：RISC-V 交叉编译工具链、`qemu-system-riscv64`、`e2fsprogs`
@@ -194,10 +192,14 @@ Minux x86-64 可通过 FAT32 U 盘在支持 UEFI 的工控机（如 G31XC-N100�
 
 4. **从 U 盘启动**
 
-    自行上网查看 U 盘启动教程，我自己是在Ubuntu上通过命令行启动的
+   打开固件的一次性启动菜单，选择 U 盘对应的 UEFI 启动项。在 COM1 看到 `minux$` 后，执行 `ls /` 和 `ping -c 1 127.0.0.1`。若能看到固件输出却没有内核日志，请核对 FAT32 分区内的两个文件名，并确认它们来自同一版本。
+
+   如果已在 Ubuntu 中注册 U 盘启动项，可以先查看启动顺序，再把下方的 `XXXX` 替换成该项的四位十六进制编号。
 
     ```sh
     lsblk -o PATH,TRAN,SIZE,FSTYPE,LABEL,MOUNTPOINTS
     sudo efibootmgr -v
     sudo efibootmgr --bootnext XXXX && sudo systemctl reboot
     ```
+
+   [v5.0 发布基线](BASELINE-v5.0.md) 包含预编译启动文件、双架构回归结果和直连网络配置。

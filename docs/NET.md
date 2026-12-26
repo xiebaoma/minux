@@ -4,14 +4,15 @@
 
 ## 范围与分层结构
 
-Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网络栈。发布验收覆盖回环、QEMU 用户网络网关的 ICMP Echo 和同一宿主机上的双向 UDP。 [发布基线](BASELINE-v4.0.md)
+Minux 在 RISC-V QEMU 和 x86-64 实机上共用 IPv4 单播协议栈。下文以 RISC-V 的 `virtio-net` 为例说明报文路径。[v4.0 QEMU 验收](https://github.com/xiebaoma/minux/blob/v4.0/docs/BASELINE-v4.0.md) · [v5.0 双架构验收](BASELINE-v5.0.md)
 
 | 接口 | IPv4 地址 | 掩码 / 网关 | 链路层 | MTU |
 |---|---|---|---|---|
 | `lo` | `127.0.0.1` | 投递到本机地址（`127.0.0.1` 和已配置的 `eth0` 地址） | 无以太网头，直接投递到全局接收队列 | 1500 |
 | `eth0` | RISC-V/QEMU 默认 `10.0.2.15/24` | 默认网关 `10.0.2.2`，启动时可覆盖 | 以太网（14 字节头）+ 现代 `virtio-mmio` 网卡驱动 | 1500 |
+| `eth0` | x86-64 实机由 `minux.ip` 指定 | 前缀长度必填，网关可选 | Intel I226-V，轮询收发 | 1500 |
 
-数据报接口支持 UDP 和 ICMP Echo。UDP 单包负载上限为 1472 字节，接收队列上限为 16 个数据报。IPv4 处理无选项、未分片的单播报文。TCP、IPv6、DNS、DHCP、广播、多播、IP 分片与转发均超出当前支持范围。宿主机入站 UDP 转发绑定 `127.0.0.1`，跨机联调留待后续版本。 [系统调用与 libc 接口](TRAP.md#系统调用与用户异常) · [路线图](ROADMAP.md#40-网络范围与后续计划)
+数据报接口支持 UDP 和 ICMP Echo。UDP 单包负载上限为 1472 字节，接收队列上限为 16 个数据报。IPv4 处理无选项、未分片的单播报文。TCP、IPv6、DNS、DHCP、广播、多播、IP 分片与转发均超出当前支持范围。RISC-V QEMU 的宿主机入站 UDP 转发绑定 `127.0.0.1`。x86-64 实机通过直连以太网验证双向通信。 [系统调用与 libc 接口](TRAP.md#系统调用与用户异常) · [路线图](ROADMAP.md#40-网络范围与后续计划)
 
 网络分层与源码对应关系：
 
@@ -24,11 +25,18 @@ Minux v4.0 在单 hart QEMU `virt` 平台上提供静态配置的 IPv4 单播网
 | 设备抽象与收包线程 | `net/skbuff.c`、`net/device.c`、`net/loopback.c`、`net/input.c` | `sk_buff` 缓冲区管理、`net_device` 注册与全局 RX 队列（上限 64）、内核收包线程 `net_worker` |
 | 网卡驱动与平台中断 | `drivers/virtio/net.c`、`drivers/virtio/mmio.c`、`arch/riscv/virt.c` | 现代 `virtio-net` 双队列（RX/TX 各 16 槽）、PLIC 中断注册与分发 |
 
-启动顺序在 [init/main.c](../init/main.c) 中固定为三步：
+RISC-V QEMU 的网络启动顺序见 [init/main.c](../init/main.c)。
 
 1. `net_init()` 在 buddy/slab 与任务系统就绪后初始化网络子系统并注册 `lo`。
 2. `platform_init_irqs()` 扫描 DTB 探测 `virtio-net` 设备，完成特性协商（`VIRTIO_NET_F_MAC`）、读取设备 MAC、投递 16 个 RX 缓冲区、注册 `eth0`，并向 PLIC 打开该设备中断；若启动未启用网络设备，则不存在 `eth0`，仅 `lo` 可用。
 3. `net_start()` 选定 `lo` 和 `eth0`，从启动命令行读取 IPv4 配置，再创建内核收包线程 `net_worker`。
+
+### x86-64 实机网口
+
+[igc 网络适配层](../drivers/net/igc_net.c) 在控制器初始化成功后用网卡 MAC 注册 `eth0`。启动时网线可以处于断开状态。`net_start()` 在应用静态 IPv4 配置后启动驱动轮询线程和协议栈收包线程。裸帧自测镜像独占硬件队列。
+
+- 发送时，`igc_tx_submit()` 将帧复制到 DMA 缓冲区。`xmit` 在每条返回路径上释放原包。队列满返回 `-EAGAIN`，断链返回 `-ENETDOWN`。
+- 驱动线程每轮回收 TX 并分批收取 RX。空轮询时保留一个空的 `sk_buff`。收到完整帧后交给 `netif_rx()`，队列满时由它释放。空闲时线程定时休眠，断链后继续检查链路。详见 [硬件与 DMA](HWINFO.md) 和 [实机验收步骤](BUILD.md#x86-64-实机-ipv4icmpudp-验收)。
 
 ### 静态 IPv4 配置
 
