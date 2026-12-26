@@ -156,7 +156,14 @@ def capture_pcap(interface, path, bpf_filter):
         "tcpdump", "-i", interface, "-p", "-n", "-Q", "inout",
         "--immediate-mode", "-s", "0", "-U", "-w", str(path), bpf_filter,
     ]
-    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    # macOS administrator launchers can block SIGINT. tcpdump inherits the
+    # spawning thread's mask and needs SIGINT to flush the capture and exit.
+    old_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+    try:
+        proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
     startup = bytearray()
     try:
         deadline = time.monotonic() + 5
@@ -176,14 +183,18 @@ def capture_pcap(interface, path, bpf_filter):
         running = proc.poll() is None
         if running:
             proc.send_signal(signal.SIGINT)
+        timed_out = False
         try:
             _, stderr = proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
+            timed_out = True
             proc.kill()
             _, stderr = proc.communicate()
         output = (startup + stderr).decode(errors="replace").strip()
         if output:
             print(output, flush=True)
+    if timed_out:
+        raise RuntimeError("tcpdump did not exit within 5 seconds of SIGINT; sent SIGKILL")
     if not running or proc.returncode:
         raise RuntimeError(f"tcpdump failed (exit {proc.returncode})")
     if not path.is_file() or path.stat().st_size <= 24:
