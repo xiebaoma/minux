@@ -2,6 +2,7 @@
 #include <minux/hwinfo.h>
 #include <minux/printk.h>
 #include <minux/skbuff.h>
+#include <minux/sprintf.h>
 #include <minux/string.h>
 #include "internal.h"
 
@@ -92,21 +93,44 @@ static bool parse_config(const char *text, struct ipv4_config *config)
 	return !*text;
 }
 
+static void format_address(char buf[16], u32 addr)
+{
+	snprintf(buf, 16, "%u.%u.%u.%u", addr >> 24, (addr >> 16) & 255,
+		 (addr >> 8) & 255, addr & 255);
+}
+
+static void log_config(const struct net_device *eth)
+{
+	char addr[16], mask[16], gateway[16] = "none";
+
+	format_address(addr, eth->ipv4.addr);
+	format_address(mask, eth->ipv4.netmask);
+	if (eth->ipv4.gateway)
+		format_address(gateway, eth->ipv4.gateway);
+	pr_info("IPv4: %s address=%s netmask=%s gateway=%s\n", eth->name, addr, mask, gateway);
+}
+
 void ipv4_init(struct net_device *lo, struct net_device *eth)
 {
 	char value[HW_CMDLINE_MAX];
-	struct ipv4_config config = { 0 };
 
 	lo->ipv4 = (struct ipv4_config){ .addr = IPV4_LOOPBACK, .netmask = ~0U };
 	loopback = lo;
 	ethernet = eth;
-	if (!eth || !hwinfo_cmdline_get(&boot_hwinfo, "minux.ip", value, sizeof(value)))
-		return;
-	if (!parse_config(value, &config)) {
-		pr_warn("IPv4: invalid minux.ip; %s has no IPv4 address\n", eth->name);
-		config = (struct ipv4_config){ 0 };
+	if (hwinfo_cmdline_get(&boot_hwinfo, "minux.ip", value, sizeof(value))) {
+		struct ipv4_config config = { 0 };
+
+		if (!parse_config(value, &config)) {
+			pr_warn("IPv4: invalid minux.ip\n");
+			config = (struct ipv4_config){ 0 };
+		}
+		if (eth)
+			eth->ipv4 = config;
+		else if (config.addr)
+			pr_info("IPv4: minux.ip ignored, no eth0\n");
 	}
-	eth->ipv4 = config;
+	if (eth && eth->ipv4.addr)
+		log_config(eth);
 }
 
 bool ipv4_local(u32 addr)
