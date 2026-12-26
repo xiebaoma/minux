@@ -21,6 +21,8 @@ void igc_shutdown(void);
 
 /* Register the initialized controller as eth0 before net_start(). */
 void igc_net_register(void);
+/* Log final eth0 counters before igc_shutdown() disables the controller. */
+void igc_net_shutdown(void);
 /* After registration, a single poller queues one frame (1), finds none (0), or returns -errno. */
 int igc_net_poll_rx(void);
 
