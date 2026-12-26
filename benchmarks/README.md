@@ -1,11 +1,12 @@
 # Minux 性能测试
 
-在仓库根目录执行下面的构建命令。macOS 和 Minux 共用 [fork_cow_bench.c](fork_cow_bench.c)，分别链接各自的 libc。产物位于 `build/benchmarks/` 下各平台的子目录。常规 `make` 和 `make test` 使用原来的镜像。
+在仓库根目录执行下面的构建命令。macOS 和 Minux 共用[只读测试](fork_read_bench.c)和[写时复制测试](fork_cow_bench.c)的源码，分别链接各自的 libc。产物位于 `build/benchmarks/` 下各平台的子目录。常规 `make` 和 `make test` 使用原来的镜像。
 
 ## macOS
 
 ```sh
 make -f benchmarks/Makefile macos
+build/benchmarks/macos/fork_read_bench --large
 build/benchmarks/macos/fork_cow_bench
 ```
 
@@ -18,7 +19,23 @@ make -f benchmarks/Makefile ARCH=x86_64 X86_QEMU_MEMORY=4G run
 make -f benchmarks/Makefile ARCH=riscv run
 ```
 
-进入 `minux$` 后运行 `/bin/fork_cow_bench`。两边支持相同的参数。
+进入 `minux$` 后运行 `/bin/fork_read_bench` 或 `/bin/fork_cow_bench`。两个平台使用相同的参数。
+
+## fork_read_bench 只读测试
+
+默认测 1、4、16 MiB。在有足够内存的机器上运行 `/bin/fork_read_bench --large`，追加 64、256、1024 MiB。父进程在计时前对匿名私有映射的每页写入一个字节。子进程按地址顺序对每页首字节做一次只读访问，校验总和。这个测试测的是逐页访问的成本，读 1 GiB 映射时实际读取的字节数等于页数。
+
+每种规模轮换执行三种场景，每种预热一次，再取 11 个独立子进程的中位数。时间单位为微秒。
+
+| 场景 | 输出列 | 计时范围 |
+| --- | --- | --- |
+| 直接退出 | `empty_us` | 父进程从调用 `fork()` 到 `waitpid()` 回收完成 |
+| 读一遍再退出 | `read_us` | 同上，包含子进程逐页读取和校验。比较整个任务的速度看这一列 |
+| 同一子进程连续读两遍 | `first_us`、`second_us` | 在子进程内单独计时每遍读取，校验和管道传输在计时区间外 |
+
+macOS 的 `faults1` 和 `faults2` 分别记录两遍扫描前后子进程 `getrusage(RUSAGE_SELF)` 的 `ru_minflt + ru_majflt` 增量，计数覆盖整个子进程。Minux 暂无该接口，程序只输出时间。比较两个平台时记下页大小和模拟器配置，尤其要区分首次读取和进程创建到回收的整轮耗时。
+
+## fork_cow_bench 写时复制测试
 
 | 参数 | 父进程额外预写的内存 | 子进程写入的页 |
 | --- | --- | --- |
@@ -28,7 +45,7 @@ make -f benchmarks/Makefile ARCH=riscv run
 
 大内存组需要足够的物理内存。`--large` 写遍 1 GiB 时，父子进程的数据页合计可达 2 GiB，另需内核和页表空间。
 
-## 读数
+### 读数
 
 父进程先给匿名私有映射的每页写入一个字节。每轮从 `fork()` 到 `waitpid()` 回收结束，子进程对选中页的首字节写一次后退出。每组预热一批，再测 11 批，每批连续执行 10 轮。父进程在计时区间外逐页检查原值。
 
