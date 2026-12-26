@@ -19,6 +19,11 @@ void igc_init_boot(bool direct_dma);
 /* Quiesce any initialized I226-V controller and disable PCIe DMA before poweroff or reboot. */
 void igc_shutdown(void);
 
+/* Register the initialized controller as eth0 before net_start(). */
+void igc_net_register(void);
+/* After registration, a single poller queues one frame (1), finds none (0), or returns -errno. */
+int igc_net_poll_rx(void);
+
 /* Copy the selected controller's MAC address. */
 int igc_get_mac(u8 mac[6]);
 /* Return 1 for link up, 0 for link down, or a negative error. */
