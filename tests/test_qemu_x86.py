@@ -12,8 +12,9 @@ import subprocess
 import tempfile
 import time
 
+from net_common import PROMPT, check_loopback_network
 
-PROMPT = b"minux$ "
+
 PCI_BDF = r"([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])"
 
 
@@ -60,17 +61,17 @@ class SerialConsole:
         self.proc.stdin.write(keys)
         self.proc.stdin.flush()
 
-    def require_blocked(self, start):
-        deadline = time.monotonic() + 0.25
+    def require_blocked(self, start, duration=0.25):
+        deadline = time.monotonic() + duration
         while time.monotonic() < deadline:
             self.read(max(0, deadline - time.monotonic()))
             if PROMPT in self.output[start:]:
                 raise RuntimeError("shell returned to its prompt before the foreground read")
 
-    def command(self, command, expected=None):
+    def command(self, command, expected=None, timeout=15):
         start = len(self.output)
         self.send(command + b"\r")
-        end = self.wait_for(PROMPT, start, timeout=15)
+        end = self.wait_for(PROMPT, start, timeout=timeout)
         reply = bytes(self.output[start:end])
         if expected is not None and b"\r\n" + expected + b"\r\n" not in reply:
             raise RuntimeError(f"{command!r}: missing output line {expected!r}")
@@ -220,7 +221,8 @@ def test_shell(terminal, init):
         raise RuntimeError("free did not report memory counters")
     if not re.search(rb"\r\nup \d+\.\d{2} seconds\r\n", terminal.command(b"uptime")):
         raise RuntimeError("uptime did not report the monotonic clock")
-    terminal.command(b"ping -c 1 127.0.0.1", b"1 packets transmitted, 1 received")
+    check_loopback_network(terminal)
+    print("[       OK ] COM1 loopback ping and udpcat (0/17/1472 bytes, oversize, timeout and rebind)", flush=True)
 
     start = len(terminal.output)
     terminal.send(b"reboot\r")

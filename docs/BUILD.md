@@ -143,6 +143,24 @@ sudo python3 -B tools/igc_test.py --interface en5 --target-mac 00:e0:b4:70:a2:59
 
 串口出现 `Minux: x86 igc selftest passed` 且 Mac 出现 `Mac igc selftest passed` 表示本次测试通过。Mac 脚本还会核对保存的 PCAP 是否包含双向控制帧和数据帧。若失败，串口记录阶段、错误、控制寄存器、收发环游标以及描述符内容。保存串口日志和脚本产生的 PCAP 供实机验收。脚本通过非零退出码报告失败，PCAP 会保留。
 
+### x86-64 实机 IPv4/ICMP/UDP 验收
+
+使用正式镜像（`make ARCH=x86_64`）和 U 盘上的 `EFI/BOOT/MINUX.CFG`（写入 `minux.ip=192.168.77.2/24`）进行单次启动验收。将工控机 COM1 与 `0000:01:00.0` 网口直连到 Mac，在 Mac 上运行验收脚本后再启动工控机：
+
+```sh
+sudo python3 -B tools/net_test.py \
+    --serial /dev/cu.usbserial-10 \
+    --interface en5 \
+    --target-mac 00:e0:b4:70:a2:59
+```
+
+脚本自动记录原始 COM1 串口日志（`serial.log`）、`tcpdump` 抓包（`eth0.pcap`）和逐项报告（`report.txt`），默认保存在 `build-x86_64/test-logs/g31xc-n100/net-<时间戳>/`（可用 `--log-dir` 指定目录）。按顺序执行：
+
+1. 启动并核对串口 `eth0` MAC、静态 IPv4 配置和链路状态，完成 `127.0.0.1` 回环 `ping` 与 `udpcat`（0、17、1472 字节、超长拒绝、超时和端口重绑）。
+2. 在 Mac 未配置 `192.168.77.1` 时由 Minux 发起访问验证 ARP 1 秒超时，再配置 `192.168.77.1/24` 验证重新发起 ARP 解析与通信。
+3. 执行双向 `ping` 与双向 `udpcat`（0、17、1472 字节经 `/tmp` 往返逐字节核对及 1473 字节超长拒绝）。
+4. 按提示拔插一次网线，确认串口记录 `link=down`、`link=up` 和收发/丢包/复位计数，恢复后复测双向 ICMP 和 UDP，最后 `poweroff` 并核对 PCAP 中的 ARP、ICMP 与 UDP 报文。
+
 ## 在工控机上通过 U 盘启动
 
 Minux x86-64 可通过 FAT32 U 盘在支持 UEFI 的工控机（如 G31XC-N100）上实机启动，并通过板载 COM1 串口操作 shell。整个系统运行在内存中，不会改动本地硬盘。

@@ -13,6 +13,10 @@ import sys
 import tempfile
 import time
 
+from net_common import (
+    INBOUND_SEED, OUTBOUND_SEED, UDP_LENGTHS, UDPCAT_LENGTHS,
+    checksum, compare_bytes, parse_pcap_packets, receive_udp, udpcat_payload,
+)
 from test_uart_irq import NET_MAC, NET_PEER_MAC, arp_frame, internet_checksum, read_net_frame, send_net_frames
 
 
@@ -22,29 +26,11 @@ GUEST = "10.0.2.15"
 GUEST_BYTES = bytes((10, 0, 2, 15))
 GATEWAY_BYTES = bytes((10, 0, 2, 2))
 GUEST_PORT = 42001
-UDP_LENGTHS = (17, 1472)
-INBOUND_SEED = 0x31
-OUTBOUND_SEED = 0xa7
 LOOP_PORT = 42002
-UDPCAT_LENGTHS = (0, *UDP_LENGTHS)
 
 
 def udp_payload(size, seed, listener_port):
     return listener_port.to_bytes(2, "big") + bytes((seed + i * 17) & 255 for i in range(2, size))
-
-
-def receive_udp(sock, expected, direction, deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise RuntimeError(f"{direction} exceeded the network test deadline")
-    sock.settimeout(min(remaining, 3))
-    try:
-        data, peer = sock.recvfrom(65535)
-    except socket.timeout as exc:
-        raise RuntimeError(f"{direction} timed out awaiting {len(expected)} bytes") from exc
-    if data != expected:
-        raise RuntimeError(f"{direction} payload mismatch ({len(data)} received, {len(expected)} expected)")
-    return peer
 
 
 def exchange_udp(client, listener, forward, deadline):
@@ -125,17 +111,8 @@ def run_qemu(command, verbose, test, *, pass_fds=()):
                     qemu.wait()
 
 
-def udpcat_payload(size):
-    return bytes((INBOUND_SEED + i * 17) & 255 for i in range(size))
-
-
 def udpcat_path(size):
     return f"/disk/udp-{size}".encode()
-
-
-def checksum(data):
-    result = subprocess.run(["cksum"], input=data, capture_output=True, timeout=3, check=True)
-    return b" ".join(result.stdout.split())
 
 
 def require_exits(output, commands, status=0):
@@ -212,8 +189,10 @@ def check_udpcat_disk(console):
         cat = re.search(rb"user task (\d+): exec /bin/cat\r\n", output)
         # OpenSBI inserts CR before LF when writing the serial console.
         serial_payload = payload.replace(b"\n", b"\r\n")
-        if not cat or output[cat.end():] != serial_payload + b"user task " + cat[1] + b": exit 0\r\n":
-            raise RuntimeError(f"rebooted udpcat file byte mismatch for {size} bytes")
+        if not cat:
+            raise RuntimeError(f"missing cat trace for {size} bytes")
+        compare_bytes(output[cat.end():], serial_payload + b"user task " + cat[1] + b": exit 0\r\n",
+                      f"rebooted udpcat file {size}B")
         output, prompt = console.command(b"cksum " + path, prompt)
         require_exits(output, (b"cksum",))
         if b"\r\n" + checksum(payload) + b" " + path + b"\r\n" not in output:
@@ -273,36 +252,7 @@ def test_session(console, client, listener, forward):
     check_udpcat(console, client, listener, forward, prompt)
 
 
-def read_pcap_frames(path):
-    data = Path(path).read_bytes()
-    if len(data) < 24:
-        raise RuntimeError(f"pcap file {path} is truncated ({len(data)} bytes)")
-    magic = data[:4]
-    if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"):
-        endian = "<"
-    elif magic in (b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
-        endian = ">"
-    else:
-        raise RuntimeError(f"unexpected pcap magic {magic!r}")
-    _, _, _, _, _, linktype = struct.unpack(endian + "HHiiii", data[4:24])
-    if linktype != 1:
-        raise RuntimeError(f"expected Ethernet pcap linktype 1, got {linktype}")
-    frames = []
-    offset = 24
-    while offset < len(data):
-        if offset + 16 > len(data):
-            raise RuntimeError("truncated pcap packet header")
-        _, _, incl_len, orig_len = struct.unpack(endian + "IIII", data[offset:offset + 16])
-        offset += 16
-        if offset + incl_len > len(data) or incl_len > orig_len:
-            raise RuntimeError("truncated pcap packet payload")
-        frames.append(data[offset:offset + incl_len])
-        offset += incl_len
-    return frames
-
-
 def verify_pcap(path, listener_port):
-    frames = read_pcap_frames(path)
     arp_req = arp_reply = False
     icmp_req = icmp_reply = False
     udp_in = set()
@@ -310,44 +260,29 @@ def verify_pcap(path, listener_port):
     udp_out = set()
     udp_out_reply = set()
 
-    for frame in frames:
-        if len(frame) < 14:
-            continue
-        ethertype = struct.unpack("!H", frame[12:14])[0]
-        payload = frame[14:]
-        if ethertype == 0x0806 and len(payload) >= 28:
-            htype, ptype, hlen, plen, op = struct.unpack("!HHBBH", payload[:8])
-            if (htype, ptype, hlen, plen) == (1, 0x0800, 6, 4):
-                spa, tpa = payload[14:18], payload[24:28]
-                if op == 1 and spa == GUEST_BYTES and tpa == GATEWAY_BYTES:
-                    arp_req = True
-                elif op == 2 and spa == GATEWAY_BYTES and tpa == GUEST_BYTES:
-                    arp_reply = True
-        elif ethertype == 0x0800 and len(payload) >= 20 and payload[0] == 0x45:
-            total_len = struct.unpack("!H", payload[2:4])[0]
-            if total_len < 20 or total_len > len(payload):
-                continue
-            proto = payload[9]
-            src, dst = payload[12:16], payload[16:20]
-            body = payload[20:total_len]
-            if proto == 1 and len(body) >= 8 and body[1] == 0:
-                if body[0] == 8 and src == GUEST_BYTES and dst == GATEWAY_BYTES:
-                    icmp_req = True
-                elif body[0] == 0 and src == GATEWAY_BYTES and dst == GUEST_BYTES:
-                    icmp_reply = True
-            elif proto == 17 and len(body) >= 8:
-                sport, dport, ulen = struct.unpack("!HHH", body[:6])
-                if ulen != len(body):
-                    continue
-                data_len = ulen - 8
-                if src == GATEWAY_BYTES and dst == GUEST_BYTES and dport == GUEST_PORT:
-                    udp_in.add(data_len)
-                elif src == GUEST_BYTES and dst == GATEWAY_BYTES and sport == GUEST_PORT:
-                    udp_in_reply.add(data_len)
-                elif src == GUEST_BYTES and dst == GATEWAY_BYTES and dport == listener_port:
-                    udp_out.add(data_len)
-                elif src == GATEWAY_BYTES and dst == GUEST_BYTES and sport == listener_port:
-                    udp_out_reply.add(data_len)
+    for _, kind, info in parse_pcap_packets(path):
+        if kind == "arp":
+            op, _, spa, _, tpa = info
+            if op == 1 and spa == GUEST_BYTES and tpa == GATEWAY_BYTES:
+                arp_req = True
+            elif op == 2 and spa == GATEWAY_BYTES and tpa == GUEST_BYTES:
+                arp_reply = True
+        elif kind == "icmp":
+            icmp_type, src, dst = info
+            if icmp_type == 8 and src == GUEST_BYTES and dst == GATEWAY_BYTES:
+                icmp_req = True
+            elif icmp_type == 0 and src == GATEWAY_BYTES and dst == GUEST_BYTES:
+                icmp_reply = True
+        elif kind == "udp":
+            src, sport, dst, dport, data_len = info
+            if src == GATEWAY_BYTES and dst == GUEST_BYTES and dport == GUEST_PORT:
+                udp_in.add(data_len)
+            elif src == GUEST_BYTES and dst == GATEWAY_BYTES and sport == GUEST_PORT:
+                udp_in_reply.add(data_len)
+            elif src == GUEST_BYTES and dst == GATEWAY_BYTES and dport == listener_port:
+                udp_out.add(data_len)
+            elif src == GATEWAY_BYTES and dst == GUEST_BYTES and sport == listener_port:
+                udp_out_reply.add(data_len)
 
     expected_sizes = set(UDP_LENGTHS)
     if not (arp_req and arp_reply):
