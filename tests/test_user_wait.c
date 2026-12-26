@@ -38,6 +38,7 @@ extern const char wait_probe_signals[];
 extern const char wait_probe_libc[];
 extern const char wait_probe_tools[];
 extern const char wait_probe_time[];
+extern const char wait_probe_rusage[];
 extern const char wait_probe_poll[];
 extern const char wait_probe_proc[];
 extern const char wait_probe_udp[];
@@ -295,6 +296,13 @@ void test_user_time(void)
 {
 	test_runtime_user_probe(wait_probe_time, "/test/time",
 				"time: libc clock, sleep, errno, signal exit and parent reaping", NULL);
+}
+
+void test_user_rusage(void)
+{
+	test_runtime_user_probe(wait_probe_rusage, "/test/rusage",
+				"rusage: self/thread/children minor faults, COW, execve, switches and CPU time",
+				NULL);
 }
 
 void test_user_poll(void)

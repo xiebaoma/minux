@@ -244,6 +244,12 @@ wait_probe_time:
     la      s0, .Ltime
     j       .Lrun_test
 
+    .globl wait_probe_rusage
+wait_probe_rusage:
+    addi    sp, sp, -16
+    la      s0, .Lrusage
+    j       .Lrun_test
+
     .globl wait_probe_poll
 wait_probe_poll:
     addi    sp, sp, -16
@@ -1859,6 +1865,7 @@ wait_probe_fault:
 .Lmissing: .asciz "/no-such-file"
 .Lpipes: .asciz "/test/pipes"
 .Ltime: .asciz "/test/time"
+.Lrusage: .asciz "/test/rusage"
 .Lpoll: .asciz "/test/poll"
 .Lproc: .asciz "/test/proc"
 .Ludp: .asciz "/test/udp"

@@ -6,14 +6,27 @@
 #include <minux/mm.h>
 #include <minux/page.h>
 #include <minux/procfs.h>
+#include <minux/resource.h>
 #include <minux/signal.h>
 #include <minux/slab.h>
+#include <minux/stddef.h>
 #include <minux/string.h>
 #include <minux/switch_to.h>
 #include <minux/task.h>
+#include <minux/timer.h>
 #include <minux/tty.h>
 #include <minux/wait.h>
 #include "task_internal.h"
+
+_Static_assert(sizeof(struct minux_timeval) == 16 &&
+	       offsetof(struct minux_timeval, tv_usec) == 8,
+	       "minux_timeval ABI layout");
+_Static_assert(sizeof(struct minux_rusage) == 144 &&
+	       offsetof(struct minux_rusage, ru_minflt) == 64 &&
+	       offsetof(struct minux_rusage, ru_majflt) == 72 &&
+	       offsetof(struct minux_rusage, ru_nvcsw) == 128 &&
+	       offsetof(struct minux_rusage, ru_nivcsw) == 136,
+	       "minux_rusage ABI layout");
 
 struct list_head all_tasks;
 static unsigned int next_pid = 1;
@@ -512,7 +525,102 @@ static bool child_wait_ready(void *arg)
 	return !wait->matched || wait->nohang;
 }
 
-int task_wait_child(int pid, bool nohang, int *status)
+static void task_usage_add(struct task_usage *dst, const struct task_usage *src)
+{
+	dst->utime_ns += src->utime_ns;
+	dst->stime_ns += src->stime_ns;
+	dst->min_flt += src->min_flt;
+	dst->maj_flt += src->maj_flt;
+	dst->nvcsw += src->nvcsw;
+	dst->nivcsw += src->nivcsw;
+}
+
+static struct minux_timeval ns_to_timeval(u64 ns)
+{
+	u64 usec = ns / 1000;
+
+	return (struct minux_timeval){
+		.tv_sec = (long)(usec / 1000000),
+		.tv_usec = (long)(usec % 1000000),
+	};
+}
+
+static void fill_rusage(struct minux_rusage *ru, const struct task_usage *u)
+{
+	*ru = (struct minux_rusage){
+		.ru_utime = ns_to_timeval(u->utime_ns),
+		.ru_stime = ns_to_timeval(u->stime_ns),
+		.ru_minflt = (long)u->min_flt,
+		.ru_majflt = (long)u->maj_flt,
+		.ru_nvcsw = (long)u->nvcsw,
+		.ru_nivcsw = (long)u->nivcsw,
+	};
+}
+
+void task_account_fault(const struct mm_struct *mm, bool major)
+{
+	struct task_struct *task = task_current();
+
+	if (!task || !mm || task->mm != mm)
+		return;
+	if (major)
+		task->usage.maj_flt++;
+	else
+		task->usage.min_flt++;
+}
+
+void task_account_tick(bool user_tick)
+{
+	struct task_struct *task = task_current();
+
+	if (!task || task == &boot_task)
+		return;
+	if (user_tick)
+		task->usage.utime_ns += TICK_NS;
+	else
+		task->usage.stime_ns += TICK_NS;
+}
+
+int task_getrusage(const struct task_struct *task, int who, struct minux_rusage *ru)
+{
+	struct task_usage snapshot;
+	unsigned long flags;
+
+	if (!task || !ru)
+		return -EINVAL;
+
+	flags = arch_local_irq_save();
+	switch (who) {
+	case RUSAGE_SELF:
+		if (!task->mm) {
+			snapshot = task->usage;
+		} else {
+			const struct task_struct *t;
+
+			snapshot = (struct task_usage){ 0 };
+			list_for_each_entry(t, &all_tasks, task_node) {
+				if (t->mm == task->mm)
+					task_usage_add(&snapshot, &t->usage);
+			}
+		}
+		break;
+	case RUSAGE_THREAD:
+		snapshot = task->usage;
+		break;
+	case RUSAGE_CHILDREN:
+		snapshot = task->child_usage;
+		break;
+	default:
+		arch_local_irq_restore(flags);
+		return -EINVAL;
+	}
+	arch_local_irq_restore(flags);
+
+	fill_rusage(ru, &snapshot);
+	return 0;
+}
+
+int task_wait_child(int pid, bool nohang, int *status, struct minux_rusage *ru)
 {
 	unsigned long flags = arch_local_irq_save();
 	struct task_struct *parent = task_current();
@@ -528,6 +636,12 @@ int task_wait_child(int pid, bool nohang, int *status)
 	if (err) {
 		result = err;
 	} else if (wait.zombie) {
+		struct task_usage child = wait.zombie->usage;
+
+		task_usage_add(&child, &wait.zombie->child_usage);
+		task_usage_add(&parent->child_usage, &child);
+		if (ru)
+			fill_rusage(ru, &child);
 		result = wait.zombie->pid;
 		*status = wait.zombie->exit_status;
 		task_unpublish(wait.zombie);

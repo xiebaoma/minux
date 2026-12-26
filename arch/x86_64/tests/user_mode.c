@@ -9,6 +9,7 @@
 #include <minux/paging.h>
 #include <minux/panic.h>
 #include <minux/printk.h>
+#include <minux/resource.h>
 #include <minux/signal.h>
 #include <minux/slab.h>
 #include <minux/stddef.h>
@@ -207,9 +208,13 @@ static void test_demand_faults(void)
     struct arch_pgd *pgd = probe.task->mm->pgd;
     struct page *read = arch_pgd_user_page(pgd, USER_DEMAND, NULL);
     struct page *written = arch_pgd_user_page(pgd, USER_DEMAND + PAGE_SIZE, NULL);
+    struct minux_rusage ru = {0};
 
     check(read && written && !probe.data->result && *(const u64 *)page_address(written) == marker,
           "read and write faults populated zero pages and retried the faulting instructions");
+    check(task_getrusage(probe.task, RUSAGE_SELF, &ru) == 0 &&
+          ru.ru_minflt == 2 && ru.ru_majflt == 0,
+          "demand read and write faults increment the task's minor fault count");
     check(task_destroy(probe.task), "reclaim the demand-paged probe");
     put_page(probe.data_page);
 }
@@ -569,6 +574,7 @@ static void test_shell_abi(void)
 {
     static const char paths[][24] = {
         "/test/c-probe", "/test/mmap", "/test/signals", "/test/time", "/test/poll", "/test/libc",
+        "/test/rusage",
     };
     struct path saved_root = vfs_root;
     u64 free_before = buddy_free_pages();

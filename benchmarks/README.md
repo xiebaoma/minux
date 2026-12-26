@@ -33,7 +33,7 @@ make -f benchmarks/Makefile ARCH=riscv run
 | 读一遍再退出 | `read_us` | 同上，包含子进程逐页读取和校验。比较整个任务的速度看这一列 |
 | 同一子进程连续读两遍 | `first_us`、`second_us` | 在子进程内单独计时每遍读取，校验和管道传输在计时区间外 |
 
-macOS 的 `faults1` 和 `faults2` 分别记录两遍扫描前后子进程 `getrusage(RUSAGE_SELF)` 的 `ru_minflt + ru_majflt` 增量，计数覆盖整个子进程。Minux 暂无该接口，程序只输出时间。比较两个平台时记下页大小和模拟器配置，尤其要区分首次读取和进程创建到回收的整轮耗时。
+`faults1` 和 `faults2` 分别记录两遍扫描前后子进程 `getrusage(RUSAGE_SELF)` 的 `ru_minflt + ru_majflt` 增量，计数覆盖整个子进程。比较两个平台时记下页大小和模拟器配置，尤其要区分首次读取和进程创建到回收的整轮耗时。
 
 ## fork_cow_bench 写时复制测试
 

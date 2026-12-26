@@ -6,6 +6,6 @@
 #include <minux/types.h>
 
 void timer_init(u32 timebase_hz);
-void timer_handle_interrupt(void);
+void timer_handle_interrupt(bool user_tick);
 
 #endif /* _ASM_RISCV_TIMER_H */

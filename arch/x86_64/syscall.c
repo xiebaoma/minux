@@ -116,6 +116,8 @@ static long dispatch_syscall(struct pt_regs *regs)
         return sys_chdir(regs->rdi);
     case __NR_fchdir:
         return sys_fchdir((int)regs->rdi);
+    case __NR_getrusage:
+        return sys_getrusage((int)regs->rdi, regs->rsi);
     case __NR_setpgid:
         return sys_setpgid((int)regs->rdi, (int)regs->rsi);
     case __NR_getpgid:

@@ -9,6 +9,11 @@ struct minux_timespec {
 	long long tv_sec;
 	long long tv_nsec;
 };
+
+struct minux_timeval {
+	long tv_sec;
+	long tv_usec;
+};
 #endif
 
 #endif

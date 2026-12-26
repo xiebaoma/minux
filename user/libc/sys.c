@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/reboot.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <stddef.h>
@@ -29,6 +30,16 @@ _Static_assert(offsetof(struct stat, st_atim) == 72, "stat st_atim offset");
 _Static_assert(sizeof(struct timespec) == sizeof(struct minux_timespec), "timespec size");
 _Static_assert(offsetof(struct timespec, tv_nsec) == offsetof(struct minux_timespec, tv_nsec),
 	       "timespec tv_nsec offset");
+_Static_assert(sizeof(struct timeval) == sizeof(struct minux_timeval), "timeval size");
+_Static_assert(offsetof(struct timeval, tv_usec) == offsetof(struct minux_timeval, tv_usec),
+	       "timeval tv_usec offset");
+_Static_assert(sizeof(struct rusage) == sizeof(struct minux_rusage) &&
+	       sizeof(struct rusage) == 144, "rusage ABI size");
+_Static_assert(offsetof(struct rusage, ru_minflt) == offsetof(struct minux_rusage, ru_minflt) &&
+	       offsetof(struct rusage, ru_majflt) == offsetof(struct minux_rusage, ru_majflt) &&
+	       offsetof(struct rusage, ru_nvcsw) == offsetof(struct minux_rusage, ru_nvcsw) &&
+	       offsetof(struct rusage, ru_nivcsw) == offsetof(struct minux_rusage, ru_nivcsw),
+	       "rusage ABI offsets");
 _Static_assert(sizeof(struct sockaddr_in) == sizeof(struct minux_sockaddr_in) &&
 	       offsetof(struct sockaddr_in, sin_port) == offsetof(struct minux_sockaddr_in, port) &&
 	       offsetof(struct sockaddr_in, sin_addr) == offsetof(struct minux_sockaddr_in, addr),
@@ -388,9 +399,24 @@ int execve(const char *path, char *const argv[], char *const envp[])
 	return __syscall_ret(__syscall3(__NR_execve, (long)path, (long)argv, (long)envp));
 }
 
+int getrusage(int who, struct rusage *usage)
+{
+	return __syscall_ret(__syscall2(__NR_getrusage, who, (long)usage));
+}
+
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage)
+{
+	return __syscall_ret(__syscall4(__NR_wait4, pid, (long)status, options, (long)rusage));
+}
+
 pid_t waitpid(pid_t pid, int *status, int options)
 {
-	return __syscall_ret(__syscall4(__NR_wait4, pid, (long)status, options, 0));
+	return wait4(pid, status, options, NULL);
+}
+
+pid_t wait(int *status)
+{
+	return wait4(-1, status, 0, NULL);
 }
 
 void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)

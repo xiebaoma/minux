@@ -1,6 +1,7 @@
 #include <asm/sbi.h>
 #include <asm/timer.h>
 #include <minux/panic.h>
+#include <minux/task.h>
 #include <minux/wait.h>
 
 #define SIE_STIE (1UL << 5)
@@ -78,7 +79,7 @@ void timer_init(u32 frequency)
 	asm volatile("csrs sie, %0" : : "r"(SIE_STIE) : "memory");
 }
 
-void timer_handle_interrupt(void)
+void timer_handle_interrupt(bool user_tick)
 {
 	u64 now = read_time();
 
@@ -88,6 +89,7 @@ void timer_handle_interrupt(void)
 
 		next_tick += elapsed * tick_interval;
 		ticks++;
+		task_account_tick(user_tick);
 	}
 	timer_set_wakeup(expire_timed_waits(cycles_to_ns(now - clock_start)));
 }
