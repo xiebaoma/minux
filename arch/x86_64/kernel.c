@@ -51,6 +51,7 @@ int machine_prepare_power_off(void)
 void machine_power_off(void)
 {
     __asm__ volatile("cli");
+    igc_net_shutdown();
     igc_shutdown();
     x86_acpi_power_off(&acpi_platform);
     machine_halt();
@@ -59,6 +60,7 @@ void machine_power_off(void)
 void machine_restart(void)
 {
     __asm__ volatile("cli");
+    igc_net_shutdown();
     igc_shutdown();
     x86_acpi_restart(&acpi_platform);
     machine_halt();

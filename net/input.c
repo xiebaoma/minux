@@ -57,11 +57,24 @@ static void net_worker(void *arg)
 int net_start(void)
 {
 	struct net_device *lo = netdev_get_by_name("lo");
+	struct net_device *eth = netdev_get_by_name("eth0");
+	struct task_struct *worker;
 
 	if (!lo)
 		return -ENODEV;
-	ipv4_init(lo, netdev_get_by_name("eth0"));
-	return task_create(net_worker, NULL) ? 0 : -ENOMEM;
+	ipv4_init(lo, eth);
+	worker = task_create(net_worker, NULL);
+	if (!worker)
+		return -ENOMEM;
+	if (eth && eth->start) {
+		int err = eth->start(eth);
+
+		if (err) {
+			task_destroy(worker);
+			return err;
+		}
+	}
+	return 0;
 }
 
 #ifdef CONFIG_SELFTEST

@@ -22,6 +22,8 @@ struct net_device {
 	u8 mac[6];
 	/* 启动时配置；启动收包线程后保持不变。addr 为 0 表示未配置。 */
 	struct ipv4_config ipv4;
+	/* 可选：在 net_start() 启动收包线程后开启设备后台工作，调用者关闭本地中断。 */
+	int (*start)(struct net_device *dev);
 	/* 回调在所有返回路径上消费 skb，可以释放它或转交给队列。 */
 	int (*xmit)(struct net_device *dev, struct sk_buff *skb);
 	struct list_head node;
