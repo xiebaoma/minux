@@ -28,6 +28,7 @@
 #define __NR_getcwd         79
 #define __NR_chdir          80
 #define __NR_fchdir         81
+#define __NR_getrusage      98
 #define __NR_setpgid        109
 #define __NR_getpgid        121
 #define __NR_rt_sigpending  127

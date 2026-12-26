@@ -200,7 +200,7 @@ void x86_timer_start(void)
     timer_set_wakeup(TIMER_NO_DEADLINE);
 }
 
-void x86_timer_interrupt(void)
+void x86_timer_interrupt(bool user_tick)
 {
     u64 now = monotonic_time_ns();
     u64 elapsed = now - tick_boundary_ns;
@@ -211,6 +211,7 @@ void x86_timer_interrupt(void)
         /* Keep the original tick phase after a late interrupt. */
         tick_boundary_ns = now - elapsed % TICK_NS;
         ticks++;
+        task_account_tick(user_tick);
     }
     timer_set_wakeup(expire_timed_waits(now));
     /* Acknowledge the interrupt before possibly suspending its stack frame. */

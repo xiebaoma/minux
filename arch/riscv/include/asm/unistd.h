@@ -30,6 +30,7 @@
 #define __NR_reboot         142
 #define __NR_setpgid        154
 #define __NR_getpgid        155
+#define __NR_getrusage      165
 #define __NR_getpid         172
 #define __NR_socket         198
 #define __NR_bind           200

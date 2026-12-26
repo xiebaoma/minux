@@ -3,6 +3,7 @@
 #include <minux/irq.h>
 #include <minux/mm.h>
 #include <minux/page.h>
+#include <minux/resource.h>
 #include <minux/selftest.h>
 #include <minux/string.h>
 #include <minux/task.h>
@@ -17,15 +18,22 @@ extern const char fault_probe_valid[];
 _Static_assert(PROBE_PAGE_BYTES == PAGE_SIZE, "user fault probe page size mismatch");
 
 static unsigned int successful_copies;
+static long reported_minflt;
+static long reported_majflt;
 
 long selftest_user_copy(uintptr_t to, uintptr_t from, size_t size)
 {
 	char data[16];
+	struct minux_rusage ru = { 0 };
 
 	if (size > sizeof(data) || copy_from_user(data, from, size) ||
 	    copy_to_user(to, data, size))
 		return -EFAULT;
 	successful_copies++;
+	if (task_getrusage(task_current(), RUSAGE_SELF, &ru) == 0) {
+		reported_minflt = ru.ru_minflt;
+		reported_majflt = ru.ru_majflt;
+	}
 	return 0;
 }
 
@@ -77,8 +85,13 @@ void test_user_fault(void)
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		successful_copies = 0;
+		reported_minflt = -1;
+		reported_majflt = -1;
 		check(run_fault_probe(cases[i].entry), "user fault: create and dispatch a user probe");
 		check(successful_copies == cases[i].expected_copies, cases[i].description);
+		if (cases[i].entry == fault_probe_valid)
+			check(reported_minflt == 5 && reported_majflt == 0,
+			      "user fault: count hardware and uaccess minor faults while ignoring -EFAULT");
 		check(task_current() == boot && buddy_free_pages() == free_before,
 		      "user fault: control returns to the kernel and all task pages are reclaimed");
 	}

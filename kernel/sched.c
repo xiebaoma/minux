@@ -93,9 +93,13 @@ void task_switch(struct task_struct *next)
 	if (prev->state == TASK_DEAD) {
 		dead_task = prev;
 	} else if (prev->state == TASK_RUNNING) {
+		if (prev != &boot_task)
+			prev->usage.nivcsw++;
 		prev->state = TASK_RUNNABLE;
 		if (prev != idle_task)
 			list_add_tail(&prev->run_list, &run_queue);
+	} else if (prev != &boot_task) {
+		prev->usage.nvcsw++;
 	}
 	next->state = TASK_RUNNING;
 	current_task = next;

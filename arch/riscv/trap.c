@@ -147,7 +147,7 @@ void riscv_trap_handler(struct pt_regs *regs)
 	unsigned long code = regs->cause & ~SCAUSE_INTERRUPT;
 
 	if ((regs->cause & SCAUSE_INTERRUPT) && code == SCAUSE_TIMER) {
-		timer_handle_interrupt();
+		timer_handle_interrupt(!(regs->status & SSTATUS_SPP));
 		/* 定时器已重装，当前任务的完整 trap 现场仍保存在其栈上。 */
 		schedule();
 		goto out;

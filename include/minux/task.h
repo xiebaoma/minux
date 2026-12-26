@@ -12,9 +12,16 @@
 #define TASK_COMM_LEN 16
 
 struct arch_thread_context;
+struct minux_rusage;
 struct mm_struct;
 struct pt_regs;
 struct page;
+
+struct task_usage {
+	u64 utime_ns, stime_ns;
+	unsigned long min_flt, maj_flt;
+	unsigned long nvcsw, nivcsw;
+};
 
 enum task_state {
 	TASK_RUNNING,
@@ -56,6 +63,8 @@ struct task_struct {
 	u64 sig_saved_mask;						/* 临时等待掩码生效前的屏蔽位图。 */
 	bool sig_restore_mask;
 	int exit_status;						//保存子任务的退出状态，供父任务通过 wait4 读取。
+	struct task_usage usage;				/* 当前线程自身的资源使用统计。 */
+	struct task_usage child_usage;			/* 已 wait 回收子进程累计的资源使用统计。 */
 };
 
 /* 启动时调用一次，将当前启动栈交给首个任务。 */
@@ -95,7 +104,10 @@ bool task_destroy(struct task_struct *task);
 /* 切走并释放执行资源，将编码后的状态留给仍在的父进程。 */
 void task_exit_current(int status) __noreturn;
 /* 等待并回收当前任务的匹配子进程（pid>0 指定进程，-1 任意，0 同组，<-1 指定进程组）。 */
-int task_wait_child(int pid, bool nohang, int *status);
+int task_wait_child(int pid, bool nohang, int *status, struct minux_rusage *ru);
+void task_account_fault(const struct mm_struct *mm, bool major);
+void task_account_tick(bool user_tick);
+int task_getrusage(const struct task_struct *task, int who, struct minux_rusage *ru);
 int task_setpgid(int pid, int pgid);
 int task_getpgid(int pid);
 bool task_pgid_exists(int pgid);

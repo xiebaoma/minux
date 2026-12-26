@@ -1,7 +1,12 @@
 #include <minux/buddy.h>
 #include <minux/errno.h>
 #include <minux/irq.h>
+#include <minux/mm.h>
+#include <minux/page.h>
+#include <minux/paging.h>
+#include <minux/resource.h>
 #include <minux/signal.h>
+#include <minux/slab.h>
 #include <minux/task.h>
 #include <minux/wait.h>
 #include "test.h"
@@ -338,6 +343,113 @@ static void test_wait_interruptible(void)
 	      "wait: interruptible test reclaims all task stacks");
 }
 
+struct rusage_thread_probe {
+	struct mm_struct *mm;
+	struct task_struct *first;
+	struct wait_queue gate;
+	uintptr_t base;
+	bool release;
+};
+
+static bool rusage_probe_released(void *arg)
+{
+	return ((const struct rusage_thread_probe *)arg)->release;
+}
+
+static void rusage_first_thread(void *arg)
+{
+	struct rusage_thread_probe *probe = arg;
+	struct task_struct *self = task_current();
+	unsigned long flags = arch_local_irq_save();
+
+	self->mm = probe->mm;
+	arch_pgd_activate(probe->mm->pgd);
+	check(mm_handle_user_fault(probe->mm, probe->base, VM_READ) &&
+	      mm_handle_user_fault(probe->mm, probe->base + PAGE_SIZE, VM_WRITE),
+	      "rusage: first thread faults two demand-zero pages");
+	schedule();
+	wait_event(&probe->gate, rusage_probe_released, probe);
+	self->mm = NULL;
+	arch_pgd_activate(NULL);
+	arch_local_irq_restore(flags);
+}
+
+static void rusage_second_thread(void *arg)
+{
+	struct rusage_thread_probe *probe = arg;
+	struct task_struct *self = task_current();
+	struct minux_rusage t1 = { 0 }, t2 = { 0 }, proc1 = { 0 }, proc2 = { 0 };
+	unsigned long flags = arch_local_irq_save();
+
+	self->mm = probe->mm;
+	arch_pgd_activate(probe->mm->pgd);
+	check(mm_user_page(probe->mm, probe->base + 2 * PAGE_SIZE, VM_READ) &&
+	      mm_user_page(probe->mm, probe->base + 3 * PAGE_SIZE, VM_WRITE) &&
+	      mm_handle_user_fault(probe->mm, probe->base + 4 * PAGE_SIZE, VM_READ),
+	      "rusage: second thread faults three more pages in the shared mm");
+	task_account_fault(probe->mm, true);
+	schedule();
+
+	check(task_getrusage(probe->first, RUSAGE_THREAD, &t1) == 0 &&
+	      t1.ru_minflt == 2 && t1.ru_majflt == 0 &&
+	      t1.ru_nvcsw == 1 && t1.ru_nivcsw == 1,
+	      "rusage: RUSAGE_THREAD isolates the first thread's faults and switches");
+	check(task_getrusage(self, RUSAGE_THREAD, &t2) == 0 &&
+	      t2.ru_minflt == 3 && t2.ru_majflt == 1 &&
+	      t2.ru_nvcsw == 0 && t2.ru_nivcsw == 1,
+	      "rusage: RUSAGE_THREAD isolates the second thread's minor and major faults");
+	check(task_getrusage(probe->first, RUSAGE_SELF, &proc1) == 0 &&
+	      task_getrusage(self, RUSAGE_SELF, &proc2) == 0 &&
+	      proc1.ru_minflt == 5 && proc1.ru_majflt == 1 &&
+	      proc1.ru_nvcsw == 1 && proc1.ru_nivcsw == 2 &&
+	      proc2.ru_minflt == 5 && proc2.ru_majflt == 1,
+	      "rusage: RUSAGE_SELF aggregates faults and switches across threads sharing an mm");
+
+	self->mm = NULL;
+	arch_pgd_activate(NULL);
+	probe->release = true;
+	wake_up_all(&probe->gate);
+	arch_local_irq_restore(flags);
+}
+
+static void test_task_rusage(void)
+{
+	struct minux_rusage ru = { 0 };
+	struct rusage_thread_probe probe = { .base = arch_user_base() };
+	struct task_struct *second;
+	u64 free_before = buddy_free_pages();
+	size_t slab_before = slab_allocated_objects();
+
+	check(task_getrusage(NULL, RUSAGE_SELF, &ru) == -EINVAL &&
+	      task_getrusage(task_current(), RUSAGE_SELF, NULL) == -EINVAL &&
+	      task_getrusage(task_current(), -2, &ru) == -EINVAL &&
+	      task_getrusage(task_current(), 2, &ru) == -EINVAL,
+	      "rusage: reject NULL pointers and unsupported who selectors");
+
+	probe.mm = mm_alloc();
+	check(probe.mm &&
+	      mm_add_vma(probe.mm, probe.base, probe.base + 5 * PAGE_SIZE,
+			 VM_READ | VM_WRITE | VM_ANON),
+	      "rusage: prepare a shared anonymous address space for two threads");
+	if (!probe.mm)
+		return;
+
+	init_wait_queue(&probe.gate);
+	probe.first = task_create(rusage_first_thread, &probe);
+	second = task_create(rusage_second_thread, &probe);
+	check(probe.first && second, "rusage: create two threads sharing an mm");
+	if (probe.first && second) {
+		task_idle_once();
+		check(probe.release, "rusage: both threads complete fault and switch accounting");
+	} else {
+		task_destroy(probe.first);
+		task_destroy(second);
+	}
+	mm_destroy(probe.mm);
+	check(buddy_free_pages() == free_before && slab_allocated_objects() == slab_before,
+	      "rusage: reclaim shared mm, page tables, data pages and thread stacks");
+}
+
 void test_sched(void)
 {
 	struct task_struct *boot = task_current();
@@ -378,4 +490,5 @@ void test_sched(void)
 	test_idle_dispatch();
 	test_wait_queue();
 	test_wait_interruptible();
+	test_task_rusage();
 }

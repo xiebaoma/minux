@@ -48,6 +48,7 @@ long sys_rt_sigprocmask(int how, uintptr_t set, uintptr_t oldset, size_t sigsets
 long sys_rt_sigpending(uintptr_t set, size_t sigsetsize);
 long sys_setpgid(int pid, int pgid);
 long sys_getpgid(int pid);
+long sys_getrusage(int who, uintptr_t ru);
 long sys_getpid(void);
 long sys_reboot(int magic1, int magic2, unsigned int cmd, uintptr_t arg);
 void sys_exit(int code) __noreturn;

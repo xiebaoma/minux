@@ -173,6 +173,7 @@ static void run_runtime_tests(void)
 	run_suite("user fault", test_user_fault);
 	run_suite("time", test_time);
 	run_suite("user time", test_user_time);
+	run_suite("user rusage", test_user_rusage);
 	run_suite("poll", test_poll);
 	run_suite("user poll", test_user_poll);
 	run_suite("procfs", test_user_proc);

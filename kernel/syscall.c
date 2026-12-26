@@ -4,6 +4,7 @@
 #include <minux/mman.h>
 #include <minux/printk.h>
 #include <minux/reboot.h>
+#include <minux/resource.h>
 #include <minux/signal.h>
 #include <minux/syscall.h>
 #include <minux/task.h>
@@ -64,6 +65,16 @@ long sys_getpgid(int pid)
 	return task_getpgid(pid);
 }
 
+long sys_getrusage(int who, uintptr_t ru)
+{
+	struct minux_rusage usage;
+	int err = task_getrusage(task_current(), who, &usage);
+
+	if (err)
+		return err;
+	return copy_to_user_exact(ru, &usage, sizeof(usage));
+}
+
 void sys_exit(int code)
 {
 	pr_debug("user task %d: exit %d\n", task_current()->pid, code & 0xff);
@@ -79,15 +90,20 @@ long sys_clone(unsigned long flags, uintptr_t stack, const struct pt_regs *regs)
 
 long sys_wait4(int pid, uintptr_t status_addr, int options, uintptr_t rusage_addr)
 {
+	struct minux_rusage ru;
 	int status, child_pid;
 
-	if ((options & ~WNOHANG) || rusage_addr)
+	if (options & ~WNOHANG)
 		return -EINVAL;
 
-	child_pid = task_wait_child(pid, options & WNOHANG, &status);
-	if (child_pid > 0 && status_addr &&
-	    copy_to_user(status_addr, &status, sizeof(status)))
-		return -EFAULT;
+	child_pid = task_wait_child(pid, options & WNOHANG, &status,
+				    rusage_addr ? &ru : NULL);
+	if (child_pid > 0) {
+		if (status_addr && copy_to_user(status_addr, &status, sizeof(status)))
+			return -EFAULT;
+		if (rusage_addr && copy_to_user_exact(rusage_addr, &ru, sizeof(ru)))
+			return -EFAULT;
+	}
 	return child_pid;
 }
 

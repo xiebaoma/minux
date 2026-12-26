@@ -1,24 +1,18 @@
 /* 子进程只读继承的匿名页。整轮计时和分遍计时分别使用独立的子进程。 */
 #include "fork_common.h"
-#ifdef __APPLE__
 #include <sys/resource.h>
-#endif
 
 enum { EMPTY, READ_ONCE, PROFILE, CASES };
 
 struct scan {
 	long long ns;
-#ifdef __APPLE__
 	long long faults;
-#endif
 };
 
 struct samples {
 	long long total[2][BATCHES];
 	long long scan[2][BATCHES];
-#ifdef __APPLE__
 	long long faults[2][BATCHES];
-#endif
 };
 
 static size_t scan_pages(const volatile unsigned char *mem, size_t bytes, size_t stride)
@@ -33,20 +27,16 @@ static void profile(int fd, const volatile unsigned char *mem, size_t bytes, siz
 {
 	struct scan passes[2];
 	for (int i = 0; i < 2; i++) {
-#ifdef __APPLE__
 		struct rusage before, after;
 		if (getrusage(RUSAGE_SELF, &before) < 0)
 			_exit(2);
-#endif
 		long long start = now_ns();
 		size_t sum = scan_pages(mem, bytes, stride);
 		passes[i].ns = now_ns() - start;
-#ifdef __APPLE__
 		if (getrusage(RUSAGE_SELF, &after) < 0)
 			_exit(2);
 		passes[i].faults = (after.ru_minflt - before.ru_minflt) +
 				   (after.ru_majflt - before.ru_majflt);
-#endif
 		if (sum != bytes / stride)
 			_exit(1);
 	}
@@ -93,9 +83,7 @@ static void run_case(struct samples *samples, int mode, int batch, int fds[2],
 	}
 	for (int i = 0; i < 2; i++) {
 		samples->scan[i][batch] = passes[i].ns;
-#ifdef __APPLE__
 		samples->faults[i][batch] = passes[i].faults;
-#endif
 	}
 }
 
@@ -131,9 +119,7 @@ static void measure(size_t mib, size_t page_size)
 	print_micros(median(samples.total[READ_ONCE]));
 	print_micros(median(samples.scan[0]));
 	print_micros(median(samples.scan[1]));
-#ifdef __APPLE__
 	printf(" %9lld %9lld", median(samples.faults[0]), median(samples.faults[1]));
-#endif
 	putchar('\n');
 	fflush(stdout);
 }
@@ -146,11 +132,7 @@ int main(int argc, char **argv)
 	}
 	long page_size = system_page_size();
 	printf("Page size: %ld bytes. Median of %d children per case.\n", page_size, BATCHES);
-	printf("  MiB    pages      empty_us       read_us      first_us     second_us");
-#ifdef __APPLE__
-	printf("   faults1   faults2");
-#endif
-	putchar('\n');
+	printf("  MiB    pages      empty_us       read_us      first_us     second_us   faults1   faults2\n");
 	for (size_t mib = 1; mib <= (argc == 2 ? 1024 : 16); mib *= 4)
 		measure(mib, page_size);
 	return 0;

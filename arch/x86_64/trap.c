@@ -210,7 +210,7 @@ void x86_trap_handler(const struct pt_regs *regs)
     uint64_t vector = regs->vector, cr2 = 0;
 
     if (vector == X86_VECTOR_LAPIC_TIMER) {
-        x86_timer_interrupt();
+        x86_timer_interrupt((regs->cs & CS_RPL_MASK) == CS_RPL_MASK);
         goto out;
     }
     if (vector == X86_VECTOR_COM1) {

@@ -5,6 +5,7 @@
 #include <minux/paging.h>
 #include <minux/slab.h>
 #include <minux/string.h>
+#include <minux/task.h>
 
 struct mm_struct *mm_alloc(void)
 {
@@ -337,8 +338,12 @@ static struct page *resolve_user_page(struct mm_struct *mm, uintptr_t addr,
 		return NULL;
 	page = arch_pgd_user_page(mm->pgd, addr, &mapped_access);
 	if (page && (access & VM_WRITE) && (mapped_access & PGD_COW) &&
-	    ((mapped_access | VM_WRITE) & access) == access)
-		return resolve_cow(mm, addr, page);
+	    ((mapped_access | VM_WRITE) & access) == access) {
+		page = resolve_cow(mm, addr, page);
+		if (page)
+			task_account_fault(mm, false);
+		return page;
+	}
 	if (page) {
 		/*
 		 * For a hardware fault, reaching an already-mapped non-COW page
@@ -349,7 +354,10 @@ static struct page *resolve_user_page(struct mm_struct *mm, uintptr_t addr,
 	}
 	if (!(vma->vm_flags & VM_ANON))
 		return NULL;
-	return populate_vma_page(vma, addr & ~(PAGE_SIZE - 1));
+	page = populate_vma_page(vma, addr & ~(PAGE_SIZE - 1));
+	if (page)
+		task_account_fault(mm, false);
+	return page;
 }
 
 bool mm_handle_user_fault(struct mm_struct *mm, uintptr_t addr, unsigned int access)

@@ -159,7 +159,7 @@ ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) disk/bin/child
 ROOT_DIRS := bin tmp dev disk disk/bin proc
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
-ROOT_FILES += test/cksum test/libc test/tools test/time test/poll test/proc test/ps-race test/udp test/icmp
+ROOT_FILES += test/cksum test/libc test/tools test/time test/rusage test/poll test/proc test/ps-race test/udp test/icmp
 ROOT_FILES += test/udp-network
 ROOT_DIRS += test
 endif
@@ -182,6 +182,7 @@ USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
                        $(BUILD)/tests/user/dirs.o $(BUILD)/tests/user/signals.o \
                        $(BUILD)/tests/user/cksum.o $(BUILD)/tests/user/libc.o \
                        $(BUILD)/tests/user/tools.o $(BUILD)/tests/user/time.o \
+                       $(BUILD)/tests/user/rusage.o \
                        $(BUILD)/tests/user/poll.o $(BUILD)/tests/user/proc.o \
                        $(BUILD)/tests/user/ps_race.o $(BUILD)/tests/user/udp.o $(BUILD)/tests/user/icmp.o \
                        $(BUILD)/tests/user/udp-network.o
@@ -209,7 +210,7 @@ $(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDS
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a
 
 $(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals \
-$(ROOTDIR)/test/libc $(ROOTDIR)/test/tools $(ROOTDIR)/test/time $(ROOTDIR)/test/poll \
+$(ROOTDIR)/test/libc $(ROOTDIR)/test/tools $(ROOTDIR)/test/time $(ROOTDIR)/test/rusage $(ROOTDIR)/test/poll \
 $(ROOTDIR)/test/proc $(ROOTDIR)/test/udp $(ROOTDIR)/test/icmp $(ROOTDIR)/test/udp-network: \
 $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
