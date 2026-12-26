@@ -1,29 +1,5 @@
 /* 用户态 fork、写时复制和进程回收测试，运行方法见 benchmarks/README.md。 */
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
-
-enum { BATCHES = 11, ROUNDS = 10 };
-
-static void fail(const char *operation)
-{
-	perror(operation);
-	exit(EXIT_FAILURE);
-}
-
-static long long now_ns(void)
-{
-	struct timespec ts;
-
-	if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
-		fail("clock_gettime");
-	return ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
+#include "fork_common.h"
 
 static void run_child(volatile unsigned char *mem, size_t page_size, size_t writes)
 {
@@ -36,33 +12,7 @@ static void run_child(volatile unsigned char *mem, size_t page_size, size_t writ
 		_exit(0);
 	}
 
-	int status;
-	while (waitpid(pid, &status, 0) < 0) {
-		if (errno != EINTR)
-			fail("waitpid");
-	}
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-		fprintf(stderr, "Child failed (wait status %#x)\n", status);
-		exit(EXIT_FAILURE);
-	}
-}
-
-static int compare_time(const void *a, const void *b)
-{
-	long long x = *(const long long *)a;
-	long long y = *(const long long *)b;
-	return (x > y) - (x < y);
-}
-
-/* Minux 的用户态 printf 支持整数格式。保留三位小数，包括负的测量差值。 */
-static void print_micros(long long ns)
-{
-	unsigned long long magnitude = ns < 0 ? -ns : ns;
-	char buf[32];
-
-	snprintf(buf, sizeof(buf), "%s%llu.%03llu", ns < 0 ? "-" : "",
-		 magnitude / 1000, magnitude % 1000);
-	printf(" %13s", buf);
+	wait_child(pid);
 }
 
 static void measure(size_t mib, size_t page_size, int fixed)
@@ -131,14 +81,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Usage: %s [--large | --fixed]\n", argv[0]);
 		return EXIT_FAILURE;
 	}
-#ifdef _SC_PAGESIZE
-	long page_size = sysconf(_SC_PAGESIZE);
-	if (page_size <= 0)
-		fail("sysconf");
-#else
-	/* Minux 的 RV64 与 x86-64 用户页均为 4 KiB。 */
-	long page_size = 4096;
-#endif
+	long page_size = system_page_size();
 	printf("Page size: %ld bytes. Median of %d batches, %d fork/wait cycles each.\n",
 	       page_size, BATCHES, ROUNDS);
 	puts("  MiB   pages  COW_KiB  written     median_us extra_us/page");
