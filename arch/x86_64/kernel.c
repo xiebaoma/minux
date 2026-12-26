@@ -8,6 +8,7 @@
 #include <minux/pci.h>
 #include <minux/printk.h>
 #include <minux/reboot.h>
+#include <minux/uart16550.h>
 #include "acpi.h"
 #include "boot.h"
 #include "paging.h"
@@ -53,6 +54,7 @@ void machine_power_off(void)
     __asm__ volatile("cli");
     igc_net_shutdown();
     igc_shutdown();
+    uart16550_flush();
     x86_acpi_power_off(&acpi_platform);
     machine_halt();
 }
@@ -62,6 +64,7 @@ void machine_restart(void)
     __asm__ volatile("cli");
     igc_net_shutdown();
     igc_shutdown();
+    uart16550_flush();
     x86_acpi_restart(&acpi_platform);
     machine_halt();
 }

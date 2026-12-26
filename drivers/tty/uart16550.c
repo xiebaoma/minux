@@ -25,6 +25,14 @@ void uart16550_putc(u8 byte)
 	uart_write_reg(UART_DATA, byte);
 }
 
+void uart16550_flush(void)
+{
+	for (unsigned int i = 0; i < 1000000U; i++) {
+		if (uart_read_reg(UART_LSR) & UART_LSR_TEMT)
+			return;
+	}
+}
+
 void uart16550_enable_irqs(void)
 {
 	/* PC 上 OUT2 门控中断输出。初始只开 RX，首个写者打开 THRE。 */
