@@ -34,7 +34,8 @@ _Static_assert(sizeof(struct timeval) == sizeof(struct minux_timeval), "timeval 
 _Static_assert(offsetof(struct timeval, tv_usec) == offsetof(struct minux_timeval, tv_usec),
 	       "timeval tv_usec offset");
 _Static_assert(sizeof(struct rusage) == sizeof(struct minux_rusage) &&
-	       sizeof(struct rusage) == 144, "rusage ABI size");
+	       offsetof(struct rusage, ru_mm_dup) == LINUX_RUSAGE_SIZE &&
+	       sizeof(struct rusage) == 240, "rusage ABI size");
 _Static_assert(offsetof(struct rusage, ru_minflt) == offsetof(struct minux_rusage, ru_minflt) &&
 	       offsetof(struct rusage, ru_majflt) == offsetof(struct minux_rusage, ru_majflt) &&
 	       offsetof(struct rusage, ru_nvcsw) == offsetof(struct minux_rusage, ru_nvcsw) &&
@@ -401,11 +402,17 @@ int execve(const char *path, char *const argv[], char *const envp[])
 
 int getrusage(int who, struct rusage *usage)
 {
-	return __syscall_ret(__syscall2(__NR_getrusage, who, (long)usage));
+	if (who != RUSAGE_SELF && who != RUSAGE_THREAD && who != RUSAGE_CHILDREN) {
+		errno = EINVAL;
+		return -1;
+	}
+	return __syscall_ret(__syscall2(__NR_getrusage, MINUX_RUSAGE_BASE + who, (long)usage));
 }
 
 pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage)
 {
+	if (rusage)
+		options |= MINUX_WAIT_RUSAGE;
 	return __syscall_ret(__syscall4(__NR_wait4, pid, (long)status, options, (long)rusage));
 }
 

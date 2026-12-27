@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -193,6 +194,13 @@ static int run_shell_abi_probe(void)
         errno != EINVAL)
         return 9;
 
+    /* Linux LP64 调用者只为 rusage 预留 144 字节，后面的区域必须保持原值。 */
+    unsigned char legacy[sizeof(struct rusage)];
+    memset(legacy, 0xa5, sizeof(legacy));
+    if (__syscall2(__NR_getrusage, RUSAGE_SELF, (long)legacy) != 0 ||
+        legacy[LINUX_RUSAGE_SIZE - 1] != 0 || legacy[LINUX_RUSAGE_SIZE] != 0xa5)
+        return 11;
+
     /* Place shared pages on both sides of the first PML4 boundary. */
     const size_t length = 3 * PAGE_BYTES;
     char *hint = (void *)(uintptr_t)(PML4_SPAN - PAGE_BYTES);
@@ -222,7 +230,8 @@ static int run_shell_abi_probe(void)
     /* Resolve COW in the parent's later slot before waking the child. */
     *parent_page = 'D';
     if (close(fds[0]) || write(fds[1], "Bb", 2) != 2 || close(fds[1]) ||
-        waitpid((pid_t)child, &status, 0) != child || !WIFEXITED(status) ||
+        __syscall4(__NR_wait4, child, (long)&status, 0, (long)legacy) != child ||
+        legacy[LINUX_RUSAGE_SIZE] != 0xa5 || !WIFEXITED(status) ||
         WEXITSTATUS(status) != 37 || cross[0] != 'A' || cross[1] != 'a' ||
         *parent_page != 'D' || munmap(shared, length))
         return 8;

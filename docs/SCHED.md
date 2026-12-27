@@ -52,7 +52,21 @@ x86-64 在同一个关中断区间切换 `CR3` 和 `TSS.RSP0`。`iretq` 使用�
 
 `wait4` 复用可中断等待队列，关中断检查是否有匹配的已退出子进程，并在需要时阻塞。当前支持指定正整数 PID、`-1` 等待任意子进程、`0` 等待与调用者同进程组的子进程，以及小于 `-1` 等待进程组号为 `-pid` 的子进程；选项支持阻塞等待和 `WNOHANG`。回收时将子进程及其已回收后代的资源统计并入父进程，并在传入非空 `rusage` 时写回该子进程合计用量。无就绪僵尸时若收到未屏蔽且未忽略的信号则返回 `-EINTR`。写回状态或 `rusage` 失败时返回 `-EFAULT`。
 
-`getrusage(who, &usage)`（RV64 165 / x86-64 98）按 Linux LP64 `struct rusage` 返回资源使用统计，支持 `RUSAGE_SELF`（当前进程内共享地址空间的所有线程汇总）、`RUSAGE_THREAD`（调用线程自身）和 `RUSAGE_CHILDREN`（所有已终止且经 `wait4` 回收的子进程及其已回收后代）。匿名页按需分配与 COW 写保护修复（含硬件缺页与内核 `uaccess` 路径）计入 `ru_minflt`，周期时钟中断按被打断特权级累计 `ru_utime` / `ru_stime`，任务切换按阻塞或抢占分别计入 `ru_nvcsw` / `ru_nivcsw`。`fork` 新任务的统计从零开始，`execve` 保留当前任务的累计统计。
+`getrusage(who, &usage)`（RV64 165 / x86-64 98）按 Linux LP64 `struct rusage` 的标准字段返回资源使用统计，支持 `RUSAGE_SELF`（当前进程内共享地址空间的所有线程汇总）、`RUSAGE_THREAD`（调用线程自身）和 `RUSAGE_CHILDREN`（所有已终止且经 `wait4` 回收的子进程及其已回收后代）。匿名页按需分配与 COW 写保护修复（含硬件缺页与内核 `uaccess` 路径）计入 `ru_minflt`，周期时钟中断按被打断特权级累计 `ru_utime` / `ru_stime`，任务切换按阻塞或抢占分别计入 `ru_nvcsw` / `ru_nivcsw`。`fork` 新任务的统计从零开始，`execve` 保留当前任务的累计统计。
+
+### Minux 地址空间统计
+
+`<sys/resource.h>` 在 Linux LP64 的 144 字节前缀后追加 `ru_mm_dup` 和 `ru_mm_destroy`，共 240 字节。现有系统调用沿用原编号。直接使用标准 `who` 或标准 `wait4` 选项时，内核只写 144 字节。Minux libc 在校验 `who` 后用 `MINUX_RUSAGE_BASE + who` 请求完整结果，`wait4` 在传入用量缓冲区时加上 `MINUX_WAIT_RUSAGE`。原有调用方式和标准字段偏移保持兼容。
+
+复制阶段从父进程调用 `mm_dup()` 开始，归入新子进程。销毁阶段计量退出回收时的 `mm_destroy()`，在子进程成为僵尸之前完成。`execve()` 保留创建阶段统计，销毁阶段只计退出时持有的地址空间。`RUSAGE_SELF` 和 `RUSAGE_THREAD` 返回自身已有的统计。`RUSAGE_CHILDREN` 在成功回收后累加子进程及其已回收后代的数据。`wait4()` 的第四个参数可直接取得本次回收的合计值，适用于同时等待多个子进程的场景。
+
+```c
+struct rusage usage;
+if (getrusage(RUSAGE_CHILDREN, &usage) == 0)
+    printf("已回收子进程的地址空间复制累计耗时 %lu ns\n", usage.ru_mm_dup.elapsed_ns);
+```
+
+两阶段使用单调时钟记录纳秒。x86-64 另计叶项访问、页表页、数据页增减引用及写保护前可写叶项。见 [resource.h](../include/uapi/minux/resource.h) 和 [fork 测量方法](../benchmarks/README.md)。
 
 ## v1.4 进程组与信号
 

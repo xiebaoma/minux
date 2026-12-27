@@ -4,6 +4,7 @@
 #include <minux/irq.h>
 #include <minux/limits.h>
 #include <minux/mm.h>
+#include <minux/mm_profile.h>
 #include <minux/page.h>
 #include <minux/procfs.h>
 #include <minux/resource.h>
@@ -18,10 +19,25 @@
 #include <minux/wait.h>
 #include "task_internal.h"
 
+struct minux_mm_usage *active_mm_usage;
+
+static u64 profile_begin(struct minux_mm_usage *phase)
+{
+	active_mm_usage = phase;
+	return monotonic_time_ns();
+}
+
+static void profile_end(u64 start)
+{
+	active_mm_usage->elapsed_ns = monotonic_time_ns() - start;
+	active_mm_usage = NULL;
+}
+
 _Static_assert(sizeof(struct minux_timeval) == 16 &&
 	       offsetof(struct minux_timeval, tv_usec) == 8,
 	       "minux_timeval ABI layout");
-_Static_assert(sizeof(struct minux_rusage) == 144 &&
+_Static_assert(offsetof(struct minux_rusage, ru_mm_dup) == LINUX_RUSAGE_SIZE &&
+	       sizeof(struct minux_rusage) == 240 &&
 	       offsetof(struct minux_rusage, ru_minflt) == 64 &&
 	       offsetof(struct minux_rusage, ru_majflt) == 72 &&
 	       offsetof(struct minux_rusage, ru_nvcsw) == 128 &&
@@ -88,7 +104,12 @@ static void task_release_resources(struct task_struct *task)
 {
 	tty_task_exit(task);
 	task_release_files(task);
-	mm_destroy(task->mm);
+	if (task->mm) {
+		u64 start = profile_begin(&task->usage.mm_destroy);
+
+		mm_destroy(task->mm);
+		profile_end(start);
+	}
 	BUG_ON(!free_pages(task->stack_page, TASK_STACK_ORDER));
 	task->mm = NULL;
 	task->stack_page = NULL;
@@ -302,7 +323,9 @@ int task_fork(const struct pt_regs *regs)
 	child = task_alloc();
 	if (!child)
 		goto out;
+	u64 start = profile_begin(&child->usage.mm_dup);
 	child->mm = mm_dup(current->mm);
+	profile_end(start);
 	if (!child->mm) {
 		task_release_resources(child);
 		kfree(child);
@@ -525,6 +548,16 @@ static bool child_wait_ready(void *arg)
 	return !wait->matched || wait->nohang;
 }
 
+static void mm_usage_add(struct minux_mm_usage *dst, const struct minux_mm_usage *src)
+{
+	dst->elapsed_ns += src->elapsed_ns;
+	dst->leaf_slots += src->leaf_slots;
+	dst->present_visits += src->present_visits;
+	dst->tables += src->tables;
+	dst->refs += src->refs;
+	dst->writable += src->writable;
+}
+
 static void task_usage_add(struct task_usage *dst, const struct task_usage *src)
 {
 	dst->utime_ns += src->utime_ns;
@@ -533,6 +566,8 @@ static void task_usage_add(struct task_usage *dst, const struct task_usage *src)
 	dst->maj_flt += src->maj_flt;
 	dst->nvcsw += src->nvcsw;
 	dst->nivcsw += src->nivcsw;
+	mm_usage_add(&dst->mm_dup, &src->mm_dup);
+	mm_usage_add(&dst->mm_destroy, &src->mm_destroy);
 }
 
 static struct minux_timeval ns_to_timeval(u64 ns)
@@ -554,6 +589,8 @@ static void fill_rusage(struct minux_rusage *ru, const struct task_usage *u)
 		.ru_majflt = (long)u->maj_flt,
 		.ru_nvcsw = (long)u->nvcsw,
 		.ru_nivcsw = (long)u->nivcsw,
+		.ru_mm_dup = u->mm_dup,
+		.ru_mm_destroy = u->mm_destroy,
 	};
 }
 
