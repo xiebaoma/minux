@@ -41,6 +41,7 @@ make -f benchmarks/Makefile ARCH=riscv run
 | --- | --- | --- |
 | 无参数 | 0、1、4、16 MiB | 0、25%、100%。0 MiB 只测直接退出 |
 | `--fixed` | 16、64、256、1024 MiB | 0 页、前 1024 页 |
+| `--fresh` | 16、64、256、1024 MiB | 同 `--fixed`，每批重新映射并预写，分开测首次和重复 fork |
 | `--large` | 基础组加 64、256、1024 MiB | 沿用基础组的比例，另测前 16 MiB 覆盖的页，跳过重复项 |
 
 大内存组需要足够的物理内存。`--large` 写遍 1 GiB 时，父子进程的数据页合计可达 2 GiB，另需内核和页表空间。
@@ -52,3 +53,31 @@ make -f benchmarks/Makefile ARCH=riscv run
 - `median_us` 是 11 个批次各自平均每轮耗时的中位数，单位为微秒。
 - `written` 是子进程写过的页数。`COW_KiB` 是这些页覆盖的容量。固定写 1024 页在 Minux 上覆盖 4 MiB，在使用 16 KiB 页的 Mac 上覆盖 16 MiB。
 - `extra_us/page` 是同一内存规模下，写入组与直接退出组的耗时中位数之差除以写入页数。它包含写入、缺页处理和退出回收等环节的增量。
+
+### v5.1 单核 x86-64 基线
+
+在根目录构建并启动一次 4 GiB 的 x86-64 镜像，保存串口输出。
+
+```sh
+mkdir -p build/benchmarks
+make -s -f benchmarks/Makefile ARCH=x86_64 X86_QEMU_MEMORY=4G run | tee build/benchmarks/run.log
+```
+
+在 `minux$` 下依次执行以下命令。每次等提示符返回再输入下一条。
+
+```sh
+fork_cow_bench --fixed
+fork_cow_bench --fresh
+fork_cow_bench --profile
+poweroff
+```
+
+关机后在宿主机转换日志。脚本也支持分开采集的两份日志，先传整轮计时日志，再传阶段统计日志。
+
+```sh
+python3 benchmarks/fork_baseline.py build/benchmarks/run.log > build/benchmarks/baseline.csv
+```
+
+`--fixed` 在同一映射上重复 fork。`batch_ns` 按执行顺序列出 11 批正式样本的总纳秒数。`--fresh` 每批重新映射并预写，单独测首轮和后续十轮。父进程在计时外逐页校验。`fresh` 标明 MiB、写入页数和批号（0 为预热），`elapsed_ns` 给出两段的总纳秒数。
+
+`--profile` 复用 `--fresh` 场景，父进程在每次 `waitpid()` 回收前后调用 `getrusage(RUSAGE_CHILDREN, ...)`，取 `ru_mm_dup`、`ru_mm_destroy` 的差值。每次只回收一个子进程。每行 `fork_mm` 由父进程输出，依次给出阶段、PID、纳秒数、扫描的末级槽位、有效叶项访问、页表页、数据页引用操作和原先可写的叶项数。该组额外执行查询和打印，脚本只提取阶段统计，整轮时间来自前两组。详见[接口说明](../docs/SCHED.md#minux-地址空间统计)和[基线数据](../docs/BASELINE-v5.1.md)。

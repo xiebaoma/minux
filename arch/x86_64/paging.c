@@ -2,6 +2,7 @@
 #include <minux/bug.h>
 #include <minux/memblock.h>
 #include <minux/mm.h>
+#include <minux/mm_profile.h>
 #include <minux/page.h>
 #include <minux/paging.h>
 #include <minux/string.h>
@@ -338,6 +339,7 @@ struct arch_pgd *arch_pgd_alloc(void)
     if (!page)
         return NULL;
     struct arch_pgd *pgd = memset(page_address(page), 0, PAGE_SIZE);
+    MM_PROFILE_ADD(tables, 1);
     const struct x86_page_table *root = arch_phys_to_virt(kernel_paging.root_pa);
 
     /* Share only the supervisor mappings in the high half. */
@@ -499,6 +501,8 @@ static uint64_t write_protect(uint64_t entry)
  */
 static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
 {
+    if (shift == PAGE_SHIFT)
+        MM_PROFILE_ADD(leaf_slots, 1);
     if (!(entry & PTE_PRESENT))
         return true;
     BUG_ON(!(entry & PTE_USER));
@@ -507,6 +511,8 @@ static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
     if (shift == PAGE_SHIFT) {
         if (!get_page(virt_to_page(mapped)))
             return false;
+        MM_PROFILE_ADD(present_visits, 1);
+        MM_PROFILE_ADD(refs, 1);
         *dst = write_protect(entry);
         return true;
     }
@@ -516,6 +522,7 @@ static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
     if (!page)
         return false;
     struct x86_page_table *child = memset(page_address(page), 0, PAGE_SIZE);
+    MM_PROFILE_ADD(tables, 1);
     const struct x86_page_table *source = mapped;
 
     /* Attach the child table before copying so a failed fork can free it. */
@@ -531,9 +538,13 @@ static void protect_user_entry(uint64_t *slot, unsigned int shift)
 {
     uint64_t entry = *slot;
 
+    if (shift == PAGE_SHIFT)
+        MM_PROFILE_ADD(leaf_slots, 1);
     if (!(entry & PTE_PRESENT))
         return;
     if (shift == PAGE_SHIFT) {
+        MM_PROFILE_ADD(present_visits, 1);
+        MM_PROFILE_ADD(writable, !!(entry & PTE_WRITABLE));
         *slot = write_protect(entry);
         return;
     }
@@ -598,6 +609,8 @@ static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift
         uint64_t *entry = &table->entries[table_index(va, shift)];
         uint64_t pte = *entry;
 
+        if (shift == PAGE_SHIFT)
+            MM_PROFILE_ADD(leaf_slots, 1);
         next = (va & ~(span - 1)) + span;
         if (next > end)
             next = end;
@@ -612,9 +625,17 @@ static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift
             unmap_runtime_range(sub, shift - PT_INDEX_BITS, va, next, active, user);
             if (!table_empty(sub))
                 continue;
+            /* Full teardown scans every slot again to verify the PT is empty. */
+            if (shift == PAGE_SHIFT + PT_INDEX_BITS)
+                MM_PROFILE_ADD(leaf_slots, PT_ENTRIES);
+            MM_PROFILE_ADD(tables, 1);
         } else {
             /* The range owns the whole leaf. Only I/O mappings can use large pages. */
             BUG_ON(va % span || next - va != span || (user && shift != PAGE_SHIFT));
+            if (user) {
+                MM_PROFILE_ADD(present_visits, 1);
+                MM_PROFILE_ADD(refs, 1);
+            }
         }
         *entry = 0;
         /* Invalidate translations and paging-structure caches before releasing the frame. */
@@ -640,6 +661,7 @@ void arch_pgd_free(struct arch_pgd *pgd)
 {
     BUG_ON(pgd_active(pgd));
     unmap_runtime_range(&pgd->root, X86_PML4_SHIFT, X86_USER_BASE, X86_USER_LIMIT, false, true);
+    MM_PROFILE_ADD(tables, 1);
     put_page(virt_to_page(pgd));
 }
 

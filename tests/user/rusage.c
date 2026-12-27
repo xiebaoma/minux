@@ -258,6 +258,37 @@ static void touch_anon_pages(size_t count)
 	REQUIRE(munmap(mem, count * PAGE_BYTES) == 0);
 }
 
+static void test_mm_usage(void)
+{
+	struct rusage before, pending, after, one;
+	int status;
+
+	REQUIRE(getrusage(RUSAGE_CHILDREN, &before) == 0);
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		struct rusage self;
+
+		REQUIRE(getrusage(RUSAGE_SELF, &self) == 0);
+		REQUIRE(self.ru_mm_dup.elapsed_ns > 0 && self.ru_mm_destroy.elapsed_ns == 0);
+		struct rusage thread;
+		REQUIRE(getrusage(RUSAGE_THREAD, &thread) == 0);
+		REQUIRE(thread.ru_mm_dup.elapsed_ns == self.ru_mm_dup.elapsed_ns);
+		_exit(17);
+	}
+	REQUIRE(getrusage(RUSAGE_CHILDREN, &pending) == 0);
+	REQUIRE(!memcmp(&before.ru_mm_dup, &pending.ru_mm_dup, sizeof(before.ru_mm_dup)));
+	REQUIRE(!memcmp(&before.ru_mm_destroy, &pending.ru_mm_destroy, sizeof(before.ru_mm_destroy)));
+	REQUIRE(wait4(pid, &status, 0, &one) == pid && WEXITSTATUS(status) == 17);
+	REQUIRE(getrusage(RUSAGE_CHILDREN, &after) == 0);
+	REQUIRE(one.ru_mm_dup.elapsed_ns > 0 && one.ru_mm_destroy.elapsed_ns > 0);
+	REQUIRE(after.ru_mm_dup.elapsed_ns - before.ru_mm_dup.elapsed_ns == one.ru_mm_dup.elapsed_ns);
+	REQUIRE(after.ru_mm_destroy.elapsed_ns - before.ru_mm_destroy.elapsed_ns ==
+		one.ru_mm_destroy.elapsed_ns);
+	REQUIRE(after.ru_mm_dup.refs - before.ru_mm_dup.refs == one.ru_mm_dup.refs);
+	REQUIRE(after.ru_mm_destroy.refs - before.ru_mm_destroy.refs == one.ru_mm_destroy.refs);
+}
+
 static void test_grandchild_and_execve(void)
 {
 	const char *self_path = "/test/rusage";
@@ -363,5 +394,6 @@ int main(int argc, char **argv)
 	test_fork_cow_and_children();
 	test_grandchild_and_execve();
 	test_csw_and_cputime();
+	test_mm_usage();
 	return 0;
 }

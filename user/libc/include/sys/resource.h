@@ -21,6 +21,8 @@ struct rusage {
 	long ru_nsignals;
 	long ru_nvcsw;
 	long ru_nivcsw;
+	struct minux_mm_usage ru_mm_dup;
+	struct minux_mm_usage ru_mm_destroy;
 };
 
 int getrusage(int who, struct rusage *usage);

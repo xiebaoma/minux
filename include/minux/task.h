@@ -7,12 +7,12 @@
 #include <minux/list.h>
 #include <minux/types.h>
 #include <minux/wait.h>
+#include <minux/resource.h>
 
 #define TASK_STACK_ORDER 2
 #define TASK_COMM_LEN 16
 
 struct arch_thread_context;
-struct minux_rusage;
 struct mm_struct;
 struct pt_regs;
 struct page;
@@ -21,6 +21,7 @@ struct task_usage {
 	u64 utime_ns, stime_ns;
 	unsigned long min_flt, maj_flt;
 	unsigned long nvcsw, nivcsw;
+	struct minux_mm_usage mm_dup, mm_destroy;
 };
 
 enum task_state {

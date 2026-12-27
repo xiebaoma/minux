@@ -68,11 +68,17 @@ long sys_getpgid(int pid)
 long sys_getrusage(int who, uintptr_t ru)
 {
 	struct minux_rusage usage;
-	int err = task_getrusage(task_current(), who, &usage);
+	size_t size = LINUX_RUSAGE_SIZE;
 
+	if (who >= MINUX_RUSAGE_BASE + RUSAGE_CHILDREN &&
+	    who <= MINUX_RUSAGE_BASE + RUSAGE_THREAD) {
+		who -= MINUX_RUSAGE_BASE;
+		size = sizeof(usage);
+	}
+	int err = task_getrusage(task_current(), who, &usage);
 	if (err)
 		return err;
-	return copy_to_user_exact(ru, &usage, sizeof(usage));
+	return copy_to_user_exact(ru, &usage, size);
 }
 
 void sys_exit(int code)
@@ -90,20 +96,19 @@ long sys_clone(unsigned long flags, uintptr_t stack, const struct pt_regs *regs)
 
 long sys_wait4(int pid, uintptr_t status_addr, int options, uintptr_t rusage_addr)
 {
-	struct minux_rusage ru;
+	struct minux_rusage usage;
 	int status, child_pid;
+	size_t size = options & MINUX_WAIT_RUSAGE ? sizeof(usage) : LINUX_RUSAGE_SIZE;
 
-	if (options & ~WNOHANG)
+	if (options & ~(WNOHANG | MINUX_WAIT_RUSAGE))
 		return -EINVAL;
-
-	child_pid = task_wait_child(pid, options & WNOHANG, &status,
-				    rusage_addr ? &ru : NULL);
-	if (child_pid > 0) {
-		if (status_addr && copy_to_user(status_addr, &status, sizeof(status)))
-			return -EFAULT;
-		if (rusage_addr && copy_to_user_exact(rusage_addr, &ru, sizeof(ru)))
-			return -EFAULT;
-	}
+	child_pid = task_wait_child(pid, options & WNOHANG, &status, rusage_addr ? &usage : NULL);
+	if (child_pid <= 0)
+		return child_pid;
+	if (status_addr && copy_to_user(status_addr, &status, sizeof(status)))
+		return -EFAULT;
+	if (rusage_addr && copy_to_user_exact(rusage_addr, &usage, size))
+		return -EFAULT;
 	return child_pid;
 }
 
