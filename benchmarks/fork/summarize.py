@@ -1,18 +1,13 @@
-"""合并 fork_cow_bench 的整轮计时和 getrusage 阶段记录。"""
+"""从一次 QEMU 串口输出汇总 fork 创建、退出和内核阶段的单轮中位耗时。"""
 
-
-import csv
 import sys
 from pathlib import Path
+from statistics import median
 
 
-def lines(path):
-    return Path(path).read_text(errors="replace").splitlines()
-
-
-def fixed(path):
+def fixed(lines):
     batches = {}
-    for line in lines(path):
+    for line in lines:
         if line.startswith("batch_ns "):
             size, writes, *times = map(int, line.split()[1:])
             if len(times) != 11 or min(times) <= 0 or (size, writes, 1) in batches:
@@ -22,10 +17,10 @@ def fixed(path):
     return batches
 
 
-def fresh(path, profile):
+def fresh(lines, profile):
     batches = {}
     key = None
-    for line in lines(path):
+    for line in lines:
         if line.startswith("fresh "):
             if key is not None:
                 raise ValueError("incomplete batch")
@@ -58,37 +53,45 @@ def fresh(path, profile):
     return batches
 
 
-def collect(plain_log, profile_log=None):
-    fixed_times = fixed(plain_log)
-    fresh_times = fresh(plain_log, False)
-    phases = fresh(profile_log or plain_log, True)
-    keys = {(mib, writes, batch) for mib in (16, 64, 256, 1024)
+def summarize(lines):
+    fixed_times = fixed(lines)
+    fresh_times = fresh(lines, False)
+    phases = fresh(lines, True)
+    sizes = (16, 64, 256, 1024)
+    keys = {(mib, writes, batch) for mib in sizes
             for writes in (0, 1024) for batch in range(12)}
     if phases.keys() != keys or fresh_times.keys() != keys or fixed_times.keys() != {
             key for key in keys if key[2]}:
-        raise ValueError("expected 4 sizes × 2 workloads × 11 batches and fresh warmups")
+        raise ValueError("expected --fixed, --fresh and --profile in one log")
 
-    yield ["MiB", "written", "batch", "fixed_ns", "first_ns", "repeat_ns",
-           "first_dup_ns", "first_destroy_ns", "repeat_dup_ns", "repeat_destroy_ns",
-           "dup_slots", "dup_present", "allocated", "gets", "first_writable",
-           "repeat_writable", "destroy_slots", "destroy_present", "freed", "puts"]
-    for key in sorted(fixed_times):
-        samples = phases[key]
-        _, dup, create, destroy, release = samples[0]
-        # 同一批只合并计数一致的轮次。父映射首次写保护后，可写页数会变化。
-        writable = samples[1][2][-1]
-        for _, _, d, _, r in samples[1:]:
-            if d != create[:-1] + [writable] or r != release:
-                raise ValueError(f"counters changed within batch {key}")
-        if release[-1] != 0:
-            raise ValueError(f"unexpected writable count at exit {key}")
-        yield [*key, fixed_times[key], *fresh_times[key], dup, destroy,
-               sum(s[1] for s in samples[1:]), sum(s[3] for s in samples[1:]),
-               *create, writable, *release[:-1]]
+    print("MiB written fixed_ms first_ms repeat_ms first_dup_ms first_destroy_ms "
+          "repeat_dup_ms repeat_destroy_ms")
+    counters = {}
+    for mib in sizes:
+        for writes in (0, 1024):
+            batches = []
+            for batch in range(1, 12):
+                key = mib, writes, batch
+                first, repeat = fresh_times[key]
+                initial, *rest = phases[key]
+                batches.append((fixed_times[key] / 10, first, repeat / 10,
+                                initial[1], initial[3],
+                                sum(s[1] for s in rest) / 10,
+                                sum(s[3] for s in rest) / 10))
+                # 写保护前的可写叶项数可能随轮次变化，表中只比较前四项。
+                for _, _, dup, _, destroy in phases[key]:
+                    values = (*dup[:4], *destroy[:4])
+                    if counters.setdefault((mib, writes), values) != values:
+                        raise ValueError(f"page table counters changed in {key}")
+            print(mib, writes, *(f"{median(col) / 1e6:.4f}" for col in zip(*batches)))
+
+    print("MiB written dup_slots dup_present allocated gets "
+          "destroy_slots destroy_present freed puts")
+    for key, counts in counters.items():
+        print(*key, *counts)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (2, 3):
-        sys.exit("usage: fork_baseline.py run.log [profile.log]")
-    rows = list(collect(*sys.argv[1:]))
-    csv.writer(sys.stdout, lineterminator="\n").writerows(rows)
+    if len(sys.argv) != 2:
+        sys.exit("usage: summarize.py run.log")
+    summarize(Path(sys.argv[1]).read_text(errors="replace").splitlines())

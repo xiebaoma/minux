@@ -66,7 +66,7 @@ if (getrusage(RUSAGE_CHILDREN, &usage) == 0)
     printf("已回收子进程的地址空间复制累计耗时 %lu ns\n", usage.ru_mm_dup.elapsed_ns);
 ```
 
-两阶段使用单调时钟记录纳秒。x86-64 另计叶项访问、页表页、数据页增减引用及写保护前可写叶项。见 [resource.h](../include/uapi/minux/resource.h) 和 [fork 测量方法](../benchmarks/README.md)。
+两阶段使用单调时钟记录纳秒。x86-64 另计叶项访问、页表页、数据页增减引用及写保护前可写叶项。见 [resource.h](../include/uapi/minux/resource.h) 和 [fork 测量方法](../benchmarks/fork/README.md)。
 
 ## v1.4 进程组与信号
 
