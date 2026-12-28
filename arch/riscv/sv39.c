@@ -312,12 +312,13 @@ static void unmap_range(struct sv39_table *table, unsigned int level,
 		asm volatile("sfence.vma" : : : "memory");
 }
 
-void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
+bool arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
 {
 	if (start >= end)
-		return;
+		return true;
 	BUG_ON(!pgd || end > SV39_LOW_END || (start | end) % PAGE_SIZE);
 	unmap_range(&pgd->root, SV39_LEVELS - 1, start, end, true);
+	return true;
 }
 
 void arch_iounmap_pages(uintptr_t va, size_t size)
@@ -498,7 +499,7 @@ struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
 	return virt_to_page(arch_phys_to_virt(pte_phys(pte)));
 }
 
-void arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
+bool arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
 {
 	u64 *entry = (u64 *)sv39_find_leaf(&pgd->root, va, NULL);
 	u64 flags;
@@ -509,6 +510,7 @@ void arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
 	asm volatile("sfence.vma %0, zero" : : "r"(va) : "memory");
 	if (flags & SV39_EXEC)
 		asm volatile("fence.i" : : : "memory");
+	return true;
 }
 
 bool sv39_enable(u64 root_pa)

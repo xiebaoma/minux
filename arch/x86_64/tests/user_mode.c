@@ -249,16 +249,16 @@ static void test_fatal_fault(struct user_probe *survivor, struct exit_record *re
     check_busy_probe(survivor, request);
 }
 
-static void test_shared_pt_faults(struct exit_record *record)
+static void test_shared_pt_faults(void)
 {
     /* Keep the probe image and its writable mailbox outside the shared PTs. */
     const uintptr_t base = X86_LARGE_PAGE_SIZE, end = 3 * X86_LARGE_PAGE_SIZE;
     const size_t pages = (end - base) / PAGE_SIZE;
-    struct mm_struct *parent = mm_alloc(), *child = mm_alloc();
+    struct mm_struct *parent = mm_alloc();
     const unsigned int rw = VM_READ | VM_WRITE;
 
-    check(parent && child && mm_add_vma(parent, base, end, rw) && mm_add_vma(child, base, end, rw),
-          "reserve the shared test range in both address spaces");
+    check(parent && mm_add_vma(parent, base, end, rw),
+          "reserve the shared test range in the parent");
     for (size_t i = 0; i < pages; i++) {
         struct page *page = mm_populate_page(parent, base + i * PAGE_SIZE);
 
@@ -266,7 +266,8 @@ static void test_shared_pt_faults(struct exit_record *record)
             panic("shared PT: failed to populate page %lu", i);
         *(u64 *)page_address(page) = i + 1;
     }
-    check(x86_pgd_fork_shared(child->pgd, parent->pgd), "share the populated PTs");
+    struct mm_struct *child = mm_dup(parent);
+    check(child != NULL, "fork the populated range");
     struct user_probe probe = start_probe_in(child, x86_user_shared_probe, pages, base, 0);
     struct minux_rusage ru = {0};
 
@@ -276,20 +277,19 @@ static void test_shared_pt_faults(struct exit_record *record)
           ru.ru_minflt == 0 && ru.ru_majflt == 0,
           "first Ring 3 read of every shared page returns the markers without faults");
 
-    *record = (struct exit_record){ .expected_pid = probe.pid };
     probe.data->request = 2;
-    unsigned long start = timer_ticks();
-
-    while (task_get_info(probe.pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
-        schedule();
+    wait_for_reply(&probe, 2);
     struct page *first = mm_user_page(parent, base, VM_READ);
+    struct page *written = mm_user_page(child, base, VM_READ);
 
-    check(record->matches == 1 && !record->unexpected && WIFSIGNALED(record->status) &&
-          WTERMSIG(record->status) == SIGSEGV && first && *(u64 *)page_address(first) == 1,
-          "a shared write faults before changing the parent's data");
+    check(first && written && first != written && *(u64 *)page_address(first) == 1 &&
+          *(u64 *)page_address(written) == UINT64_MAX &&
+          task_getrusage(probe.task, RUSAGE_SELF, &ru) == 0 && ru.ru_minflt == 1,
+          "one Ring 3 write fault retries the store into the child's private page");
+    check(task_destroy(probe.task), "reclaim the COW probe");
     put_page(probe.data_page);
     mm_destroy(parent);
-    pr_info("[       OK ] x86 shared PT: %lu reads, zero faults, write SIGSEGV\n", pages);
+    pr_info("[       OK ] x86 shared PT: %lu reads, zero faults, one private write fault\n", pages);
 }
 
 static void observe_faults(void *arg)
@@ -300,7 +300,7 @@ static void observe_faults(void *arg)
 
     task_set_user_exit_observer(record_user_exit, &record);
     test_demand_faults();
-    test_shared_pt_faults(&record);
+    test_shared_pt_faults();
     struct user_probe survivor = start_probe(x86_user_busy_probe, 83, USER_GAP, 0);
 
     wait_for_reply(&survivor, 1);

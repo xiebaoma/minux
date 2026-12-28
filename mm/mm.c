@@ -212,7 +212,7 @@ int mm_munmap(struct mm_struct *mm, uintptr_t start, size_t len)
 	const uintptr_t limit = arch_user_limit();
 	struct vm_area_struct *vma, *next;
 	uintptr_t end;
-	bool touched = false;
+	struct vm_area_struct *right = NULL;
 
 	/*
 	 * @start may lie below arch_user_base() (e.g. 0); unmapping unmapped
@@ -223,24 +223,32 @@ int mm_munmap(struct mm_struct *mm, uintptr_t start, size_t len)
 		return -EINVAL;
 	end = start + pfn_up(len) * PAGE_SIZE;
 
+	const struct vm_area_struct *first = find_vma(mm, start);
+	if (!first || first->vm_start >= end)
+		return 0;
+	if (first->vm_start < start && end < first->vm_end) {
+		right = kmalloc(sizeof(*right));
+		if (!right)
+			return -ENOMEM;
+		*right = *first;
+		right->vm_start = end;
+	}
+	/* Commit the VMA edits only after all fallible page-table work succeeds. */
+	if (!arch_pgd_unmap_range(mm->pgd, start, end)) {
+		kfree(right);
+		return -ENOMEM;
+	}
+
 	list_for_each_entry_safe(vma, next, &mm->vmas, vm_link) {
 		if (vma->vm_end <= start)
 			continue;
 		if (vma->vm_start >= end)
 			break;
-		if (vma->vm_start < start && end < vma->vm_end) {
-			/*
-			 * Allocate the right split half first so OOM leaves the
-			 * original VMA and page tables unmodified.
-			 */
-			if (!insert_vma(mm, vma->vm_link.next, end,
-					vma->vm_end, vma->vm_flags))
-				return -ENOMEM;
+		if (right) {
 			vma->vm_end = start;
-			touched = true;
+			list_add(&right->vm_link, &vma->vm_link);
 			break;
 		}
-		touched = true;
 		if (start <= vma->vm_start && vma->vm_end <= end) {
 			list_del(&vma->vm_link);
 			kfree(vma);
@@ -251,8 +259,6 @@ int mm_munmap(struct mm_struct *mm, uintptr_t start, size_t len)
 			break;
 		}
 	}
-	if (touched)
-		arch_pgd_unmap_range(mm->pgd, start, end);
 	return 0;
 }
 
@@ -300,8 +306,8 @@ struct page *mm_populate_page(struct mm_struct *mm, uintptr_t addr)
 
 /*
  * Break COW on a write to @addr. If @old is still shared, copy it into a new
- * frame; otherwise reuse @old in place. User page tables are already private
- * after fork, so arch_pgd_resolve_cow() only updates the leaf PTE in place.
+ * frame; otherwise reuse @old in place. The architecture makes the leaf
+ * private before installing the page.
  */
 static struct page *resolve_cow(struct mm_struct *mm, uintptr_t addr, struct page *old)
 {
@@ -313,7 +319,11 @@ static struct page *resolve_cow(struct mm_struct *mm, uintptr_t addr, struct pag
 			return NULL;
 		memcpy(page_address(page), page_address(old), PAGE_SIZE);
 	}
-	arch_pgd_resolve_cow(mm->pgd, addr, page);
+	if (!arch_pgd_resolve_cow(mm->pgd, addr, page)) {
+		if (page != old)
+			put_page(page);
+		return NULL;
+	}
 	if (page != old)
 		put_page(old);
 	return page;

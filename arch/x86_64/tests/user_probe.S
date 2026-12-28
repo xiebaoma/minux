@@ -49,7 +49,8 @@ probe_entry x86_user_shared_probe
     jne .Lwait_write
     movq PROBE_TARGET(%rdi), %rsi
     movq $-1, (%rsi)
-    jmp .Lunexpected_return
+    movq $2, PROBE_REPLY(%rdi)
+    jmp .Lspin
 
 probe_entry x86_user_demand_probe
     movq PROBE_TARGET(%rdi), %rsi
