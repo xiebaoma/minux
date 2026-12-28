@@ -266,12 +266,50 @@ static void test_child(int verify_cached_paths)
 	REQUIRE(close(dirfd) == 0 && close(livefd) == 0 && close(zombiefd) == 0);
 }
 
+static void test_maps(void)
+{
+	char path[40], maps[1024], expected_rw[80], expected_left[80], expected_right[80];
+	int fd;
+
+	REQUIRE(has_entry("/proc/0", "maps", DT_REG));
+	fd = open("/proc/0/maps", O_RDONLY);
+	REQUIRE(fd >= 0 && read_text(fd, maps, sizeof(maps)) == 0 && close(fd) == 0);
+
+	unsigned char *region = mmap(NULL, 3 * PAGE_BYTES, PROT_READ | PROT_WRITE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	REQUIRE(region != MAP_FAILED);
+	snprintf(path, sizeof(path), "/proc/%d/maps", getpid());
+	fd = open(path, O_RDONLY);
+	REQUIRE(fd >= 0 && read_text(fd, maps, sizeof(maps)) > 0);
+	snprintf(expected_rw, sizeof(expected_rw), "%08lx-%08lx rw-p 00000000 00:00 0\n",
+		 (unsigned long)region, (unsigned long)(region + 3 * PAGE_BYTES));
+	REQUIRE(strstr(maps, expected_rw) != NULL);
+
+	REQUIRE(munmap(region + PAGE_BYTES, PAGE_BYTES) == 0);
+	char split_maps[1024];
+	int fd2 = open(path, O_RDONLY);
+	REQUIRE(fd2 >= 0 && read_text(fd2, split_maps, sizeof(split_maps)) > 0 && close(fd2) == 0);
+	snprintf(expected_left, sizeof(expected_left), "%08lx-%08lx rw-p 00000000 00:00 0\n",
+		 (unsigned long)region, (unsigned long)(region + PAGE_BYTES));
+	snprintf(expected_right, sizeof(expected_right), "%08lx-%08lx rw-p 00000000 00:00 0\n",
+		 (unsigned long)(region + 2 * PAGE_BYTES), (unsigned long)(region + 3 * PAGE_BYTES));
+	REQUIRE(!strstr(split_maps, expected_rw) &&
+		strstr(split_maps, expected_left) && strstr(split_maps, expected_right));
+
+	/* 已打开的快照在后续 munmap 后仍保持打开时的内容。 */
+	REQUIRE(munmap(region, 3 * PAGE_BYTES) == 0);
+	char replay[1024];
+	REQUIRE(lseek(fd, 0, SEEK_SET) == 0 && read_text(fd, replay, sizeof(replay)) > 0);
+	REQUIRE(!strcmp(maps, replay) && close(fd) == 0);
+}
+
 int main(void)
 {
 	test_meminfo();
 	test_uptime();
 	test_readonly();
 	test_kernel_tasks();
+	test_maps();
 	test_child(1);
 	/* 回收后不重查 PID 路径，交给内核资源基线检查缓存是否主动摘除。 */
 	test_child(0);

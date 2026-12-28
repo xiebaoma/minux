@@ -81,6 +81,11 @@ void task_shutdown_files(void);
 void task_set_user_exit_observer(void (*observer)(int pid, int status, void *arg), void *arg);
 /* out 为 NULL 时只检查 PID 是否仍在任务表中。 */
 bool task_get_info(int pid, struct task_info *out);
+/* 按地址升序访问指定任务的 VMA；PID 不在任务表中时返回 false。 */
+bool task_for_each_vma(int pid,
+		       bool (*visit)(uintptr_t start, uintptr_t end,
+				     unsigned int flags, void *arg),
+		       void *arg);
 /* 在关本地中断区间中按 PID 递增访问；回调返回 false 停止遍历。 */
 void task_for_each_pid(int first, bool (*visit)(int pid, void *arg), void *arg);
 

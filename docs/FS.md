@@ -66,6 +66,7 @@ rootfs 初始化时将 procfs 挂到 `/proc`，目录模式为 `0555`，常规�
 | `/proc/meminfo` | `MemTotal` 和 `MemFree`，单位为 `kB`。总量取 buddy 接管的可分配页数，空闲量取当前空闲页数。 |
 | `/proc/uptime` | 一列单调时间，单位为秒并保留两位小数，起点为平台定时器初始化。 |
 | `/proc/<pid>/stat` | `pid (comm) state ppid pgrp`。PID `0` 为启动/空闲内核任务 `idle`，`task_create` / `task_create_named` 创建的内核线程同样分配递增正整数 PID，`ppid` 与 `pgrp` 均为 `0`；用户任务 `pgrp > 0`，`comm` 来自最近一次成功执行的文件名，`fork` 继承该名称。状态为 `R`（运行或就绪）、`S`（可中断睡眠）、`D`（不可中断等待）或 `Z`（僵尸）。 |
+| `/proc/<pid>/maps` | 按地址升序每行输出一段用户 VMA：`start-end rwxp 00000000 00:00 0`。内核任务及已释放地址空间的僵尸进程输出为空。 |
 
 每次打开常规文件会生成快照。分段读取、`lseek` 和 `fstat` 使用同一份内容，复制或继承的 fd 共享文件偏移。PID 仍在任务表中时，VFS 可以复用已缓存的目录项。任务回收后，procfs 从所有挂载实例摘除对应的 PID 子树，新查找返回 `ENOENT`，已打开的 `stat` 仍可继续读取原快照。
 

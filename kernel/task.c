@@ -415,6 +415,21 @@ bool task_get_info(int pid, struct task_info *out)
 	return present;
 }
 
+bool task_for_each_vma(int pid,
+		       bool (*visit)(uintptr_t start, uintptr_t end,
+				     unsigned int flags, void *arg),
+		       void *arg)
+{
+	unsigned long flags = arch_local_irq_save();
+	const struct task_struct *task = task_find_any_by_pid_locked(pid);
+	bool present = task && task->state != TASK_DEAD;
+
+	if (present && visit && task->mm)
+		mm_for_each_vma(task->mm, visit, arg);
+	arch_local_irq_restore(flags);
+	return present;
+}
+
 void task_for_each_pid(int first, bool (*visit)(int pid, void *arg), void *arg)
 {
 	unsigned long flags = arch_local_irq_save();

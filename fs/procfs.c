@@ -4,6 +4,7 @@
 #include <minux/fs.h>
 #include <minux/irq.h>
 #include <minux/limits.h>
+#include <minux/mm.h>
 #include <minux/page.h>
 #include <minux/procfs.h>
 #include <minux/slab.h>
@@ -34,7 +35,7 @@ static struct list_head proc_mounts;
 
 static u64 pid_ino(int pid)
 {
-	return PROC_UPTIME_INO + 1 + 2 * (u64)pid;
+	return PROC_UPTIME_INO + 1 + 3 * (u64)pid;
 }
 
 static int parse_pid(const char *name, size_t len)
@@ -129,6 +130,74 @@ static bool proc_emit(struct dir_context *ctx, const char *name, size_t next_pos
 	return true;
 }
 
+#define PROC_MAPS_LINE_MAX 56
+
+struct maps_writer {
+	char *data;
+	size_t cap;
+	size_t len;
+	bool overflow;
+};
+
+static bool count_vma(uintptr_t start, uintptr_t end, unsigned int flags, void *arg)
+{
+	(void)start;
+	(void)end;
+	(void)flags;
+	(*(size_t *)arg)++;
+	return true;
+}
+
+static bool format_vma(uintptr_t start, uintptr_t end, unsigned int flags, void *arg)
+{
+	struct maps_writer *w = arg;
+	int n = snprintf(w->data + w->len, w->cap + 1 - w->len,
+			 "%08lx-%08lx %c%c%cp 00000000 00:00 0\n",
+			 (unsigned long)start, (unsigned long)end,
+			 (flags & VM_READ) ? 'r' : '-',
+			 (flags & VM_WRITE) ? 'w' : '-',
+			 (flags & VM_EXEC) ? 'x' : '-');
+
+	if (n < 0 || (size_t)n > w->cap - w->len) {
+		w->overflow = true;
+		return false;
+	}
+	w->len += (size_t)n;
+	return true;
+}
+
+static int proc_maps_snapshot(const struct inode *inode, struct file_snapshot **out)
+{
+	const struct proc_pid_inode *node = container_of(inode, struct proc_pid_inode, inode);
+
+	for (;;) {
+		size_t count = 0;
+
+		if (!task_for_each_vma(node->pid, count_vma, &count))
+			return -ENOENT;
+		if (count > (SIZE_MAX - sizeof(struct file_snapshot) - 1) / PROC_MAPS_LINE_MAX)
+			return -EOVERFLOW;
+		size_t cap = count * PROC_MAPS_LINE_MAX;
+		struct file_snapshot *snapshot = kmalloc(sizeof(*snapshot) + cap + 1);
+
+		if (!snapshot)
+			return -ENOMEM;
+		struct maps_writer writer = { .data = snapshot->data, .cap = cap };
+
+		if (!task_for_each_vma(node->pid, format_vma, &writer)) {
+			kfree(snapshot);
+			return -ENOENT;
+		}
+		if (writer.overflow) {
+			kfree(snapshot);
+			continue;
+		}
+		snapshot->size = writer.len;
+		*out = snapshot;
+		return 0;
+	}
+}
+
 static int proc_pid_iterate(const struct inode *dir, struct dir_context *ctx)
 {
 	if (!pid_revalidate(dir))
@@ -137,8 +206,10 @@ static int proc_pid_iterate(const struct inode *dir, struct dir_context *ctx)
 		return 0;
 	if (ctx->pos == 1 && !proc_emit(ctx, "..", 2, PROC_ROOT_INO, DT_DIR))
 		return 0;
-	if (ctx->pos == 2)
-		proc_emit(ctx, "stat", 3, dir->ino + 1, DT_REG);
+	if (ctx->pos == 2 && !proc_emit(ctx, "stat", 3, dir->ino + 1, DT_REG))
+		return 0;
+	if (ctx->pos == 3)
+		proc_emit(ctx, "maps", 4, dir->ino + 2, DT_REG);
 	return 0;
 }
 
@@ -146,16 +217,25 @@ static int proc_pid_lookup(const struct inode *dir, const char *name, size_t len
 {
 	const struct proc_pid_inode *parent = container_of(dir, struct proc_pid_inode, inode);
 	struct proc_pid_inode *node;
+	int (*snapshot)(const struct inode *, struct file_snapshot **);
+	u64 ino;
 
-	if (len != sizeof("stat") - 1 || memcmp(name, "stat", len))
+	if (len == sizeof("stat") - 1 && !memcmp(name, "stat", len)) {
+		ino = dir->ino + 1;
+		snapshot = proc_snapshot;
+	} else if (len == sizeof("maps") - 1 && !memcmp(name, "maps", len)) {
+		ino = dir->ino + 2;
+		snapshot = proc_maps_snapshot;
+	} else {
 		return -ENOENT;
+	}
 	node = kzalloc(sizeof(*node));
 	if (!node)
 		return -ENOMEM;
 	node->pid = parent->pid;
 	node->inode = (struct inode){
-		.ino = dir->ino + 1, .mode = S_IFREG | 0444, .nlink = 1,
-		.snapshot = proc_snapshot, .revalidate = pid_revalidate, .evict = pid_evict,
+		.ino = ino, .mode = S_IFREG | 0444, .nlink = 1,
+		.snapshot = snapshot, .revalidate = pid_revalidate, .evict = pid_evict,
 	};
 	*out = &node->inode;
 	return 0;

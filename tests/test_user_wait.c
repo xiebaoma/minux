@@ -336,6 +336,7 @@ void test_user_proc(void)
 	bool ready = !vfs_lookup(root_inode, "/proc/meminfo", &inode) &&
 		     !vfs_lookup(root_inode, "/proc/uptime", &inode) &&
 		     !vfs_lookup(root_inode, "/proc/0/stat", &inode) &&
+		     !vfs_lookup(root_inode, "/proc/0/maps", &inode) &&
 		     !vfs_lookup(root_inode, "/test/proc", &inode);
 
 	check(ready, "procfs: locate permanent memory, uptime and idle task files");

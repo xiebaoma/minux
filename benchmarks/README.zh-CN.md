@@ -4,6 +4,7 @@
 
 每个测试主题使用一个子目录，源码、复现步骤和报告放在一起。共用的 [Makefile](Makefile) 在仓库根目录调用，构建产物写入 `build/benchmarks/`。
 
-| 测试 | 平台 | 报告 |
+| 测试 | 平台 | 运行说明与报告 |
 | --- | --- | --- |
-| [fork 与页表写时复制](fork/) | 单核 x86-64 QEMU | [Minux 6.0 与 5.1 对比](fork/README.zh-CN.md) |
+| [fork 与页表写时复制](fork/) | Minux（x86-64 / RISC-V）、macOS、Linux | [Minux 6.0 与 5.1 对比](fork/README.zh-CN.md) |
+| [VMA 查找与更新](vma/) | Minux（x86-64 / RISC-V）、macOS、Linux | [场景与运行说明](vma/README.zh-CN.md) |

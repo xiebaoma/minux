@@ -272,6 +272,21 @@ const struct vm_area_struct *find_vma(const struct mm_struct *mm, uintptr_t addr
 	return NULL;
 }
 
+void mm_for_each_vma(const struct mm_struct *mm,
+		     bool (*visit)(uintptr_t start, uintptr_t end,
+				   unsigned int flags, void *arg),
+		     void *arg)
+{
+	const struct vm_area_struct *vma;
+
+	if (!mm)
+		return;
+	list_for_each_entry(vma, &mm->vmas, vm_link) {
+		if (!visit(vma->vm_start, vma->vm_end, vma->vm_flags, arg))
+			break;
+	}
+}
+
 /*
  * Allocate a zeroed page via the kernel's high-half linear direct mapping,
  * then install the corresponding user PTE in the low half.

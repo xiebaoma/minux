@@ -68,6 +68,14 @@ uintptr_t mm_mmap_anon(struct mm_struct *mm, uintptr_t hint, size_t len,
 int mm_munmap(struct mm_struct *mm, uintptr_t start, size_t len);
 /* Return the first VMA satisfying addr < vm_end, or NULL if none exists. */
 const struct vm_area_struct *find_vma(const struct mm_struct *mm, uintptr_t addr);
+/*
+ * Visit every VMA in @mm in ascending address order until @visit returns
+ * false or all VMAs have been visited.
+ */
+void mm_for_each_vma(const struct mm_struct *mm,
+		     bool (*visit)(uintptr_t start, uintptr_t end,
+				   unsigned int flags, void *arg),
+		     void *arg);
 
 /*
  * Eagerly allocate and map a zeroed page at a page-aligned, unmapped address
