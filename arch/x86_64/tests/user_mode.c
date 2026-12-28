@@ -32,6 +32,7 @@
 #define PROBE_TICK_LIMIT 6
 
 extern const char x86_user_probe_start[], x86_user_probe_end[];
+extern const char x86_user_shared_probe[];
 extern const char x86_user_busy_probe[], x86_user_demand_probe[];
 extern const char x86_user_read_probe[], x86_user_write_probe[], x86_user_exec_probe[];
 extern const char x86_user_ud_probe[], x86_user_fp_probe[], x86_user_syscall_probe[];
@@ -89,12 +90,11 @@ static void check(bool ok, const char *what)
     checks++;
 }
 
-static struct user_probe start_probe(const char *entry, u64 seed, uintptr_t target,
-                                    unsigned int target_flags)
+static struct user_probe start_probe_in(struct mm_struct *mm, const char *entry, u64 seed,
+                                       uintptr_t target, unsigned int target_flags)
 {
     const uintptr_t image = (uintptr_t)x86_user_probe_start;
     const size_t image_size = (uintptr_t)x86_user_probe_end - image;
-    struct mm_struct *mm = mm_alloc();
 
     check(mm && image_size <= PAGE_SIZE, "allocate an address space for the probe image");
     check(mm_add_vma(mm, USER_CODE, USER_DATA, VM_READ | VM_EXEC) &&
@@ -131,6 +131,12 @@ static struct user_probe start_probe(const char *entry, u64 seed, uintptr_t targ
 
     check(task != NULL, "publish the user task");
     return (struct user_probe){ .pid = task->pid, .task = task, .data_page = data, .data = mailbox };
+}
+
+static struct user_probe start_probe(const char *entry, u64 seed, uintptr_t target,
+                                    unsigned int target_flags)
+{
+    return start_probe_in(mm_alloc(), entry, seed, target, target_flags);
 }
 
 static void wait_for_reply(const struct user_probe *probe, u64 reply)
@@ -243,6 +249,49 @@ static void test_fatal_fault(struct user_probe *survivor, struct exit_record *re
     check_busy_probe(survivor, request);
 }
 
+static void test_shared_pt_faults(struct exit_record *record)
+{
+    /* Keep the probe image and its writable mailbox outside the shared PTs. */
+    const uintptr_t base = X86_LARGE_PAGE_SIZE, end = 3 * X86_LARGE_PAGE_SIZE;
+    const size_t pages = (end - base) / PAGE_SIZE;
+    struct mm_struct *parent = mm_alloc(), *child = mm_alloc();
+    const unsigned int rw = VM_READ | VM_WRITE;
+
+    check(parent && child && mm_add_vma(parent, base, end, rw) && mm_add_vma(child, base, end, rw),
+          "reserve the shared test range in both address spaces");
+    for (size_t i = 0; i < pages; i++) {
+        struct page *page = mm_populate_page(parent, base + i * PAGE_SIZE);
+
+        if (!page)
+            panic("shared PT: failed to populate page %lu", i);
+        *(u64 *)page_address(page) = i + 1;
+    }
+    check(x86_pgd_fork_shared(child->pgd, parent->pgd), "share the populated PTs");
+    struct user_probe probe = start_probe_in(child, x86_user_shared_probe, pages, base, 0);
+    struct minux_rusage ru = {0};
+
+    wait_for_reply(&probe, 1);
+    check(probe.data->result == pages * (pages + 1) / 2 &&
+          task_getrusage(probe.task, RUSAGE_SELF, &ru) == 0 &&
+          ru.ru_minflt == 0 && ru.ru_majflt == 0,
+          "first Ring 3 read of every shared page returns the markers without faults");
+
+    *record = (struct exit_record){ .expected_pid = probe.pid };
+    probe.data->request = 2;
+    unsigned long start = timer_ticks();
+
+    while (task_get_info(probe.pid, NULL) && timer_ticks() - start < PROBE_TICK_LIMIT)
+        schedule();
+    struct page *first = mm_user_page(parent, base, VM_READ);
+
+    check(record->matches == 1 && !record->unexpected && WIFSIGNALED(record->status) &&
+          WTERMSIG(record->status) == SIGSEGV && first && *(u64 *)page_address(first) == 1,
+          "a shared write faults before changing the parent's data");
+    put_page(probe.data_page);
+    mm_destroy(parent);
+    pr_info("[       OK ] x86 shared PT: %lu reads, zero faults, write SIGSEGV\n", pages);
+}
+
 static void observe_faults(void *arg)
 {
     (void)arg;
@@ -251,6 +300,7 @@ static void observe_faults(void *arg)
 
     task_set_user_exit_observer(record_user_exit, &record);
     test_demand_faults();
+    test_shared_pt_faults(&record);
     struct user_probe survivor = start_probe(x86_user_busy_probe, 83, USER_GAP, 0);
 
     wait_for_reply(&survivor, 1);

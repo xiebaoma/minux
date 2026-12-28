@@ -377,11 +377,89 @@ static void test_user_paging_oom(void)
     check(buddy_free_pages() == baseline, "user paging: OOM test restores the free-page count");
 }
 
+/* Both test addresses lie under PML4[0] and PDPT[0]. */
+static const u64 *low_directory(const struct arch_pgd *pgd)
+{
+    const u64 *root = (const void *)pgd;
+    const u64 *pdpt = arch_phys_to_virt(root[0] & PTE_ADDRESS_MASK);
+
+    return arch_phys_to_virt(pdpt[0] & PTE_ADDRESS_MASK);
+}
+
+static void test_shared_pt(void)
+{
+    const uintptr_t first = X86_USER_BASE, second = first + X86_LARGE_PAGE_SIZE;
+    const u64 baseline = buddy_free_pages();
+    struct mm_struct *parent = mm_alloc();
+    struct arch_pgd *child = arch_pgd_alloc();
+    unsigned int access;
+
+    check(parent && child, "shared PT: allocate independent roots");
+    if (!parent || !child)
+        goto out;
+    check(mm_add_vma(parent, first, second + PAGE_SIZE, VM_READ | VM_WRITE) != NULL,
+          "shared PT: reserve two adjacent PTs");
+    struct page *data = mm_populate_page(parent, first);
+    struct page *other = mm_populate_page(parent, second);
+
+    check(data && other, "shared PT: populate one page per PT");
+    if (!data || !other)
+        goto out;
+    const u64 *pd = low_directory(parent->pgd);
+    const u64 before = buddy_free_pages();
+
+    /* Warm a writable translation in the active parent before downgrading its PDE. */
+    arch_pgd_activate(parent->pgd);
+    *(volatile u64 *)first = 0xa5;
+    bool cloned = x86_pgd_fork_shared(child, parent->pgd);
+    arch_pgd_activate(NULL);
+    check(cloned, "shared PT: clone the active parent");
+    if (!cloned)
+        goto out;
+
+    const u64 *child_pd = low_directory(child);
+
+    check(pd != child_pd && before - buddy_free_pages() == 2,
+          "shared PT: only the PDPT and PD are allocated below the child root");
+    /* The two addresses use the same leaf index in consecutive PTs. */
+    for (unsigned int i = 0; i < 2; i++) {
+        const u64 *pt = arch_phys_to_virt(pd[i] & PTE_ADDRESS_MASK);
+
+        check((pd[i] & PTE_ADDRESS_MASK) == (child_pd[i] & PTE_ADDRESS_MASK) &&
+              page_ref_count(virt_to_page(pt)) == 2 &&
+              !((pd[i] | child_pd[i]) & PTE_WRITABLE) && (pt[first >> PAGE_SHIFT] & PTE_WRITABLE),
+              "shared PT: private read-only PDEs point to the same unchanged writable leaf");
+    }
+    check(arch_pgd_user_page(parent->pgd, first, &access) == data && access == VM_READ &&
+          arch_pgd_user_page(child, first, &access) == data && access == VM_READ &&
+          !mm_user_page(parent, first, VM_WRITE) && page_ref_count(data) == 2 &&
+          page_ref_count(other) == 2, "shared PT: effective protection also blocks kernel writes");
+
+    mm_destroy(parent);
+    parent = NULL;
+    check(arch_pgd_user_page(child, first, NULL) == data && page_ref_count(data) == 1 &&
+          *(u64 *)page_address(data) == 0xa5 && arch_pgd_user_page(child, second, NULL) == other,
+          "shared PT: the child retains its mappings after the parent exits");
+out:
+    if (child)
+        arch_pgd_free(child);
+    mm_destroy(parent);
+    check(buddy_free_pages() == baseline, "shared PT: last owner releases all tables and frames");
+}
+
 static void test_user_fork_oom(void)
 {
     const uintptr_t first = X86_USER_BASE, second = UINT64_C(1) << 21;
     const uintptr_t last = X86_USER_LIMIT - PAGE_SIZE;
-    const u64 free_cases[] = {3, 5};
+    const struct {
+        u64 keep;
+        bool share_pt;
+        unsigned int readonly_refs;
+    } cases[] = {
+        {3, false, 1},
+        {5, false, 2},
+        {2, true, 2},
+    };
     u64 baseline = buddy_free_pages();
     struct mm_struct *parent = mm_alloc(), *child = NULL;
     unsigned int access = 0;
@@ -404,9 +482,9 @@ static void test_user_fork_oom(void)
         goto out;
     *(u64 *)page_address(upper_writable) = 0xa5;
 
-    /* Fail first within slot zero, then partway through cloning the last root slot. */
-    for (size_t i = 0; i < sizeof(free_cases) / sizeof(free_cases[0]); i++) {
-        const u64 keep = free_cases[i];
+    /* With two pages the shared clone attaches both low PTs before the last slot fails. */
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const u64 keep = cases[i].keep;
         struct arch_pgd *partial = arch_pgd_alloc();
 
         check(partial != NULL, "fork paging: allocate a root for a partial clone");
@@ -416,7 +494,8 @@ static void test_user_fork_oom(void)
         struct held_block *held = hold_pages_except(keep);
 
         check(buddy_free_pages() == keep, "fork paging: limit memory for a partial clone");
-        bool cloned = arch_pgd_fork(partial, parent->pgd);
+        bool cloned = cases[i].share_pt ? x86_pgd_fork_shared(partial, parent->pgd)
+                                        : arch_pgd_fork(partial, parent->pgd);
 
         check(!cloned && arch_pgd_user_page(parent->pgd, first, &access) == writable &&
               access == (VM_READ | VM_WRITE) &&
@@ -424,7 +503,7 @@ static void test_user_fork_oom(void)
               access == (VM_READ | VM_WRITE) &&
               arch_pgd_user_page(parent->pgd, second, &access) == readonly && access == VM_READ,
               "fork paging: a failed clone retains permissions throughout the parent user half");
-        check(page_ref_count(writable) == 2 && page_ref_count(readonly) == (keep == 3 ? 1 : 2) &&
+        check(page_ref_count(writable) == 2 && page_ref_count(readonly) == cases[i].readonly_refs &&
               page_ref_count(upper_writable) == 1 && !arch_pgd_user_page(partial, last, NULL),
               "fork paging: the partial clone holds only the references it acquired");
         arch_pgd_free(partial);
@@ -581,6 +660,7 @@ void x86_run_memory_tests(void)
     test_x86_user_paging();
     test_user_paging_oom();
     test_user_fork_oom();
+    test_shared_pt();
     report_suite("x86 user paging");
 
     if (total_failures)

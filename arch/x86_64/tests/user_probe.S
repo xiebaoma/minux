@@ -32,6 +32,25 @@ probe_entry x86_user_busy_probe
     movq %rcx, PROBE_REPLY(%rdi)
     jmp .Lbusy
 
+/* Report the first read pass from a private mailbox, then try one shared store. */
+probe_entry x86_user_shared_probe
+    movq PROBE_TARGET(%rdi), %rsi
+    movq PROBE_SEED(%rdi), %rcx
+    xorq %rax, %rax
+.Lread_shared:
+    addq (%rsi), %rax
+    addq $PROBE_PAGE_BYTES, %rsi
+    loop .Lread_shared
+    movq %rax, PROBE_RESULT(%rdi)
+    movq $1, PROBE_REPLY(%rdi)
+.Lwait_write:
+    pause
+    cmpq $2, PROBE_REQUEST(%rdi)
+    jne .Lwait_write
+    movq PROBE_TARGET(%rdi), %rsi
+    movq $-1, (%rsi)
+    jmp .Lunexpected_return
+
 probe_entry x86_user_demand_probe
     movq PROBE_TARGET(%rdi), %rsi
     movq $-1, %rax
