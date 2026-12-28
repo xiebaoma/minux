@@ -53,26 +53,28 @@ $(BENCH_OBJS): $(ARCH_BUILD_DIR)/user/%.o: $(BENCH_DIR)/%.c $(BENCH_DEPS) benchm
 	$(BENCH_CC) -c "$<" -o "$@"
 
 ifeq ($(BENCH),vma)
+VMAS ?=
 BENCH_LOG := $(ARCH_BUILD_DIR)/$(if $(filter 1,$(SMOKE)),smoke.log,serial.log)
 HOST_LOG := build/$(BENCH_DIR)/host/$(if $(filter 1,$(SMOKE)),smoke.log,run.log)
+VMA_SIZE_FLAG := $(if $(strip $(VMAS)),--vmas $(strip $(VMAS)))
 
 .PHONY: check check-host
 ifeq ($(ARCH),x86_64)
 check: $(UEFI_IMAGE)
-	python3 $(BENCH_DIR)/summarize.py $(if $(filter 1,$(SMOKE)),--smoke) "$(BENCH_LOG)" \
+	python3 $(BENCH_DIR)/summarize.py $(if $(filter 1,$(SMOKE)),--smoke) $(VMA_SIZE_FLAG) "$(BENCH_LOG)" \
 	    --qemu "$(MAKE)" -s -f benchmarks/Makefile BENCH=vma ARCH=x86_64 \
 	    X86_QEMU_MEMORY="$(X86_QEMU_MEMORY)" OVMF_DIR="$(OVMF_DIR)" \
 	    OVMF_CODE="$(OVMF_CODE)" OVMF_VARS="$(OVMF_VARS)" \
 	    X86_QEMU_CONSOLE="-display none -monitor none -serial stdio" run
 else
 check: $(KERNEL)
-	python3 $(BENCH_DIR)/summarize.py $(if $(filter 1,$(SMOKE)),--smoke) "$(BENCH_LOG)" \
+	python3 $(BENCH_DIR)/summarize.py $(if $(filter 1,$(SMOKE)),--smoke) $(VMA_SIZE_FLAG) "$(BENCH_LOG)" \
 	    --qemu $(QEMU) $(call qemu_boot,$(KERNEL),) -monitor none -serial stdio
 endif
 
 check-host: build/$(BENCH_DIR)/host/vma_bench
 	@mkdir -p "$(dir $(HOST_LOG))"
-	./build/$(BENCH_DIR)/host/vma_bench $(if $(filter 1,$(SMOKE)),--smoke) > "$(HOST_LOG)"
+	./build/$(BENCH_DIR)/host/vma_bench $(if $(filter 1,$(SMOKE)),--smoke) $(VMA_SIZE_FLAG) > "$(HOST_LOG)"
 	python3 $(BENCH_DIR)/summarize.py $(if $(filter 1,$(SMOKE)),--smoke) "$(HOST_LOG)"
 endif
 
