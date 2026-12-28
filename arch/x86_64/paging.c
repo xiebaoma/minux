@@ -419,36 +419,9 @@ static bool map_runtime_leaf(struct x86_page_table *table, uintptr_t va, unsigne
     return true;
 }
 
-bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
-                  unsigned int vm_flags)
-{
-    /* Present x86 user pages are readable. */
-    if (!pgd || !page || !user_address(va) || va % PAGE_SIZE ||
-        !(vm_flags & VM_READ) || (vm_flags & ~VM_ACCESS_MASK))
-        return false;
-
-    uint64_t leaf = page_to_phys(page) | PTE_PRESENT | PTE_USER;
-
-    if (vm_flags & VM_WRITE)
-        leaf |= PTE_WRITABLE;
-    if (!(vm_flags & VM_EXEC))
-        leaf |= PTE_NX;
-    if (!map_runtime_leaf(&pgd->root, va, X86_PML4_SHIFT, PAGE_SHIFT, leaf))
-        return false;
-    if (pgd_active(pgd))
-        invalidate_page(va);
-    return true;
-}
-
-/*
- * Software 4-level page-table walk for user address @va.
- *
- * Returns a pointer to the 4 KiB leaf PTE slot (or NULL if unmapped or not
- * user-accessible) and optionally stores the effective permissions intersected
- * across all four levels (matching hardware rules) plus PGD_COW in *@access.
- */
-static const uint64_t *find_user_leaf(const struct arch_pgd *pgd, uintptr_t va,
-                                      unsigned int *access)
+/* Walk to a present user PDE or PTE, accumulating hardware permissions. */
+static const uint64_t *find_user_entry(const struct arch_pgd *pgd, uintptr_t va,
+                                       unsigned int level, unsigned int *access)
 {
     if (!pgd || !user_address(va))
         return NULL;
@@ -467,14 +440,16 @@ static const uint64_t *find_user_leaf(const struct arch_pgd *pgd, uintptr_t va,
             permissions &= ~VM_WRITE;
         if (entry & PTE_NX)
             permissions &= ~VM_EXEC;
-        if (shift == PAGE_SHIFT) {
-            if (access)
-                *access = permissions | (!shared && (entry & PTE_COW) ? PGD_COW : 0);
+        if (shift > PAGE_SHIFT && (entry & PTE_LARGE))
+            return NULL;
+        if (shift == level) {
+            if (access) {
+                if ((entry & PTE_COW) || (shared && (entry & PTE_WRITABLE)))
+                    permissions |= PGD_COW;
+                *access = permissions;
+            }
             return slot;
         }
-        if (entry & PTE_LARGE)
-            return NULL;
-        /* Leaf COW would modify the shared PT in place. */
         if (entry & PDE_SHARED)
             shared = true;
         table = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
@@ -484,26 +459,102 @@ static const uint64_t *find_user_leaf(const struct arch_pgd *pgd, uintptr_t va,
 struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
                                unsigned int *access)
 {
-    const uint64_t *entry = find_user_leaf(pgd, va, access);
+    const uint64_t *entry = find_user_entry(pgd, va, PAGE_SHIFT, access);
 
     return entry ? virt_to_page(arch_phys_to_virt(*entry & PTE_ADDRESS_MASK)) : NULL;
 }
 
-static uint64_t write_protect(uint64_t entry, unsigned int shift)
+static uint64_t *user_pde(struct arch_pgd *pgd, uintptr_t va)
 {
-    if (shift == X86_LARGE_PAGE_SHIFT)
-        return (entry & ~PTE_WRITABLE) | PDE_SHARED;
-    /* A genuinely read-only leaf must never acquire a COW tag. */
-    return (entry & PTE_WRITABLE) ? (entry & ~PTE_WRITABLE) | PTE_COW : entry;
+    return (uint64_t *)find_user_entry(pgd, va, X86_LARGE_PAGE_SHIFT, NULL);
 }
 
-static bool get_user_frame(uint64_t leaf)
+static struct x86_page_table *entry_table(uint64_t entry)
 {
-    BUG_ON(!(leaf & PTE_USER));
-    if (!get_page(virt_to_page(arch_phys_to_virt(leaf & PTE_ADDRESS_MASK))))
+    return arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+}
+
+struct pt_split {
+    uint64_t *pde;
+    struct page *copy;
+};
+
+/* Reserve before committing so a range operation can prepare both ends atomically. */
+static bool prepare_split(struct pt_split *split, uint64_t *pde)
+{
+    if (!pde || !(*pde & PDE_SHARED))
+        return true;
+    split->pde = pde;
+    if (page_ref_count(virt_to_page(entry_table(*pde))) == 1)
+        return true;
+    split->copy = alloc_pages(0);
+    return split->copy != NULL;
+}
+
+static void commit_split(struct arch_pgd *pgd, const struct pt_split *split)
+{
+    if (!split->pde)
+        return;
+
+    uint64_t entry = *split->pde;
+    struct x86_page_table *old = entry_table(entry);
+    struct x86_page_table *pt = split->copy ? page_address(split->copy) : old;
+
+    /* Move this mm's existing data references. Before lifting the PDE's write
+     * protection, protect every writable leaf, even when reusing the last PT. */
+    for (unsigned int i = 0; i < PT_ENTRIES; i++) {
+        uint64_t leaf = old->entries[i];
+
+        if (leaf & PTE_WRITABLE)
+            leaf = (leaf & ~PTE_WRITABLE) | PTE_COW;
+        pt->entries[i] = leaf;
+    }
+    if (split->copy)
+        entry = (entry & ~PTE_ADDRESS_MASK) | page_to_phys(split->copy);
+    *split->pde = (entry & ~PDE_SHARED) | PTE_WRITABLE;
+    if (pgd_active(pgd))
+        write_cr3(pgd_phys(pgd));
+    if (split->copy)
+        put_page(virt_to_page(old));
+}
+
+static uint64_t *private_leaf(struct arch_pgd *pgd, uint64_t *pde, uintptr_t va)
+{
+    struct pt_split split = {0};
+
+    if (!prepare_split(&split, pde))
+        return NULL;
+    commit_split(pgd, &split);
+    return &entry_table(*pde)->entries[table_index(va, PAGE_SHIFT)];
+}
+
+bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
+                  unsigned int vm_flags)
+{
+    /* Present x86 user pages are readable. */
+    if (!pgd || !page || !user_address(va) || va % PAGE_SIZE ||
+        !(vm_flags & VM_READ) || (vm_flags & ~VM_ACCESS_MASK))
         return false;
-    MM_PROFILE_ADD(present_visits, 1);
-    MM_PROFILE_ADD(refs, 1);
+
+    uint64_t leaf = page_to_phys(page) | PTE_PRESENT | PTE_USER;
+
+    if (vm_flags & VM_WRITE)
+        leaf |= PTE_WRITABLE;
+    if (!(vm_flags & VM_EXEC))
+        leaf |= PTE_NX;
+    uint64_t *pde = user_pde(pgd, va);
+    if (pde) {
+        if (entry_table(*pde)->entries[table_index(va, PAGE_SHIFT)] & PTE_PRESENT)
+            return false;
+        uint64_t *slot = private_leaf(pgd, pde, va);
+        if (!slot)
+            return false;
+        *slot = leaf;
+    } else if (!map_runtime_leaf(&pgd->root, va, X86_PML4_SHIFT, PAGE_SHIFT, leaf)) {
+        return false;
+    }
+    if (pgd_active(pgd))
+        invalidate_page(va);
     return true;
 }
 
@@ -522,7 +573,7 @@ static void put_pt_frames(const struct x86_page_table *pt, unsigned int end)
     }
 }
 
-static bool get_user_pt(const struct x86_page_table *pt)
+static bool get_user_pt(const struct x86_page_table *pt, uint64_t pde)
 {
     struct page *page = virt_to_page(pt);
 
@@ -534,115 +585,98 @@ static bool get_user_pt(const struct x86_page_table *pt)
         MM_PROFILE_ADD(leaf_slots, 1);
         if (!(leaf & PTE_PRESENT))
             continue;
-        if (!get_user_frame(leaf)) {
+        BUG_ON(!(leaf & PTE_USER));
+        if (!get_page(virt_to_page(arch_phys_to_virt(leaf & PTE_ADDRESS_MASK)))) {
             put_pt_frames(pt, i);
             put_page(page);
             return false;
         }
+        MM_PROFILE_ADD(refs, 1);
+        MM_PROFILE_ADD(present_visits, 1);
+        MM_PROFILE_ADD(writable, !!(pde & leaf & PTE_WRITABLE));
     }
     return true;
 }
 
-/* Clone private upper levels down to the selected write-protection level. */
-static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift,
-                             unsigned int protect_shift)
+static uint64_t shared_pde(uint64_t entry)
 {
-    if (shift == PAGE_SHIFT)
-        MM_PROFILE_ADD(leaf_slots, 1);
+    return (entry & ~PTE_WRITABLE) | PDE_SHARED;
+}
+
+static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
+{
     if (!(entry & PTE_PRESENT))
         return true;
-    BUG_ON(!(entry & PTE_USER));
-    BUG_ON(shift > PAGE_SHIFT && (entry & PTE_LARGE));
-    const void *mapped = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+    BUG_ON(!(entry & PTE_USER) || (entry & PTE_LARGE));
+    const struct x86_page_table *source = entry_table(entry);
 
-    if (shift == protect_shift) {
-        bool held = shift == PAGE_SHIFT ? get_user_frame(entry) : get_user_pt(mapped);
-
-        if (!held)
+    if (shift == X86_LARGE_PAGE_SHIFT) {
+        if (!get_user_pt(source, entry))
             return false;
-        *dst = write_protect(entry, shift);
+        *dst = shared_pde(entry);
         return true;
     }
-    /* A private clone would write-protect leaves still used by another root. */
-    if (entry & PDE_SHARED)
-        return false;
     struct page *page = alloc_pages(0);
 
     if (!page)
         return false;
     struct x86_page_table *child = memset(page_address(page), 0, PAGE_SIZE);
-    const struct x86_page_table *source = mapped;
     MM_PROFILE_ADD(tables, 1);
 
     /* Attach the child table before copying so a failed fork can free it. */
     *dst = page_to_phys(page) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
     for (unsigned int i = 0; i < PT_ENTRIES; i++) {
-        if (!clone_user_entry(&child->entries[i], source->entries[i], shift - PT_INDEX_BITS,
-                              protect_shift))
+        if (!clone_user_entry(&child->entries[i], source->entries[i], shift - PT_INDEX_BITS))
             return false;
     }
     return true;
 }
 
-static void protect_user_entry(uint64_t *slot, unsigned int shift, unsigned int protect_shift)
+static void protect_user_entry(uint64_t *slot, unsigned int shift)
 {
     uint64_t entry = *slot;
 
-    if (shift == PAGE_SHIFT)
-        MM_PROFILE_ADD(leaf_slots, 1);
     if (!(entry & PTE_PRESENT))
         return;
-    if (shift == protect_shift) {
-        if (shift == PAGE_SHIFT) {
-            MM_PROFILE_ADD(present_visits, 1);
-            MM_PROFILE_ADD(writable, !!(entry & PTE_WRITABLE));
-        }
-        *slot = write_protect(entry, shift);
+    if (shift == X86_LARGE_PAGE_SHIFT) {
+        *slot = shared_pde(entry);
         return;
     }
-    struct x86_page_table *child = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
-
+    struct x86_page_table *child = entry_table(entry);
     for (unsigned int i = 0; i < PT_ENTRIES; i++)
-        protect_user_entry(&child->entries[i], shift - PT_INDEX_BITS, protect_shift);
+        protect_user_entry(&child->entries[i], shift - PT_INDEX_BITS);
 }
 
-static bool fork_user_tables(struct arch_pgd *dst, struct arch_pgd *src, unsigned int protect_shift)
+bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
 {
     const unsigned int half = PT_ENTRIES / 2;
 
     for (unsigned int i = 0; i < half; i++) {
         BUG_ON(dst->root.entries[i]);
-        if (!clone_user_entry(&dst->root.entries[i], src->root.entries[i], X86_PML4_SHIFT,
-                              protect_shift))
+        if (!clone_user_entry(&dst->root.entries[i], src->root.entries[i], X86_PML4_SHIFT))
             return false;
     }
     /* Commit the parent's write protection after the entire user half is cloned. */
     for (unsigned int i = 0; i < half; i++)
-        protect_user_entry(&src->root.entries[i], X86_PML4_SHIFT, protect_shift);
+        protect_user_entry(&src->root.entries[i], X86_PML4_SHIFT);
     if (pgd_active(src))
         write_cr3(pgd_phys(src));
     return true;
 }
 
-bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
+bool arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
 {
-    return fork_user_tables(dst, src, PAGE_SHIFT);
-}
+    uint64_t *pde = user_pde(pgd, va);
 
-bool x86_pgd_fork_shared(struct arch_pgd *dst, struct arch_pgd *src)
-{
-    return fork_user_tables(dst, src, X86_LARGE_PAGE_SHIFT);
-}
-
-void arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
-{
-    unsigned int access;
-    uint64_t *entry = (uint64_t *)find_user_leaf(pgd, va, &access);
-
-    BUG_ON(!entry || !(access & PGD_COW));
+    BUG_ON(!pde);
+    uint64_t *entry = private_leaf(pgd, pde, va);
+    if (!entry)
+        return false;
+    BUG_ON(!(*entry & PTE_COW));
     *entry = page_to_phys(page) | (*entry & ~(PTE_ADDRESS_MASK | PTE_COW)) | PTE_WRITABLE;
     if (pgd_active(pgd))
         invalidate_page(va);
+    return true;
 }
 
 static bool table_empty(const struct x86_page_table *table)
@@ -685,15 +719,20 @@ static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift
         bool child = shift > PAGE_SHIFT && !(pte & PTE_LARGE);
 
         if (child && (pte & PDE_SHARED)) {
-            /* Tear down only this inactive root's PDE. Never clear a shared PTE. */
-            BUG_ON(active || !user || shift != X86_LARGE_PAGE_SHIFT ||
+            /* Partial boundary PTs have already been made private. */
+            BUG_ON(!user || shift != X86_LARGE_PAGE_SHIFT ||
                    (va % span && va != X86_USER_BASE) || next % span);
             struct x86_page_table *pt = arch_phys_to_virt(pte & PTE_ADDRESS_MASK);
 
+            *entry = 0;
+            if (active)
+                write_cr3(x86_read_cr3());
             put_pt_frames(pt, PT_ENTRIES);
-            if (page_ref_count(virt_to_page(pt)) == 1)
-                MM_PROFILE_ADD(tables, 1);
-        } else if (child) {
+            MM_PROFILE_ADD(tables, page_ref_count(virt_to_page(pt)) == 1);
+            put_page(virt_to_page(pt));
+            continue;
+        }
+        if (child) {
             struct x86_page_table *sub = arch_phys_to_virt(pte & PTE_ADDRESS_MASK);
             unmap_runtime_range(sub, shift - PT_INDEX_BITS, va, next, active, user);
             if (!table_empty(sub))
@@ -719,15 +758,32 @@ static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift
     }
 }
 
-void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
+bool arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end)
 {
-    /* Page zero is reserved, even when munmap starts at address zero. */
     if (start < X86_USER_BASE)
         start = X86_USER_BASE;
     if (start >= end)
-        return;
+        return true;
     BUG_ON(!pgd || end > X86_USER_LIMIT || (start | end) % PAGE_SIZE);
+
+    /* A contiguous range cuts at most two PTs. Whole PTs can be detached. */
+    struct pt_split left = {0}, right = {0};
+    if (start != X86_USER_BASE && start % X86_LARGE_PAGE_SIZE &&
+        !prepare_split(&left, user_pde(pgd, start)))
+        return false;
+    if (end % X86_LARGE_PAGE_SIZE) {
+        uint64_t *last = user_pde(pgd, end - 1);
+
+        if (last != left.pde && !prepare_split(&right, last)) {
+            if (left.copy)
+                put_page(left.copy);
+            return false;
+        }
+    }
+    commit_split(pgd, &left);
+    commit_split(pgd, &right);
     unmap_runtime_range(&pgd->root, X86_PML4_SHIFT, start, end, pgd_active(pgd), true);
+    return true;
 }
 
 void arch_pgd_free(struct arch_pgd *pgd)

@@ -45,8 +45,9 @@ bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
 /*
  * Unmap the page-aligned user range [@start, @end), drop data-page references,
  * reclaim empty descendant page tables, and flush translations if active.
+ * On allocation failure, return false with all mappings intact.
  */
-void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end);
+bool arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end);
 /*
  * Clone user mappings from @src into an empty root @dst with COW protection.
  * On failure the caller destroys @dst while @src remains unmodified.
@@ -54,9 +55,10 @@ void arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end);
 bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src);
 /*
  * Replace a COW leaf at @va with the caller-prepared private @page, restore
- * write permission, and flush translations. Refcounts are managed by caller.
+ * write permission, and flush translations. Return false if the PT could
+ * not be made private. Data page references are managed by the caller.
  */
-void arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page);
+bool arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page);
 #define PGD_COW (1U << 4)
 /*
  * Borrow the user page mapped at @va. When non-NULL, *@access receives the
