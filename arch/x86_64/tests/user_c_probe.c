@@ -12,6 +12,7 @@
 #include "syscall_internal.h"
 
 #define PAGE_BYTES 4096UL
+#define LARGE_PAGE_BYTES (UINT64_C(1) << 21)
 #define UNMAPPED_LOW PAGE_BYTES
 #define PML4_SPAN (UINT64_C(1) << 39)
 #define KERNEL_DIRECT UINT64_C(0xffff800000000000)
@@ -163,6 +164,186 @@ static int run_ok_probe(int argc, char **argv, char **envp, uintptr_t tail_base,
     return 42;
 }
 
+static long fork_wait_direct_exit(void)
+{
+    long waited;
+
+    /*
+     * Keep the parent off its user stack until wait4 reaps the child so every
+     * PT in the address space remains shared across both fork and exit.
+     */
+    __asm__ volatile(
+        "movl %1, %%eax\n\t"
+        "syscall\n\t"
+        "testq %%rax, %%rax\n\t"
+        "jg 1f\n\t"
+        "jl 2f\n\t"
+        "xorl %%edi, %%edi\n\t"
+        "movl %2, %%eax\n\t"
+        "syscall\n\t"
+        "ud2\n"
+        "1:\n\t"
+        "movq %%rax, %%rdi\n\t"
+        "xorl %%esi, %%esi\n\t"
+        "xorl %%edx, %%edx\n\t"
+        "xorl %%r10d, %%r10d\n\t"
+        "movl %3, %%eax\n\t"
+        "syscall\n"
+        "2:"
+        : "=a"(waited)
+        : "i"(__NR_fork), "i"(__NR_exit), "i"(__NR_wait4)
+        : "rcx", "r11", "rdi", "rsi", "rdx", "r10", "memory");
+    return waited;
+}
+
+static int check_shared_pt_reclaim(void)
+{
+    const size_t span = 2 * LARGE_PAGE_BYTES;
+    void *hint = (void *)(uintptr_t)(2 * LARGE_PAGE_BYTES);
+    uint64_t *region = mmap(hint, span, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct rusage before, after, ru;
+    int status;
+
+    if (region != hint)
+        return 20;
+    for (size_t i = 0; i < span / PAGE_BYTES; i++)
+        region[i * (PAGE_BYTES / sizeof(*region))] = UINT64_C(0x540000) + i;
+
+    /* 1. Every PT stays shared with the parent: zero leaf visits and zero frame ref ops. */
+    memset(&before, 0, sizeof(before));
+    memset(&after, 0, sizeof(after));
+    if (getrusage(RUSAGE_CHILDREN, &before) != 0)
+        return 21;
+    if (fork_wait_direct_exit() <= 0)
+        return 22;
+    if (getrusage(RUSAGE_CHILDREN, &after) != 0)
+        return 22;
+    unsigned long dup_tables = after.ru_mm_dup.tables - before.ru_mm_dup.tables;
+    unsigned long destroy_tables = after.ru_mm_destroy.tables - before.ru_mm_destroy.tables;
+    if (after.ru_mm_dup.leaf_slots != before.ru_mm_dup.leaf_slots ||
+        after.ru_mm_dup.present_visits != before.ru_mm_dup.present_visits ||
+        after.ru_mm_dup.refs != before.ru_mm_dup.refs ||
+        after.ru_mm_dup.writable != before.ru_mm_dup.writable ||
+        dup_tables < 3 ||
+        after.ru_mm_destroy.leaf_slots != before.ru_mm_destroy.leaf_slots ||
+        after.ru_mm_destroy.present_visits != before.ru_mm_destroy.present_visits ||
+        after.ru_mm_destroy.refs != before.ru_mm_destroy.refs ||
+        after.ru_mm_destroy.writable != before.ru_mm_destroy.writable ||
+        destroy_tables != dup_tables)
+        return 23;
+
+    /* 2. Normal C fork + _exit: only the single stack PT is split; the 1024
+     * pages in both shared region PTs and the ELF PT incur zero visits or refs. */
+    pid_t pid = fork();
+    if (pid < 0)
+        return 24;
+    if (!pid)
+        _exit(19);
+    memset(&ru, 0, sizeof(ru));
+    if (wait4(pid, &status, 0, &ru) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 19 ||
+        ru.ru_mm_dup.leaf_slots || ru.ru_mm_dup.present_visits || ru.ru_mm_dup.refs ||
+        ru.ru_mm_destroy.leaf_slots != 1024 ||
+        ru.ru_mm_destroy.present_visits != ru.ru_mm_destroy.refs ||
+        ru.ru_mm_destroy.refs == 0 || ru.ru_mm_destroy.refs >= 16 ||
+        ru.ru_mm_destroy.tables != ru.ru_mm_dup.tables + 1)
+        return 24;
+
+    /* 3. Immediate execve destroys the cloned shared-PT mm while parent holds PTs. */
+    pid = fork();
+    if (pid < 0)
+        return 24;
+    if (!pid) {
+        char *exec_argv[3], *exec_envp[1];
+
+        exec_argv[0] = "/test/c-probe";
+        exec_argv[1] = "noop";
+        exec_argv[2] = NULL;
+        exec_envp[0] = NULL;
+        execve(exec_argv[0], exec_argv, exec_envp);
+        _exit(127);
+    }
+    memset(&ru, 0, sizeof(ru));
+    if (wait4((pid_t)pid, &status, 0, &ru) != (pid_t)pid ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+        ru.ru_mm_dup.leaf_slots || ru.ru_mm_dup.present_visits || ru.ru_mm_dup.refs)
+        return 25;
+
+    /* 3. Parent exits before child across three generations; last survivor reclaims PTs. */
+    int gate[2], done[2];
+    if (pipe(gate) != 0 || pipe(done) != 0)
+        return 26;
+    pid_t gen1 = fork();
+    if (gen1 < 0)
+        return 27;
+    if (!gen1) {
+        uint64_t *lineage = mmap(NULL, span, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (lineage == MAP_FAILED)
+            _exit(28);
+        for (size_t i = 0; i < span / PAGE_BYTES; i += 64)
+            lineage[i * (PAGE_BYTES / sizeof(*lineage))] = UINT64_C(0x990000) + i;
+
+        pid_t gen2 = fork();
+        if (gen2 < 0)
+            _exit(29);
+        if (gen2 > 0)
+            _exit(41); /* gen1 exits while gen2 still holds both shared PTs. */
+
+        char token = 0;
+        close(gate[1]);
+        if (read(gate[0], &token, 1) != 1 || token != 'G')
+            _exit(30);
+        close(gate[0]);
+
+        int p23[2];
+        if (pipe(p23) != 0)
+            _exit(31);
+        pid_t gen3 = fork();
+        if (gen3 < 0)
+            _exit(32);
+        if (gen3 > 0)
+            _exit(0); /* gen2 also exits before gen3. */
+
+        close(p23[1]);
+        if (read(p23[0], &token, 1) != 0)
+            _exit(33);
+        close(p23[0]);
+
+        for (size_t i = 0; i < span / PAGE_BYTES; i += 64) {
+            if (lineage[i * (PAGE_BYTES / sizeof(*lineage))] != UINT64_C(0x990000) + i)
+                _exit(34);
+        }
+        lineage[0] = UINT64_C(0xdeadbeef);
+        if (lineage[0] != UINT64_C(0xdeadbeef) ||
+            lineage[(LARGE_PAGE_BYTES / sizeof(*lineage))] != UINT64_C(0x990000) + 512)
+            _exit(35);
+        token = 'K';
+        if (write(done[1], &token, 1) != 1)
+            _exit(36);
+        _exit(0);
+    }
+
+    close(gate[0]);
+    close(done[1]);
+    if (waitpid(gen1, &status, 0) != gen1 || !WIFEXITED(status) || WEXITSTATUS(status) != 41)
+        return 37;
+    if (write(gate[1], "G", 1) != 1 || close(gate[1]) != 0)
+        return 38;
+    char reply = 0, eof = 0;
+    if (read(done[0], &reply, 1) != 1 || reply != 'K' ||
+        read(done[0], &eof, 1) != 0 || close(done[0]) != 0)
+        return 39;
+
+    for (size_t i = 0; i < span / PAGE_BYTES; i += 32) {
+        if (region[i * (PAGE_BYTES / sizeof(*region))] != UINT64_C(0x540000) + i)
+            return 40;
+    }
+    if (munmap(region, span) != 0)
+        return 41;
+    return 0;
+}
+
 static int run_shell_abi_probe(void)
 {
     struct {
@@ -242,7 +423,7 @@ static int run_shell_abi_probe(void)
     if (replacement != hint || replacement[PAGE_BYTES - 1] || replacement[PAGE_BYTES] ||
         replacement[2 * PAGE_BYTES] || munmap(replacement, length))
         return 10;
-    return 0;
+    return check_shared_pt_reclaim();
 }
 
 int main(int argc, char **argv, char **envp)
@@ -252,6 +433,8 @@ int main(int argc, char **argv, char **envp)
 
     if (argc < 2 || !argv[1])
         return 90;
+    if (strcmp(argv[1], "noop") == 0)
+        return 0;
     if (strcmp(argv[1], "ok") == 0)
         return run_ok_probe(argc, argv, envp, tail_base, tail_end);
     if (strcmp(argv[1], "shell-abi") == 0)

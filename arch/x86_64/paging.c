@@ -456,22 +456,27 @@ static const uint64_t *find_user_entry(const struct arch_pgd *pgd, uintptr_t va,
     }
 }
 
+static struct x86_page_table *entry_table(uint64_t entry)
+{
+    return arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+}
+
+static struct page *entry_page(uint64_t entry)
+{
+    return virt_to_page(entry_table(entry));
+}
+
 struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
                                unsigned int *access)
 {
     const uint64_t *entry = find_user_entry(pgd, va, PAGE_SHIFT, access);
 
-    return entry ? virt_to_page(arch_phys_to_virt(*entry & PTE_ADDRESS_MASK)) : NULL;
+    return entry ? entry_page(*entry) : NULL;
 }
 
 static uint64_t *user_pde(struct arch_pgd *pgd, uintptr_t va)
 {
     return (uint64_t *)find_user_entry(pgd, va, X86_LARGE_PAGE_SHIFT, NULL);
-}
-
-static struct x86_page_table *entry_table(uint64_t entry)
-{
-    return arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
 }
 
 struct pt_split {
@@ -485,7 +490,7 @@ static bool prepare_split(struct pt_split *split, uint64_t *pde)
     if (!pde || !(*pde & PDE_SHARED))
         return true;
     split->pde = pde;
-    if (page_ref_count(virt_to_page(entry_table(*pde))) == 1)
+    if (page_ref_count(entry_page(*pde)) == 1)
         return true;
     split->copy = alloc_pages(0);
     return split->copy != NULL;
@@ -500,11 +505,18 @@ static void commit_split(struct arch_pgd *pgd, const struct pt_split *split)
     struct x86_page_table *old = entry_table(entry);
     struct x86_page_table *pt = split->copy ? page_address(split->copy) : old;
 
-    /* Move this mm's existing data references. Before lifting the PDE's write
-     * protection, protect every writable leaf, even when reusing the last PT. */
+    /*
+     * Every PT owns one reference to each of its present data frames.
+     * Protect all writable leaves before lifting the PDE's write protection,
+     * even when reusing the last shared PT in place.
+     */
     for (unsigned int i = 0; i < PT_ENTRIES; i++) {
         uint64_t leaf = old->entries[i];
 
+        if (split->copy && (leaf & PTE_PRESENT)) {
+            BUG_ON(!(leaf & PTE_USER));
+            BUG_ON(!get_page(entry_page(leaf)));
+        }
         if (leaf & PTE_WRITABLE)
             leaf = (leaf & ~PTE_WRITABLE) | PTE_COW;
         pt->entries[i] = leaf;
@@ -558,44 +570,19 @@ bool arch_pgd_map(struct arch_pgd *pgd, uintptr_t va, struct page *page,
     return true;
 }
 
-/* Each address space owns a reference to every present frame, even in a shared PT. */
-static void put_pt_frames(const struct x86_page_table *pt, unsigned int end)
+/* Release the data-frame references owned by the last reference to @pt. */
+static void put_pt_frames(const struct x86_page_table *pt)
 {
-    for (unsigned int i = 0; i < end; i++) {
-        uint64_t leaf = pt->entries[i];
-
-        MM_PROFILE_ADD(leaf_slots, 1);
-        if (!(leaf & PTE_PRESENT))
-            continue;
-        put_page(virt_to_page(arch_phys_to_virt(leaf & PTE_ADDRESS_MASK)));
-        MM_PROFILE_ADD(present_visits, 1);
-        MM_PROFILE_ADD(refs, 1);
-    }
-}
-
-static bool get_user_pt(const struct x86_page_table *pt, uint64_t pde)
-{
-    struct page *page = virt_to_page(pt);
-
-    if (!get_page(page))
-        return false;
     for (unsigned int i = 0; i < PT_ENTRIES; i++) {
         uint64_t leaf = pt->entries[i];
 
         MM_PROFILE_ADD(leaf_slots, 1);
         if (!(leaf & PTE_PRESENT))
             continue;
-        BUG_ON(!(leaf & PTE_USER));
-        if (!get_page(virt_to_page(arch_phys_to_virt(leaf & PTE_ADDRESS_MASK)))) {
-            put_pt_frames(pt, i);
-            put_page(page);
-            return false;
-        }
-        MM_PROFILE_ADD(refs, 1);
+        put_page(entry_page(leaf));
         MM_PROFILE_ADD(present_visits, 1);
-        MM_PROFILE_ADD(writable, !!(pde & leaf & PTE_WRITABLE));
+        MM_PROFILE_ADD(refs, 1);
     }
-    return true;
 }
 
 static uint64_t shared_pde(uint64_t entry)
@@ -608,14 +595,14 @@ static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
     if (!(entry & PTE_PRESENT))
         return true;
     BUG_ON(!(entry & PTE_USER) || (entry & PTE_LARGE));
-    const struct x86_page_table *source = entry_table(entry);
 
     if (shift == X86_LARGE_PAGE_SHIFT) {
-        if (!get_user_pt(source, entry))
+        if (!get_page(entry_page(entry)))
             return false;
         *dst = shared_pde(entry);
         return true;
     }
+    const struct x86_page_table *source = entry_table(entry);
     struct page *page = alloc_pages(0);
 
     if (!page)
@@ -664,19 +651,41 @@ bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
     return true;
 }
 
-bool arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
+struct page *arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va)
 {
     uint64_t *pde = user_pde(pgd, va);
 
     BUG_ON(!pde);
-    uint64_t *entry = private_leaf(pgd, pde, va);
-    if (!entry)
-        return false;
+    unsigned int index = table_index(va, PAGE_SHIFT);
+    uint64_t leaf = entry_table(*pde)->entries[index];
+
+    BUG_ON(!(leaf & PTE_PRESENT) ||
+           !((leaf & PTE_COW) || ((*pde & PDE_SHARED) && (leaf & PTE_WRITABLE))));
+    struct pt_split split = {0};
+    if (!prepare_split(&split, pde))
+        return NULL;
+
+    struct page *old = entry_page(leaf);
+    struct page *page = old;
+    if (split.copy || page_ref_count(old) > 1) {
+        page = alloc_pages(0);
+        if (!page) {
+            if (split.copy)
+                put_page(split.copy);
+            return NULL;
+        }
+        memcpy(page_address(page), page_address(old), PAGE_SIZE);
+    }
+
+    commit_split(pgd, &split);
+    uint64_t *entry = &entry_table(*pde)->entries[index];
     BUG_ON(!(*entry & PTE_COW));
     *entry = page_to_phys(page) | (*entry & ~(PTE_ADDRESS_MASK | PTE_COW)) | PTE_WRITABLE;
     if (pgd_active(pgd))
         invalidate_page(va);
-    return true;
+    if (page != old)
+        put_page(old);
+    return page;
 }
 
 static bool table_empty(const struct x86_page_table *table)
@@ -722,18 +731,20 @@ static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift
             /* Partial boundary PTs have already been made private. */
             BUG_ON(!user || shift != X86_LARGE_PAGE_SHIFT ||
                    (va % span && va != X86_USER_BASE) || next % span);
-            struct x86_page_table *pt = arch_phys_to_virt(pte & PTE_ADDRESS_MASK);
+            struct page *pt_page = entry_page(pte);
 
             *entry = 0;
             if (active)
                 write_cr3(x86_read_cr3());
-            put_pt_frames(pt, PT_ENTRIES);
-            MM_PROFILE_ADD(tables, page_ref_count(virt_to_page(pt)) == 1);
-            put_page(virt_to_page(pt));
+            if (page_ref_count(pt_page) == 1) {
+                put_pt_frames(page_address(pt_page));
+                MM_PROFILE_ADD(tables, 1);
+            }
+            put_page(pt_page);
             continue;
         }
         if (child) {
-            struct x86_page_table *sub = arch_phys_to_virt(pte & PTE_ADDRESS_MASK);
+            struct x86_page_table *sub = entry_table(pte);
             unmap_runtime_range(sub, shift - PT_INDEX_BITS, va, next, active, user);
             if (!table_empty(sub))
                 continue;
@@ -754,7 +765,7 @@ static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift
         if (active)
             invalidate_page(va);
         if (child || user)
-            put_page(virt_to_page(arch_phys_to_virt(pte & PTE_ADDRESS_MASK)));
+            put_page(entry_page(pte));
     }
 }
 
