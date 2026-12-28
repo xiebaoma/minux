@@ -1,19 +1,21 @@
-# fork 与页表写时复制 · Minux 6.0
+# fork and page-table copy-on-write · Minux 6.0
 
-父进程预写 1 GiB、子进程直接退出时，`fork()` 到 `waitpid()` 的整轮中位耗时从 **90.559 ms 降至 1.762 ms**，加速 **51.39 倍**。父进程从预写 16 MiB 增至 1 GiB 带来的额外耗时从 **89.084 ms 降至 1.424 ms**，减少 **98.40%**。
+English | [简体中文](README.zh-CN.md)
 
-子进程写入的位置决定了需要分离多少张末级页表。预写区按 2 MiB 对齐时，集中写 1024 页耗时 **7.401 ms**，分散到 512 张页表后耗时 **89.901 ms**。写遍 1 GiB 时，两版的耗时差异落在测量波动内。
+With 1 GiB prefaulted in the parent and a child that exits immediately, median `fork()`-to-`waitpid()` cycle time drops from **90.559 ms to 1.762 ms** (**51.39×** speedup). The added latency of scaling the parent's prefaulted mapping from 16 MiB to 1 GiB drops from **89.084 ms to 1.424 ms**, a **98.40%** reduction.
 
-## 复现 6.0
+Where the child writes determines how many leaf page tables must be split. On a 2 MiB-aligned prefaulted region, packed writes to 1024 pages take **7.401 ms**, whereas scattering those writes across 512 page tables takes **89.901 ms**. When writing all of 1 GiB, the difference between the two releases falls within measurement variance.
 
-按[构建指南](../../docs/BUILD.md)准备工具链，在仓库根目录执行以下命令。串口日志供本地汇总使用。
+## Reproducing 6.0
+
+Set up the toolchain per the [build guide](../../docs/BUILD.md) and run the following commands from the repository root. The serial log is saved for local summarization.
 
 ```sh
 mkdir -p build/benchmarks
 make -s -B -f benchmarks/Makefile ARCH=x86_64 X86_QEMU_MEMORY=4G run | tee build/benchmarks/fork.log
 ```
 
-进入 `minux$` 后逐条执行，每次等待提示符返回。前三条测整轮耗时和内核阶段，后两条测只读扫描与写入分布。
+At the `minux$` prompt, run each command one by one, waiting for the prompt to return after each. The first three measure full-cycle latency and kernel phases; the last two measure read-only scans and write layouts.
 
 ```sh
 fork_cow_bench --fixed
@@ -24,30 +26,30 @@ fork_layout_bench
 poweroff
 ```
 
-关机后在宿主机运行以下命令，汇总前三组的单轮中位耗时和页表计数。后两组直接在终端输出中位数，单位为微秒。写入分布的 `mode` 0～3 依次对应直接退出、集中写、分散写和全部写入。
+After shutdown, run the command below on the host to summarize per-cycle median times and page-table counters for the first three runs. The last two print medians directly to the terminal in microseconds. For the write-layout benchmark, `mode` 0–3 correspond to immediate exit, packed writes, scattered writes, and full writes, respectively.
 
 ```sh
 python3 benchmarks/fork/summarize.py build/benchmarks/fork.log
 ```
 
-汇总表中的 `written` 是子进程写入的页数，`dup` 和 `destroy` 分别表示复制和销毁地址空间。页表计数按单轮列出。
+In the summary table, `written` is the number of pages written by the child, and `dup` and `destroy` denote address-space duplication and destruction. Page-table counters are reported per cycle.
 
-每条 `layout` 记录依次给出批号、场景号、整轮纳秒、释放的页表页数和数据页减引用次数。第 0 批用于预热。
+Each `layout` line prints the batch index, mode index, full-cycle nanoseconds, page-table pages freed, and data-page reference puts. Batch 0 is warm-up.
 
-## 测量条件
+## Test setup
 
-- 测试版本为 Minux 6.0（`d8415cc`），对照为 5.1（`72c9792`）。直接退出和固定写入采用 5.1 已发布的基线，读取和写入分布来自两版的串行补测。
-- arm64 macOS、单核 x86-64 QEMU 11.1.3 TCG（q35、4 GiB、默认 CPU、OVMF、USB 启动、无网卡）、4 KiB 页、100 Hz 和 HPET 单调时钟。编译使用 Clang 17、`-O2` 和 Zig 0.15.2。
-- 父进程在计时前对匿名私有映射的每页首字节写入一次。整轮从父进程调用 `fork()` 到 `waitpid()` 回收完成，包含子进程执行和退出。父进程校验与解除映射在计时外。
-- 每组预热一批，轮换场景顺序，再取 11 批。先求批内单轮均值，再取中位数。表中时间单位为 **ms**，差值和倍数用舍入前的数据计算。
+- Measured Minux 6.0 (`d8415cc`) against 5.1 (`72c9792`). Immediate-exit and fixed-write results use the published 5.1 baseline; read-only scan and write-layout results come from sequential supplemental runs on both releases.
+- arm64 macOS, single-core x86-64 QEMU 11.1.3 TCG (q35, 4 GiB, default CPU, OVMF, USB boot, no NIC), 4 KiB pages, 100 Hz, and HPET monotonic clock. Built with Clang 17, `-O2`, and Zig 0.15.2.
+- Before timing, the parent writes the first byte of every page in a private anonymous mapping. Each full cycle spans from `fork()` in the parent until `waitpid()` reaps the child, including child execution and exit. Parent verification and unmapping are outside the timed region.
+- Each test runs one warm-up batch, rotates case order, and then records 11 measured batches. Within each batch we take the per-cycle mean, then report the median across batches. All table times are in **ms**; differences and speedups are computed before rounding.
 
-## 创建和回收
+## Creation and teardown
 
-### 固定映射上的重复 fork
+### Repeated forks on a fixed mapping
 
-`--fixed` 每批 10 轮。方括号为所有正式批均值的最小值和最大值。
+`--fixed` runs 10 cycles per batch. Brackets show the minimum and maximum batch means across all measured batches.
 
-| 预写 MiB | 子进程写入页数 | 5.1 | 6.0 | 加速倍数 |
+| Prefaulted MiB | Child pages written | 5.1 | 6.0 | Speedup |
 | ---: | ---: | ---: | ---: | ---: |
 | 16 | 0 | 1.475 [1.462, 1.521] | 0.339 [0.335, 0.350] | 4.36× |
 | 64 | 0 | 5.701 [5.664, 5.757] | 0.435 [0.431, 0.439] | 13.11× |
@@ -58,15 +60,15 @@ python3 benchmarks/fork/summarize.py build/benchmarks/fork.log
 | 256 | 1024 | 29.239 [29.061, 30.128] | 7.627 [7.598, 7.730] | 3.83× |
 | 1024 | 1024 | 97.241 [96.586, 98.055] | 9.239 [9.181, 9.359] | 10.53× |
 
-8 组中，6.0 最慢一批均快于 5.1 最快一批。按两端样本的极值保守计算，5.1 从 16 MiB 增至 1 GiB 至少增加 88.445 ms，6.0 至多增加 1.583 ms。两项直接退出指标的改善均超过本次测量波动。
+Across all 8 cases, the slowest 6.0 batch is faster than the fastest 5.1 batch. Using conservative bounds from the sample extremes, scaling from 16 MiB to 1 GiB adds at least 88.445 ms on 5.1 and at most 1.583 ms on 6.0. Both immediate-exit improvements exceed the observed measurement variance.
 
-1 GiB 下，写入前 1024 页（4 MiB）相对直接退出的增量由 6.682 ms 增至 7.477 ms，每页由 6.526 µs 增至 7.301 µs。增量包含写缺页、页表分离、数据复制和退出回收。
+At 1 GiB, the incremental cost of writing the first 1024 pages (4 MiB) over immediate exit increases from 6.682 ms to 7.477 ms, or from 6.526 µs to 7.301 µs per page. This increment includes write faults, page-table splits, data copying, and exit teardown.
 
-### 重新预写后的首次与重复 fork
+### First vs. repeated forks after fresh prefault
 
-`--fresh` 每批重新映射并预写。首次只测一轮，重复取后续十轮均值。各列分别取 11 批的中位数。
+`--fresh` creates a new mapping and prefaults it in every batch. The first fork is timed for 1 cycle; repeated forks take the mean of the following 10 cycles. Each column reports the median across 11 batches.
 
-| 预写 MiB | 写入页数 | 5.1 首次 | 6.0 首次 | 5.1 重复 | 6.0 重复 |
+| Prefaulted MiB | Pages written | 5.1 first | 6.0 first | 5.1 repeat | 6.0 repeat |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 16 | 0 | 1.539 | 0.436 | 1.495 | 0.391 |
 | 16 | 1024 | 8.092 | 7.191 | 7.955 | 7.113 |
@@ -77,11 +79,11 @@ python3 benchmarks/fork/summarize.py build/benchmarks/fork.log
 | 1024 | 0 | 93.814 | 2.074 | 92.549 | 1.788 |
 | 1024 | 1024 | 99.800 | 9.495 | 99.359 | 9.244 |
 
-### 复制和销毁地址空间
+### Address-space duplication and destruction
 
-`--profile` 在 `waitpid()` 前后读取 `getrusage(RUSAGE_CHILDREN)`，以差值取得子进程的内核统计。首次与重复的分组同上。写缺页发生在复制和销毁之间。
+`--profile` reads `getrusage(RUSAGE_CHILDREN)` before and after `waitpid()` and takes the delta to obtain per-child kernel statistics. First and repeated groupings match the section above. Write faults occur between duplication and destruction.
 
-| 预写 MiB | 写入页数 | 5.1 首次复制 | 6.0 首次复制 | 5.1 首次销毁 | 6.0 首次销毁 | 5.1 重复复制 | 6.0 重复复制 | 5.1 重复销毁 | 6.0 重复销毁 |
+| Prefaulted MiB | Pages written | 5.1 first dup | 6.0 first dup | 5.1 first destroy | 6.0 first destroy | 5.1 repeat dup | 6.0 repeat dup | 5.1 repeat destroy | 6.0 repeat destroy |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 16 | 0 | 0.821 | 0.156 | 0.638 | 0.098 | 0.813 | 0.147 | 0.634 | 0.090 |
 | 16 | 1024 | 0.825 | 0.154 | 0.762 | 0.370 | 0.820 | 0.148 | 0.753 | 0.366 |
@@ -92,32 +94,32 @@ python3 benchmarks/fork/summarize.py build/benchmarks/fork.log
 | 1024 | 0 | 48.511 | 0.605 | 46.201 | 0.284 | 50.470 | 0.504 | 47.487 | 0.270 |
 | 1024 | 1024 | 50.647 | 0.579 | 45.787 | 0.553 | 50.701 | 0.510 | 46.860 | 0.540 |
 
-### 每轮页表操作
+### Per-cycle page-table operations
 
-各组首次和重复的以下计数一致。统计覆盖子进程的代码和栈等映射。5.1 两种写入量的计数相同，6.0 四档内存的叶项操作相同，但 1 GiB 组多用一张上层页表。
+The counters below are identical for first and repeated forks in every case. They include the child's code, stack, and other mappings. On 5.1, both write counts produce identical counters. On 6.0, leaf-entry operations are identical across all four sizes, while the 1 GiB case allocates one additional upper-level page table.
 
-| 版本 | 预写 MiB | 写入页数 | 复制 / 销毁扫描槽位 | 复制 / 销毁有效叶项访问 | 页表页分配 / 释放 | 数据页增 / 减引用 |
+| Release | Prefaulted MiB | Pages written | Leaf slots scanned (dup / destroy) | Present leaf visits (dup / destroy) | Page-table pages (alloc / free) | Data-page refs (get / put) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 5.1 | 16 | 0 或 1024 | 10240 / 10239 | 8216 / 4108 | 15 / 15 | 4108 / 4108 |
-| 5.1 | 64 | 0 或 1024 | 34816 / 34815 | 32792 / 16396 | 39 / 39 | 16396 / 16396 |
-| 5.1 | 256 | 0 或 1024 | 133120 / 133119 | 131096 / 65548 | 135 / 135 | 65548 / 65548 |
-| 5.1 | 1024 | 0 或 1024 | 526336 / 526335 | 524312 / 262156 | 520 / 520 | 262156 / 262156 |
-| 6.0 | 16、64、256 | 0 | 0 / 1024 | 0 / 504 | 5 / 6 | 0 / 504 |
-| 6.0 | 16、64、256 | 1024 | 0 / 4096 | 0 / 1537 | 5 / 9 | 0 / 1537 |
+| 5.1 | 16 | 0 or 1024 | 10240 / 10239 | 8216 / 4108 | 15 / 15 | 4108 / 4108 |
+| 5.1 | 64 | 0 or 1024 | 34816 / 34815 | 32792 / 16396 | 39 / 39 | 16396 / 16396 |
+| 5.1 | 256 | 0 or 1024 | 133120 / 133119 | 131096 / 65548 | 135 / 135 | 65548 / 65548 |
+| 5.1 | 1024 | 0 or 1024 | 526336 / 526335 | 524312 / 262156 | 520 / 520 | 262156 / 262156 |
+| 6.0 | 16, 64, 256 | 0 | 0 / 1024 | 0 / 504 | 5 / 6 | 0 / 504 |
+| 6.0 | 16, 64, 256 | 1024 | 0 / 4096 | 0 / 1537 | 5 / 9 | 0 / 1537 |
 | 6.0 | 1024 | 0 | 0 / 1024 | 0 / 504 | 6 / 7 | 0 / 504 |
 | 6.0 | 1024 | 1024 | 0 / 4096 | 0 / 1537 | 6 / 10 | 0 / 1537 |
 
-6.0 四档内存下，地址空间复制阶段的叶项扫描和逐数据页增引用均为零。直接退出时，销毁阶段仍访问 504 个有效叶项。默认映射的末端与栈在同一个 2 MiB 区域，子进程写栈会分离这张末级页表（PT）。固定写入前 1024 页的地址也未按 2 MiB 对齐，跨越三张 PT。1 GiB 组退出时释放的 10 张页表包括 6 张上层表、1 张栈所在的 PT 和 3 张写入区 PT。销毁统计只覆盖退出回收，分离时的引用操作在其计时区间外。
+Across all four sizes on 6.0, address-space duplication performs zero leaf-slot scans and zero per-data-page reference increments. On immediate exit, teardown still visits 504 present leaf entries: the end of the default mapping shares a 2 MiB region with the user stack, so writing to the stack in the child splits that leaf page table (PT). The fixed write to the first 1024 pages is also not 2 MiB-aligned and spans three PTs. For the 1 GiB case, the 10 page-table pages freed on exit consist of 6 upper-level tables, 1 stack PT, and 3 PTs covering the written region. Destruction counters cover only exit teardown; reference updates performed during PT splits fall outside that timing window.
 
-## 读取和写入分布
+## Read-only scans and write layouts
 
-每批每种场景运行一个子进程。写入分布测试单独指定对齐地址，便于控制写入触及的末级页表数。
+Each batch runs one child per case. The write-layout benchmark requests an explicit aligned address so it can control how many leaf page tables the writes touch.
 
-### 已预写映射的只读访问
+### Read-only access to prefaulted mappings
 
-`fork_read_bench --large` 每页读取首字节并校验总和。读一遍的整轮计时和连续读两遍的子进程内计时分别采样。每组预热一次后取 11 个子进程的中位数。
+`fork_read_bench --large` reads the first byte of every page and checks the sum. Full-cycle timing for a single pass and in-child timing for two consecutive passes are sampled in separate children. Each size runs one warm-up iteration and reports the median of 11 children.
 
-| 预写 MiB | 5.1 读一遍整轮 | 6.0 读一遍整轮 | 5.1 第一遍 | 6.0 第一遍 | 5.1 第二遍 | 6.0 第二遍 |
+| Prefaulted MiB | 5.1 single-pass cycle | 6.0 single-pass cycle | 5.1 pass 1 | 6.0 pass 1 | 5.1 pass 2 | 6.0 pass 2 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 0.300 | 0.304 | 0.018 | 0.018 | 0.002 | 0.002 |
 | 4 | 0.606 | 0.422 | 0.070 | 0.073 | 0.005 | 0.005 |
@@ -126,21 +128,21 @@ python3 benchmarks/fork/summarize.py build/benchmarks/fork.log
 | 256 | 32.472 | 10.380 | 9.847 | 9.714 | 4.969 | 0.348 |
 | 1024 | 129.800 | 40.979 | 39.166 | 38.809 | 38.548 | 1.530 |
 
-两版所有规模的两遍扫描缺页增量中位数均为 0。计数为每遍前后轻微和重大缺页之和的差值。
+For both releases and all sizes, the median page-fault delta across both passes is 0. Faults are measured as the delta in minor plus major faults before and after each pass.
 
-### 1 GiB 对齐映射上的写入分布
+### Write layouts on an aligned 1 GiB mapping
 
-预写区按 2 MiB 对齐，覆盖 512 张末级页表（PT）。每种场景预热一轮，轮换执行 11 批，每批每种场景一轮。集中写前 1024 页，分散写每张 PT 的前两页。两种写法都只改动 1024 个数据页。全部写入对每个 4 KiB 页的首字节写一次。
+The prefaulted region is 2 MiB-aligned and spans 512 leaf page tables (PTs). Each case runs one warm-up cycle followed by 11 batches with rotated order, one cycle per case per batch. Packed writes touch the first 1024 pages; scattered writes touch the first two pages of every PT. Both modify exactly 1024 data pages. Full writes touch the first byte of every 4 KiB page.
 
-| 场景 | 5.1 整轮 | 6.0 整轮 | 6.0 释放的页表页 | 6.0 写入区复制的 PT |
+| Case | 5.1 cycle | 6.0 cycle | 6.0 page-table pages freed | 6.0 region PTs copied |
 | :--- | ---: | ---: | ---: | ---: |
-| 直接退出 | 90.748 | 0.640 | 7 | 0 |
-| 集中写 1024 页 | 97.377 | 7.401 | 9 | 2 |
-| 分散写 1024 页 | 98.019 | 89.901 | 519 | 512 |
-| 写遍 262144 页 | 1759.456 | 1739.731 | 519 | 512 |
+| Immediate exit | 90.748 | 0.640 | 7 | 0 |
+| Packed write (1024 pages) | 97.377 | 7.401 | 9 | 2 |
+| Scattered write (1024 pages) | 98.019 | 89.901 | 519 | 512 |
+| Full write (262144 pages) | 1759.456 | 1739.731 | 519 | 512 |
 
-同样写 4 MiB，6.0 分散写耗时为集中写的 **12.15 倍**。首次写入每张共享 PT 时都要分离页表，并为其中的有效叶项取得数据页引用。相比 5.1，分散写耗时降低 **8.28%**，全写耗时降低 **1.12%**。
+For the same 4 MiB of writes, scattered writes on 6.0 take **12.15×** as long as packed writes. The first write to each shared PT must split the page table and acquire data-page references for its present leaf entries. Compared with 5.1, scattered writes are **8.28%** faster and full writes are **1.12%** faster.
 
-全写时，5.1 的 11 批耗时范围为 1722.927～1947.030 ms，6.0 为 1726.633～2027.761 ms。中位数差异落在两版的测量波动内。
+For full writes, the 11 batch times range from 1722.927 to 1947.030 ms on 5.1 and from 1726.633 to 2027.761 ms on 6.0. The difference in medians falls within measurement variance across both releases.
 
-表中 PT 复制数根据退出释放的页表页数减去同批直接退出的数量推算。父进程持有原映射直到子进程退出，子进程只写入已有页，期间没有新增或撤销映射。每张分离的私有 PT 在退出时释放一次。11 批的差值一致。5.1 在创建时为所有 PT 分配独立副本，四个场景均覆盖 512 张预写区 PT。
+The copied PT count is derived by subtracting the page-table pages freed on immediate exit in the same batch from the total freed on exit. The parent holds the original mapping until the child exits, and the child only writes to existing pages without adding or removing mappings, so each split private PT is freed once on exit. The delta is identical across all 11 batches. On 5.1, fork allocates private copies of all PTs upfront, covering all 512 PTs of the prefaulted region in all four cases.
