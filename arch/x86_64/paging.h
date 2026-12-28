@@ -19,6 +19,13 @@
 
 struct x86_boot_info;
 struct x86_page_table;
+struct arch_pgd;
+
+/*
+ * Read-only fork prototype for x86 selftests. Like arch_pgd_fork(), but both
+ * roots may only read existing mappings and destroy the entire address space.
+ */
+bool x86_pgd_fork_shared(struct arch_pgd *dst, struct arch_pgd *src);
 
 /*
  * Build the kernel 4-level page tables (high-half direct map plus temporary

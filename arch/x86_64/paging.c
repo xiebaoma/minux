@@ -24,6 +24,7 @@
 #define PTE_LARGE (UINT64_C(1) << 7)
 #define PTE_PAT_4K (UINT64_C(1) << 7)
 #define PTE_COW (UINT64_C(1) << 9) /* Available to software. */
+#define PDE_SHARED (UINT64_C(1) << 10) /* Read-only PDE pointing to a shared PT. */
 #define PTE_PAT_LARGE (UINT64_C(1) << 12)
 #define PTE_NX (UINT64_C(1) << 63)
 #define PTE_ADDRESS_MASK UINT64_C(0x000ffffffffff000)
@@ -399,7 +400,7 @@ static bool map_runtime_leaf(struct x86_page_table *table, uintptr_t va, unsigne
         return true;
     }
     if (pte & PTE_PRESENT) {
-        if ((pte & (PTE_USER | PTE_LARGE)) != user)
+        if ((pte & (PTE_USER | PTE_LARGE | PDE_SHARED)) != user)
             return false;
         return map_runtime_leaf(arch_phys_to_virt(pte & PTE_ADDRESS_MASK), va,
                                 shift - PT_INDEX_BITS, leaf_shift, leaf);
@@ -454,6 +455,7 @@ static const uint64_t *find_user_leaf(const struct arch_pgd *pgd, uintptr_t va,
 
     const struct x86_page_table *table = &pgd->root;
     unsigned int permissions = VM_ACCESS_MASK;
+    bool shared = false;
 
     for (unsigned int shift = X86_PML4_SHIFT;; shift -= PT_INDEX_BITS) {
         const uint64_t *slot = &table->entries[table_index(va, shift)];
@@ -467,11 +469,14 @@ static const uint64_t *find_user_leaf(const struct arch_pgd *pgd, uintptr_t va,
             permissions &= ~VM_EXEC;
         if (shift == PAGE_SHIFT) {
             if (access)
-                *access = permissions | ((entry & PTE_COW) ? PGD_COW : 0);
+                *access = permissions | (!shared && (entry & PTE_COW) ? PGD_COW : 0);
             return slot;
         }
         if (entry & PTE_LARGE)
             return NULL;
+        /* Leaf COW would modify the shared PT in place. */
+        if (entry & PDE_SHARED)
+            shared = true;
         table = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
     }
 }
@@ -484,57 +489,102 @@ struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
     return entry ? virt_to_page(arch_phys_to_virt(*entry & PTE_ADDRESS_MASK)) : NULL;
 }
 
-/*
- * Downgrade a writable user leaf to read-only and tag it with PTE_COW for fork.
- * Purely read-only (and already COW-tagged) leaves are preserved unchanged.
- */
-static uint64_t write_protect(uint64_t entry)
+static uint64_t write_protect(uint64_t entry, unsigned int shift)
 {
+    if (shift == X86_LARGE_PAGE_SHIFT)
+        return (entry & ~PTE_WRITABLE) | PDE_SHARED;
+    /* A genuinely read-only leaf must never acquire a COW tag. */
     return (entry & PTE_WRITABLE) ? (entry & ~PTE_WRITABLE) | PTE_COW : entry;
 }
 
-/*
- * Recursively clone user-half page tables from @entry into @dst for fork.
- * Intermediate tables are freshly allocated for the child, while 4 KiB leaf
- * frames are shared with bumped refcounts and COW write protection.
- * Only @dst is mutated here so @src remains intact if an OOM aborts fork.
- */
-static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift)
+static bool get_user_frame(uint64_t leaf)
+{
+    BUG_ON(!(leaf & PTE_USER));
+    if (!get_page(virt_to_page(arch_phys_to_virt(leaf & PTE_ADDRESS_MASK))))
+        return false;
+    MM_PROFILE_ADD(present_visits, 1);
+    MM_PROFILE_ADD(refs, 1);
+    return true;
+}
+
+/* Each address space owns a reference to every present frame, even in a shared PT. */
+static void put_pt_frames(const struct x86_page_table *pt, unsigned int end)
+{
+    for (unsigned int i = 0; i < end; i++) {
+        uint64_t leaf = pt->entries[i];
+
+        MM_PROFILE_ADD(leaf_slots, 1);
+        if (!(leaf & PTE_PRESENT))
+            continue;
+        put_page(virt_to_page(arch_phys_to_virt(leaf & PTE_ADDRESS_MASK)));
+        MM_PROFILE_ADD(present_visits, 1);
+        MM_PROFILE_ADD(refs, 1);
+    }
+}
+
+static bool get_user_pt(const struct x86_page_table *pt)
+{
+    struct page *page = virt_to_page(pt);
+
+    if (!get_page(page))
+        return false;
+    for (unsigned int i = 0; i < PT_ENTRIES; i++) {
+        uint64_t leaf = pt->entries[i];
+
+        MM_PROFILE_ADD(leaf_slots, 1);
+        if (!(leaf & PTE_PRESENT))
+            continue;
+        if (!get_user_frame(leaf)) {
+            put_pt_frames(pt, i);
+            put_page(page);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Clone private upper levels down to the selected write-protection level. */
+static bool clone_user_entry(uint64_t *dst, uint64_t entry, unsigned int shift,
+                             unsigned int protect_shift)
 {
     if (shift == PAGE_SHIFT)
         MM_PROFILE_ADD(leaf_slots, 1);
     if (!(entry & PTE_PRESENT))
         return true;
     BUG_ON(!(entry & PTE_USER));
-    void *mapped = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
+    BUG_ON(shift > PAGE_SHIFT && (entry & PTE_LARGE));
+    const void *mapped = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
 
-    if (shift == PAGE_SHIFT) {
-        if (!get_page(virt_to_page(mapped)))
+    if (shift == protect_shift) {
+        bool held = shift == PAGE_SHIFT ? get_user_frame(entry) : get_user_pt(mapped);
+
+        if (!held)
             return false;
-        MM_PROFILE_ADD(present_visits, 1);
-        MM_PROFILE_ADD(refs, 1);
-        *dst = write_protect(entry);
+        *dst = write_protect(entry, shift);
         return true;
     }
-    BUG_ON(entry & PTE_LARGE);
+    /* A private clone would write-protect leaves still used by another root. */
+    if (entry & PDE_SHARED)
+        return false;
     struct page *page = alloc_pages(0);
 
     if (!page)
         return false;
     struct x86_page_table *child = memset(page_address(page), 0, PAGE_SIZE);
-    MM_PROFILE_ADD(tables, 1);
     const struct x86_page_table *source = mapped;
+    MM_PROFILE_ADD(tables, 1);
 
     /* Attach the child table before copying so a failed fork can free it. */
     *dst = page_to_phys(page) | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
     for (unsigned int i = 0; i < PT_ENTRIES; i++) {
-        if (!clone_user_entry(&child->entries[i], source->entries[i], shift - PT_INDEX_BITS))
+        if (!clone_user_entry(&child->entries[i], source->entries[i], shift - PT_INDEX_BITS,
+                              protect_shift))
             return false;
     }
     return true;
 }
 
-static void protect_user_entry(uint64_t *slot, unsigned int shift)
+static void protect_user_entry(uint64_t *slot, unsigned int shift, unsigned int protect_shift)
 {
     uint64_t entry = *slot;
 
@@ -542,40 +592,54 @@ static void protect_user_entry(uint64_t *slot, unsigned int shift)
         MM_PROFILE_ADD(leaf_slots, 1);
     if (!(entry & PTE_PRESENT))
         return;
-    if (shift == PAGE_SHIFT) {
-        MM_PROFILE_ADD(present_visits, 1);
-        MM_PROFILE_ADD(writable, !!(entry & PTE_WRITABLE));
-        *slot = write_protect(entry);
+    if (shift == protect_shift) {
+        if (shift == PAGE_SHIFT) {
+            MM_PROFILE_ADD(present_visits, 1);
+            MM_PROFILE_ADD(writable, !!(entry & PTE_WRITABLE));
+        }
+        *slot = write_protect(entry, shift);
         return;
     }
     struct x86_page_table *child = arch_phys_to_virt(entry & PTE_ADDRESS_MASK);
 
     for (unsigned int i = 0; i < PT_ENTRIES; i++)
-        protect_user_entry(&child->entries[i], shift - PT_INDEX_BITS);
+        protect_user_entry(&child->entries[i], shift - PT_INDEX_BITS, protect_shift);
 }
 
-bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
+static bool fork_user_tables(struct arch_pgd *dst, struct arch_pgd *src, unsigned int protect_shift)
 {
     const unsigned int half = PT_ENTRIES / 2;
 
     for (unsigned int i = 0; i < half; i++) {
         BUG_ON(dst->root.entries[i]);
-        if (!clone_user_entry(&dst->root.entries[i], src->root.entries[i], X86_PML4_SHIFT))
+        if (!clone_user_entry(&dst->root.entries[i], src->root.entries[i], X86_PML4_SHIFT,
+                              protect_shift))
             return false;
     }
     /* Commit the parent's write protection after the entire user half is cloned. */
     for (unsigned int i = 0; i < half; i++)
-        protect_user_entry(&src->root.entries[i], X86_PML4_SHIFT);
+        protect_user_entry(&src->root.entries[i], X86_PML4_SHIFT, protect_shift);
     if (pgd_active(src))
         write_cr3(pgd_phys(src));
     return true;
 }
 
+bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src)
+{
+    return fork_user_tables(dst, src, PAGE_SHIFT);
+}
+
+bool x86_pgd_fork_shared(struct arch_pgd *dst, struct arch_pgd *src)
+{
+    return fork_user_tables(dst, src, X86_LARGE_PAGE_SHIFT);
+}
+
 void arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
 {
-    uint64_t *entry = (uint64_t *)find_user_leaf(pgd, va, NULL);
+    unsigned int access;
+    uint64_t *entry = (uint64_t *)find_user_leaf(pgd, va, &access);
 
-    BUG_ON(!entry || !(*entry & PTE_COW));
+    BUG_ON(!entry || !(access & PGD_COW));
     *entry = page_to_phys(page) | (*entry & ~(PTE_ADDRESS_MASK | PTE_COW)) | PTE_WRITABLE;
     if (pgd_active(pgd))
         invalidate_page(va);
@@ -620,7 +684,16 @@ static void unmap_runtime_range(struct x86_page_table *table, unsigned int shift
         BUG_ON(!!(pte & PTE_USER) != user);
         bool child = shift > PAGE_SHIFT && !(pte & PTE_LARGE);
 
-        if (child) {
+        if (child && (pte & PDE_SHARED)) {
+            /* Tear down only this inactive root's PDE. Never clear a shared PTE. */
+            BUG_ON(active || !user || shift != X86_LARGE_PAGE_SHIFT ||
+                   (va % span && va != X86_USER_BASE) || next % span);
+            struct x86_page_table *pt = arch_phys_to_virt(pte & PTE_ADDRESS_MASK);
+
+            put_pt_frames(pt, PT_ENTRIES);
+            if (page_ref_count(virt_to_page(pt)) == 1)
+                MM_PROFILE_ADD(tables, 1);
+        } else if (child) {
             struct x86_page_table *sub = arch_phys_to_virt(pte & PTE_ADDRESS_MASK);
             unmap_runtime_range(sub, shift - PT_INDEX_BITS, va, next, active, user);
             if (!table_empty(sub))
