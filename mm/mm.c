@@ -75,9 +75,8 @@ struct mm_struct *mm_dup(struct mm_struct *src)
 			goto fail;
 	}
 	/*
-	 * Clone user subtables into the empty dst->pgd, share data pages via
-	 * refcounts, and write-protect both sides for COW. On failure, @src
-	 * remains unmodified and mm_destroy() reclaims any partial clone.
+	 * Clone user mappings into the empty dst->pgd with COW protection.
+	 * On failure, @src remains unmodified and mm_destroy() reclaims @dst.
 	 */
 	if (!arch_pgd_fork(dst->pgd, src->pgd))
 		goto fail;
@@ -305,31 +304,6 @@ struct page *mm_populate_page(struct mm_struct *mm, uintptr_t addr)
 }
 
 /*
- * Break COW on a write to @addr. If @old is still shared, copy it into a new
- * frame; otherwise reuse @old in place. The architecture makes the leaf
- * private before installing the page.
- */
-static struct page *resolve_cow(struct mm_struct *mm, uintptr_t addr, struct page *old)
-{
-	struct page *page = old;
-
-	if (page_ref_count(old) > 1) {
-		page = alloc_pages(0);
-		if (!page)
-			return NULL;
-		memcpy(page_address(page), page_address(old), PAGE_SIZE);
-	}
-	if (!arch_pgd_resolve_cow(mm->pgd, addr, page)) {
-		if (page != old)
-			put_page(page);
-		return NULL;
-	}
-	if (page != old)
-		put_page(old);
-	return page;
-}
-
-/*
  * Resolve @addr to a backing page usable with @access, performing COW or
  * anonymous demand-zero allocation when permitted.
  *
@@ -349,7 +323,7 @@ static struct page *resolve_user_page(struct mm_struct *mm, uintptr_t addr,
 	page = arch_pgd_user_page(mm->pgd, addr, &mapped_access);
 	if (page && (access & VM_WRITE) && (mapped_access & PGD_COW) &&
 	    ((mapped_access | VM_WRITE) & access) == access) {
-		page = resolve_cow(mm, addr, page);
+		page = arch_pgd_resolve_cow(mm->pgd, addr);
 		if (page)
 			task_account_fault(mm, false);
 		return page;

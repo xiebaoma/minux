@@ -54,11 +54,11 @@ bool arch_pgd_unmap_range(struct arch_pgd *pgd, uintptr_t start, uintptr_t end);
  */
 bool arch_pgd_fork(struct arch_pgd *dst, struct arch_pgd *src);
 /*
- * Replace a COW leaf at @va with the caller-prepared private @page, restore
- * write permission, and flush translations. Return false if the PT could
- * not be made private. Data page references are managed by the caller.
+ * Break COW on the present user mapping at @va, copying any shared page table
+ * or data frame, restoring write permission, and flushing translations.
+ * Returns the writable backing page, or NULL on allocation failure.
  */
-bool arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page);
+struct page *arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va);
 #define PGD_COW (1U << 4)
 /*
  * Borrow the user page mapped at @va. When non-NULL, *@access receives the

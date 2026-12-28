@@ -499,18 +499,29 @@ struct page *arch_pgd_user_page(const struct arch_pgd *pgd, uintptr_t va,
 	return virt_to_page(arch_phys_to_virt(pte_phys(pte)));
 }
 
-bool arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va, struct page *page)
+struct page *arch_pgd_resolve_cow(struct arch_pgd *pgd, uintptr_t va)
 {
 	u64 *entry = (u64 *)sv39_find_leaf(&pgd->root, va, NULL);
+	struct page *old, *page;
 	u64 flags;
 
 	BUG_ON(va >= SV39_LOW_END || !entry || !(*entry & PTE_COW));
+	old = virt_to_page(arch_phys_to_virt(pte_phys(*entry)));
+	page = old;
+	if (page_ref_count(old) > 1) {
+		page = alloc_pages(0);
+		if (!page)
+			return NULL;
+		memcpy(page_address(page), page_address(old), PAGE_SIZE);
+	}
 	flags = *entry & ~((PTE_PPN_MASK << PTE_PPN_SHIFT) | PTE_COW);
 	*entry = pte_encode_pa(page_to_phys(page)) | flags | SV39_WRITE | PTE_DIRTY;
 	asm volatile("sfence.vma %0, zero" : : "r"(va) : "memory");
 	if (flags & SV39_EXEC)
 		asm volatile("fence.i" : : : "memory");
-	return true;
+	if (page != old)
+		put_page(old);
+	return page;
 }
 
 bool sv39_enable(u64 root_pa)
