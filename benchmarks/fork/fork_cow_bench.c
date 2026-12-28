@@ -1,4 +1,4 @@
-/* 用户态 fork、写时复制和进程回收测试，运行方法见 benchmarks/README.md。 */
+/* 用户态 fork、写时复制和进程回收测试，运行方法见 benchmarks/fork/README.md。 */
 #include "fork_common.h"
 #include <sys/resource.h>
 
