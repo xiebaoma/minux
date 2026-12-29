@@ -6,6 +6,8 @@ English | [简体中文](README.zh-CN.md)
 
 The program embeds a fixed-seed (`0x564d415f32303236`) SplitMix64 generator that deterministically builds **a single large, irregular, strictly non-overlapping VMA dataset** (default `32768` VMAs; configurable up to `65536` via `--vmas N`). On systems that expose `/proc/<pid>/maps` (Minux and Linux), warm-up and teardown phases verify every VMA interval against the kernel's live map. On Minux, `getrusage(RUSAGE_CHILDREN)` (`MINUX_RUSAGE_BASE`) additionally records kernel `mm_dup` and `mm_destroy` phase latencies during `fork`.
 
+On the `32,768`-VMA irregular shuffled dataset, replacing Minux's address-sorted doubly linked list (`e1aa987`) with an **augmented AVL tree** (`6fa9bce`, tracking `height`, `min_start`, `max_end`, and subtree `max_gap`) yields **67×–722× speedups** across all lookup and update workloads, cuts full 11-batch wall time from **2m 03s to under 10s**, and collapses core IQR dispersion from **34%–42% down to 1.8%–10.1%**.
+
 ## Running
 
 ### Inspecting the dataset
@@ -32,12 +34,10 @@ make -s -f benchmarks/Makefile BENCH=vma ARCH=riscv check
 make -s -f benchmarks/Makefile BENCH=vma VMAS=65536 check
 ```
 
-Smoke logs go to `build/benchmarks/vma/<arch>/smoke.log`; full logs go to `build/benchmarks/vma/<arch>/serial.log`. When comparing the linked list against an augmented AVL tree, save the baseline log and run `--compare` (which verifies identical `vmas`, `span_pages`, and `seed`):
+Smoke logs go to `build/benchmarks/vma/<arch>/smoke.log`; full logs go to `build/benchmarks/vma/<arch>/serial.log`. Compare two saved logs with `--compare` (which verifies identical `vmas`, `span_pages`, and `seed`):
 
 ```sh
-cp build/benchmarks/vma/x86_64/serial.log build/benchmarks/vma/x86_64/baseline-list.log
-# After switching to the augmented AVL tree and re-running check:
-python3 benchmarks/vma/summarize.py build/benchmarks/vma/x86_64/baseline-list.log --compare build/benchmarks/vma/x86_64/serial.log
+python3 benchmarks/vma/summarize.py build/benchmarks/vma/x86_64/baseline-list.log --compare build/benchmarks/vma/x86_64/avl.log
 ```
 
 You can also boot interactively (`make -f benchmarks/Makefile BENCH=vma run`) or on real x86-64 hardware and invoke `vma_bench`, `vma_bench --smoke`, or `vma_bench --dump-dataset` at the `minux$` prompt.
@@ -80,14 +80,43 @@ The dataset stores page-relative non-overlapping intervals `(start_page, len_pag
 
 Every batch rebuilds the arena in the same shuffled `insert_order[]` and tears it down at batch end. Batch 0 warms up and verifies all 32,768 `[start, end)` ranges via `/proc/<pid>/maps`; batches 1–11 rotate driver order.
 
-## Linked-list baseline (before augmented AVL tree)
+## Linked list vs. augmented AVL tree
 
 ### Test setup
 
-- **Minux linked-list baseline**: branch `vma` (`mm->vmas` sorted doubly linked list), arm64 macOS 15.7.4 host, single-core x86-64 QEMU 11.1.3 TCG (`q35`, `256M`, default CPU, OVMF, USB boot, no NIC), 4 KiB pages, 100 Hz, HPET monotonic clock, Apple Clang 17.0.0 (`-O2`) + Zig linker. Raw serial log saved at `build/benchmarks/vma/x86_64/baseline-list.log`.
+- **Kernels compared**: doubly linked list baseline `e1aa987` (`sizeof(struct vm_area_struct) = 48 B`, 64 B slab class) vs. augmented AVL tree `6fa9bce` (`sizeof(struct vm_area_struct) = 80 B`, 128 B slab class).
+- **Environment**: arm64 macOS 15.7.4 host, single-core x86-64 QEMU 11.1.3 TCG (`q35`, `256M`, default CPU, OVMF, USB boot, no NIC), 4 KiB pages, 100 Hz, HPET monotonic clock, Apple Clang 17.0.0 (`-O2`) + Zig linker. Identical `vma_bench` binary, dataset, and 11-batch methodology across both runs. Raw serial logs saved at `build/benchmarks/vma/x86_64/baseline-list.log` and `build/benchmarks/vma/x86_64/avl.log`.
 - **macOS reference**: native execution on the same arm64 macOS 15.7.4 host over the exact same 32,768-VMA dataset (XNU kernel, 16 KiB pages, single-batch smoke reference saved at `build/benchmarks/vma/host/macos-smoke-ref.log`).
 
-### Minux x86-64 QEMU linked-list baseline (32,768 irregular VMAs, 11 batches, `ns/op`)
+### Summary comparison (32,768 irregular VMAs, 11-batch median, `ns/op`)
+
+| Workload | Linked list (`e1aa987`) | Augmented AVL (`6fa9bce`) | Speedup | List IQR | AVL IQR |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `find_gap` | 449,823.2 | **623.3** | **721.69×** | 42.4% | **3.1%** |
+| `fault` | 463,675.8 | **6,886.7** | **67.33×** | 41.5% | **1.8%** |
+| `map_auto` | 273,796.9 | **1,675.8** | **163.38×** | 34.3% | **7.0%** |
+| `map_hint` | 463,066.4 | **1,203.1** | **384.89×** | 36.2% | **10.1%** |
+| `unmap` | 905,613.3 | **2,226.6** | **406.73×** | 36.2% | **3.0%** |
+| `split` | 910,230.5 | **2,144.5** | **424.44×** | 36.2% | **4.4%** |
+| `fork` | 9,937,300.0 | **9,556,300.0** | **1.04×** | 12.6% | **1.7%** |
+| `mm_dup` | 3,380,200.0 | **4,400,800.0** | 0.77× | 12.8% | **5.9%** |
+| `mm_destroy` | 4,293,100.0 | **5,033,700.0** | 0.85× | 1.0% | **1.3%** |
+
+### Augmented AVL tree breakdown (`6fa9bce`, 11 batches, `ns/op`)
+
+| Workload | Median | `[p25, p75]` | `[min, max]` | `iqr_pct` | `span_pct` |
+| :--- | ---: | --- | --- | ---: | ---: |
+| `find_gap` | **623.3** | [616.9, 636.2] | [586.2, 653.8] | 3.1% | 10.8% |
+| `fault` | **6,886.7** | [6,828.1, 6,949.2] | [6,710.9, 7,125.0] | 1.8% | 6.0% |
+| `map_auto` | **1,675.8** | [1,617.2, 1,734.4] | [1,523.4, 1,773.4] | 7.0% | 14.9% |
+| `map_hint` | **1,203.1** | [1,175.8, 1,296.9] | [1,078.1, 1,335.9] | 10.1% | 21.4% |
+| `unmap` | **2,226.6** | [2,191.4, 2,257.8] | [2,007.8, 2,261.7] | 3.0% | 11.4% |
+| `split` | **2,144.5** | [2,078.1, 2,171.9] | [2,054.7, 2,238.3] | 4.4% | 8.6% |
+| `fork` | **9,556,300** | [9,485,300, 9,649,000] | [9,402,000, 9,734,300] | 1.7% | 3.5% |
+| `mm_dup` | **4,400,800** | [4,314,200, 4,573,100] | [4,301,700, 4,638,500] | 5.9% | 7.7% |
+| `mm_destroy` | **5,033,700** | [4,998,500, 5,066,100] | [4,964,800, 5,151,300] | 1.3% | 3.7% |
+
+### Linked-list baseline breakdown (`e1aa987`, 11 batches, `ns/op`)
 
 | Workload | Median | `[p25, p75]` | `[min, max]` | `iqr_pct` | `span_pct` |
 | :--- | ---: | --- | --- | ---: | ---: |
@@ -101,15 +130,23 @@ Every batch rebuilds the arena in the same shuffled `insert_order[]` and tears i
 | `mm_dup` | **3,380,200** | [3,012,800, 3,445,200] | [2,991,100, 3,461,900] | 12.8% | 13.9% |
 | `mm_destroy` | **4,293,100** | [4,263,100, 4,307,100] | [4,226,500, 4,338,400] | 1.0% | 2.6% |
 
-#### Baseline and dispersion findings
+### Analysis
 
-1. **Severe random pointer-chasing penalty**: 32,768 VMA nodes occupy ~529 slab pages (~2.12 MiB). After shuffled insertion, traversing the linked list in address order jumps across hundreds of slab pages: single lookups (`find_gap`/`fault`/`map_hint`) take **290–464 µs/op**, while `unmap` and `split` take **590–910 µs/op** (~1 ms/op) because `mm_munmap()` walks `mm->vmas` twice.
-2. **Bimodal physical-locality sensitivity (34%–42% IQR)**: The 11 batches split cleanly in lockstep across every parent-traversing workload: batches `{1, 7, 8, 10, 11}` cluster tightly at the lower tier (`find_gap` 289–295 µs, `unmap` 588–605 µs, `mm_dup` 2.99–3.05 ms — only 2%–3% spread within the tier), while batches `{2, 3, 4, 5, 6, 9}` jump ~1.55× in unison (`find_gap` 450–520 µs, `unmap` 906–1,017 µs, `mm_dup` 3.38–3.46 ms). Meanwhile `mm_destroy` (freeing the child's freshly allocated list) stays flat at `4.29 ms` (**1.0% IQR**). At 2.12 MiB, the 529 parent slab pages straddle a single x86-64 2 MiB direct-map page / QEMU SoftMMU TLB boundary, making linear list walks sensitive to buddy physical page scattering. An augmented AVL tree visits only ~15 nodes per operation, which should sharply reduce both median latency and locality-induced dispersion.
+1. **Order-of-magnitude $O(N) \to O(\log N)$ gains**:
+   - `find_gap` drops from `449.8 µs` to **`0.62 µs`** (**721.7×**), `fault` drops from `463.7 µs` to **`6.89 µs`** (**67.3×**), `map_auto` leverages subtree `max_gap` pruning to drop from `273.8 µs` to **`1.68 µs`** (**163.4×**), and `map_hint` / `unmap` / `split` all fall into **`1.20–2.23 µs`** (**385×–424×**).
+   - Even comparing conservative extremes (slowest AVL batch vs. fastest linked-list batch), speedups remain **42×–442×** across all six lookup and update workloads.
+2. **Elimination of bimodal physical-locality dispersion**:
+   - The linked list traversed ~529 scattered slab pages (2.12 MiB), straddling a 2 MiB direct-map page / QEMU SoftMMU TLB boundary and causing lockstep bimodal swings (`290 µs` vs. `480 µs`, 34%–42% IQR).
+   - The augmented AVL tree touches only ~15 nodes per operation, removing that TLB sensitivity and reducing IQR to **`1.8%–10.1%`** (`find_gap` 3.1%, `fault` 1.8%, `unmap` 3.0%, `split` 4.4%, `fork` 1.7%).
+3. **`fork` vs. larger VMA node size**:
+   - Adding tree links, height, and augmented subtree bounds expands `struct vm_area_struct` from 48 B (64 B slab class, ~529 pages) to 80 B (128 B slab class, ~1,058 pages). Although `vma_clone_tree()` clones the tree shape directly in $O(N)$ without rotations, allocating and freeing twice as many slab pages raises `mm_dup` by 30.2% (`3.38 → 4.40 ms`) and `mm_destroy` by 17.3% (`4.29 → 5.03 ms`).
+   - End-to-end **`fork` is still 1.04× faster** (`9.94 → 9.56 ms`, IQR 12.6% → 1.7%): before `_exit(0)`, the child takes a COW fault on its user stack (`0x7fffffff8000`, the very last VMA). On the linked list, that single fault walked all 32,768 nodes (~2.15 ms); on the AVL tree it takes microseconds, more than offsetting the heavier `mm_dup + mm_destroy`.
 
 ### macOS arm64 native reference (same 32,768 irregular VMAs, single-batch smoke `ns/op`)
 
-| `find_gap` | `fault` | `map_auto` | `map_hint` | `unmap` | `split` | `fork` |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 404 | 2,613 | 289 | 165,367 | 48,809 | 57,035 | 2,642,400,400 |
+| Platform | `find_gap` | `fault` | `map_auto` | `map_hint` | `unmap` | `split` | `fork` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Minux x86-64 QEMU (augmented AVL) | 623 | 6,887 | 1,676 | **1,203** | **2,227** | **2,145** | **9,556,300** |
+| macOS arm64 native (XNU, 16 KiB pages) | **404** | **2,613** | **289** | 165,367 | 48,809 | 57,035 | 2,642,400,400 |
 
-- Pure lookups (`find_gap` 404 ns, `fault` 2.61 µs) show XNU's $O(\log N)$ red-black tree, while XNU's fragmented hole-list maintenance and `vm_map_fork` degrade heavily at 32,768 fragmented VMAs (2.64 s per `fork`). Use the same-configuration Minux x86-64 QEMU linked-list log (`baseline-list.log`) as the primary reference when evaluating Minux's augmented AVL tree.
+- With the augmented AVL tree, Minux under pure-software QEMU TCG reaches `623 ns` on `find_gap` (within 1.5× of native Apple Silicon macOS at `404 ns`), and beats native macOS by **22×–276×** on fragmented `map_hint`, `unmap`, `split`, and `fork`.
