@@ -8,6 +8,7 @@
 #include <minux/page.h>
 #include <minux/slab.h>
 #include <minux/string.h>
+#include "dcache.h"
 
 /* 串行化名字空间挂载、目录项缓存、路径查找、inode 缓存更新和 ramfs 文件修改。 */
 static struct spinlock fs_lock = SPINLOCK_INIT;
@@ -15,75 +16,6 @@ static unsigned long next_vfs_dev = VFS_PIPE_DEV;
 
 struct path vfs_root;
 struct inode *root_inode;
-
-static void dentry_free_unattached(struct dentry *dentry)
-{
-	if (!dentry)
-		return;
-	if (dentry->name != dentry->iname)
-		kfree(dentry->name);
-	kfree(dentry);
-}
-
-static struct dentry *dentry_alloc(const char *name, size_t len)
-{
-	struct dentry *dentry = kzalloc(sizeof(*dentry));
-
-	if (!dentry)
-		return NULL;
-	if (len >= DNAME_INLINE_LEN) {
-		dentry->name = kmalloc(len + 1);
-		if (!dentry->name) {
-			kfree(dentry);
-			return NULL;
-		}
-	} else {
-		dentry->name = dentry->iname;
-	}
-	INIT_LIST_HEAD(&dentry->children);
-	INIT_LIST_HEAD(&dentry->sibling);
-	dentry->namelen = len;
-	dentry->refs = 1;
-	if (len)
-		memcpy(dentry->name, name, len);
-	dentry->name[len] = '\0';
-	return dentry;
-}
-
-static struct dentry *dentry_get_locked(struct dentry *dentry)
-{
-	if (dentry) {
-		BUG_ON(!dentry->refs);
-		dentry->refs++;
-	}
-	return dentry;
-}
-
-static void inode_maybe_evict_locked(struct inode *node)
-{
-	if (node && !node->nlink && !node->open_refs && node->evict)
-		node->evict(node);
-}
-
-static void dentry_put_locked(struct dentry *dentry)
-{
-	while (dentry) {
-		struct dentry *parent;
-
-		BUG_ON(!dentry->refs);
-		if (--dentry->refs)
-			return;
-		BUG_ON(dentry->hashed || !list_empty(&dentry->children) || dentry->mounted);
-		parent = dentry->parent;
-		if (parent && dentry->inode->revalidate) {
-			BUG_ON(!dentry->inode->open_refs);
-			dentry->inode->open_refs--;
-			inode_maybe_evict_locked(dentry->inode);
-		}
-		dentry_free_unattached(dentry);
-		dentry = parent;
-	}
-}
 
 static void path_get_locked(const struct path *path)
 {
@@ -109,88 +41,6 @@ static void path_put_locked(struct path *path)
 		}
 	}
 	*path = (struct path){ 0 };
-}
-
-static void dentry_attach(struct dentry *parent, struct dentry *dentry, struct inode *inode)
-{
-	dentry->inode = inode;
-	dentry->parent = dentry_get_locked(parent);
-	dentry->hashed = true;
-	if (inode->revalidate)
-		inode->open_refs++;
-	list_add_tail(&dentry->sibling, &parent->children);
-}
-
-static void dentry_unhash_locked(struct dentry *dentry)
-{
-	if (!dentry || !dentry->hashed)
-		return;
-	BUG_ON(!list_empty(&dentry->children) || dentry->mounted);
-	if (dentry->inode->revalidate)
-		dentry->inode->nlink = 0;
-	dentry->hashed = false;
-	list_del_init(&dentry->sibling);
-	dentry_put_locked(dentry);
-}
-
-static void dentry_move_locked(struct dentry *dentry, struct dentry *new_parent,
-			       const char *new_name, size_t new_len, char *long_name)
-{
-	struct dentry *old_parent = dentry->parent;
-
-	BUG_ON(!dentry->hashed || !old_parent);
-	if (old_parent != new_parent) {
-		list_del(&dentry->sibling);
-		dentry->parent = dentry_get_locked(new_parent);
-		list_add_tail(&dentry->sibling, &new_parent->children);
-		dentry_put_locked(old_parent);
-	}
-	if (dentry->name != dentry->iname)
-		kfree(dentry->name);
-	if (long_name) {
-		memcpy(long_name, new_name, new_len);
-		long_name[new_len] = '\0';
-		dentry->name = long_name;
-	} else {
-		memcpy(dentry->iname, new_name, new_len);
-		dentry->iname[new_len] = '\0';
-		dentry->name = dentry->iname;
-	}
-	dentry->namelen = new_len;
-}
-
-static struct dentry *dentry_find_cached(const struct dentry *dir, const char *name, size_t len)
-{
-	struct dentry *child;
-
-	list_for_each_entry(child, &dir->children, sibling)
-		if (child->namelen == len && !memcmp(child->name, name, len))
-			return child;
-	return NULL;
-}
-
-static void dentry_unhash_tree_locked(struct dentry *root)
-{
-	struct dentry *node = root;
-
-	while (node) {
-		if (!list_empty(&node->children)) {
-			node = list_first_entry(&node->children, struct dentry, sibling);
-			continue;
-		}
-		if (node == root)
-			break;
-		struct dentry *parent = node->parent;
-
-		dentry_unhash_locked(node);
-		node = parent;
-	}
-	if (root->parent)
-		dentry_unhash_locked(root);
-	else {
-		root->hashed = false;
-		dentry_put_locked(root);
-	}
 }
 
 static struct vfsmount *alloc_vfsmount(struct inode *root, void (*release)(struct inode *))
@@ -379,12 +229,9 @@ void vfs_invalidate_child(const struct path *dir, const char *name, size_t len)
 {
 	unsigned long irq = spin_lock_irqsave(&fs_lock);
 	struct path path = *dir;
-	struct dentry *child;
 
 	follow_mounts(&path);
-	child = dentry_find_cached(path.dentry, name, len);
-	if (child && child->inode->revalidate && !child->inode->revalidate(child->inode))
-		dentry_unhash_tree_locked(child);
+	dentry_invalidate_child_locked(path.dentry, name, len);
 	spin_unlock_irqrestore(&fs_lock, irq);
 }
 
@@ -400,44 +247,6 @@ static void step_up(struct path *cur, const struct path *root)
 		cur->dentry = cur->mnt->mountpoint;
 		cur->mnt = cur->mnt->parent;
 	}
-}
-
-static int lookup_child_locked(struct dentry *parent, const char *name, size_t len,
-			       struct dentry **out)
-{
-	struct inode *dir = parent->inode;
-	struct dentry *child = dentry_find_cached(parent, name, len);
-	struct inode *inode;
-	int err;
-
-	if (dir->revalidate && !dir->revalidate(dir))
-		return -ENOENT;
-	if (child) {
-		if (!child->inode->revalidate || child->inode->revalidate(child->inode)) {
-			*out = child;
-			return 0;
-		}
-		dentry_unhash_tree_locked(child);
-	}
-	err = dir->lookup(dir, name, len, &inode);
-	if (err)
-		return err;
-	if (inode->lookup) {
-		for (const struct dentry *anc = parent; anc; anc = anc->parent)
-			if (anc->inode == inode)
-				return -EIO;
-	}
-	child = dentry_alloc(name, len);
-	if (!child) {
-		if (inode->revalidate) {
-			inode->nlink = 0;
-			inode_maybe_evict_locked(inode);
-		}
-		return -ENOMEM;
-	}
-	dentry_attach(parent, child, inode);
-	*out = child;
-	return 0;
 }
 
 static int walk_locked(const struct path *start, const struct path *root,
@@ -485,7 +294,7 @@ static int walk_locked(const struct path *start, const struct path *root,
 			continue;
 		}
 
-		err = lookup_child_locked(cur.dentry, name, len, &child);
+		err = dentry_lookup_locked(cur.dentry, name, len, &child);
 		if (err == -ENOENT && !*p && (flags & O_CREAT)) {
 			struct inode *inode;
 
@@ -501,7 +310,7 @@ static int walk_locked(const struct path *start, const struct path *root,
 				dentry_free_unattached(child);
 				return err;
 			}
-			dentry_attach(cur.dentry, child, inode);
+			dentry_attach_locked(cur.dentry, child, inode);
 			*out = (struct path){ .mnt = cur.mnt, .dentry = child };
 			if (created)
 				*created = true;
@@ -823,7 +632,7 @@ static int walk_parent_locked(const struct path *start, const struct path *root,
 			step_up(&cur, root);
 			continue;
 		}
-		err = lookup_child_locked(cur.dentry, name, len, &child);
+		err = dentry_lookup_locked(cur.dentry, name, len, &child);
 		if (err)
 			return err;
 		cur.dentry = child;
@@ -852,7 +661,7 @@ static int mkdir_locked(const struct path *start, const struct path *root,
 	if (pw.type != LAST_NORM)
 		return -EEXIST;
 	dir = pw.dir.dentry->inode;
-	err = lookup_child_locked(pw.dir.dentry, pw.name, pw.len, &child);
+	err = dentry_lookup_locked(pw.dir.dentry, pw.name, pw.len, &child);
 	if (!err)
 		return -EEXIST;
 	if (err != -ENOENT)
@@ -869,7 +678,7 @@ static int mkdir_locked(const struct path *start, const struct path *root,
 		dentry_free_unattached(child);
 		return err;
 	}
-	dentry_attach(pw.dir.dentry, child, inode);
+	dentry_attach_locked(pw.dir.dentry, child, inode);
 	return 0;
 }
 
@@ -904,7 +713,7 @@ static int unlink_locked(const struct path *start, const struct path *root,
 		return (flags & AT_REMOVEDIR) ? -ENOTEMPTY : -EISDIR;
 
 	dir = pw.dir.dentry->inode;
-	err = lookup_child_locked(pw.dir.dentry, pw.name, pw.len, &child);
+	err = dentry_lookup_locked(pw.dir.dentry, pw.name, pw.len, &child);
 	if (err)
 		return err;
 	victim = child->inode;
@@ -975,7 +784,7 @@ static int rename_locked(const struct path *old_start, const char *old_path,
 
 	old_dir = old_pw.dir.dentry->inode;
 	new_dir = new_pw.dir.dentry->inode;
-	err = lookup_child_locked(old_pw.dir.dentry, old_pw.name, old_pw.len, &old_dentry);
+	err = dentry_lookup_locked(old_pw.dir.dentry, old_pw.name, old_pw.len, &old_dentry);
 	if (err)
 		return err;
 	source = old_dentry->inode;
@@ -984,7 +793,7 @@ static int rename_locked(const struct path *old_start, const char *old_path,
 	if (old_dentry->mounted || old_dentry == old_pw.dir.mnt->root)
 		return -EBUSY;
 
-	err = lookup_child_locked(new_pw.dir.dentry, new_pw.name, new_pw.len, &target_dentry);
+	err = dentry_lookup_locked(new_pw.dir.dentry, new_pw.name, new_pw.len, &target_dentry);
 	if (!err) {
 		target = target_dentry->inode;
 		if (flags & RENAME_NOREPLACE)

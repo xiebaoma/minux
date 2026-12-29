@@ -2,6 +2,7 @@
 #define _MINUX_FS_H
 
 #include <minux/dirent.h>
+#include <minux/hash.h>
 #include <minux/list.h>
 #include <minux/stat.h>
 #include <minux/types.h>
@@ -78,10 +79,12 @@ struct dentry {
 	struct dentry *parent;		/* 文件系统根为 NULL，非根节点持有父节点引用。 */
 	struct list_head children;	/* 已缓存的子目录项。 */
 	struct list_head sibling;	/* 挂在父目录项 children 上的节点。 */
+	struct hash_node hash_node;	/* 全局名字索引，挂载根不入桶。 */
 	char *name;
 	size_t namelen;
 	unsigned int refs;
 	unsigned int mounted;		/* 以此目录项为挂载点的挂载数。 */
+	u32 hash;			/* 父目录项和名字的哈希值。 */
 	bool hashed;			/* 是否仍挂在有效名字空间树上。 */
 	char iname[DNAME_INLINE_LEN];
 };
