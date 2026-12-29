@@ -4,7 +4,7 @@
 #include <minux/limits.h>
 #include <minux/slab.h>
 #include <minux/string.h>
-#include "ramfs_internal.h"
+#include "internal.h"
 
 #define RAMFS_INLINE_NAME 32
 

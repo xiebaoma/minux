@@ -6,6 +6,7 @@ MINUX_WINDOWS_BUILD ?= 0
 .DEFAULT_GOAL := all
 ARCH_DIR := arch/$(ARCH)
 ARCH_CONFIG := $(ARCH_DIR)/Makefile
+FS_DIRS := fs fs/ramfs fs/proc fs/ext2
 USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps ping udpcat poweroff reboot
 LIBC_SOURCES := errno sys ctype string stdlib libgen regex malloc env dirent signal write_all stdio exit
 ifeq ($(filter $(ARCH_CONFIG),$(wildcard arch/*/Makefile)),)
@@ -45,7 +46,7 @@ USER_LDFLAGS := -T $(USER_LDSCRIPT) $(ARCH_LDFLAGS) -s
 
 # 自动收集这些目录下的源文件：新建 .c 文件后无需改 Makefile。
 # 链接顺序无所谓：_start 位于 .text.entry 段，链接脚本保证它排在最前。
-SRC_DIRS := $(ARCH_DIR) init lib kernel mm fs block net drivers/tty $(ARCH_DRIVER_DIRS)
+SRC_DIRS := $(ARCH_DIR) init lib kernel mm $(FS_DIRS) block net drivers/tty $(ARCH_DRIVER_DIRS)
 SRCS := $(foreach d,$(SRC_DIRS),$(wildcard $(d)/*.c $(d)/*.S))
 ifeq ($(TEST),1)
 SRCS     += $(wildcard tests/*.c) $(ARCH_TEST_SRCS)

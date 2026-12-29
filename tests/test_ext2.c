@@ -6,7 +6,7 @@
 #include <minux/fcntl.h>
 #include <minux/fs.h>
 #include <minux/string.h>
-#include "../fs/ext2_internal.h"
+#include "../fs/ext2/internal.h"
 #include "test.h"
 
 bool test_ext2_file_matches(const struct file *file, const u8 *expected, size_t size)

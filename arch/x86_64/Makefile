@@ -40,9 +40,9 @@ X86_USER_TEST_INITRAMFS := $(ARCH_BUILD_DIR)/user-test/initramfs.cpio
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
 X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o mm/mm.o mm/uaccess.o mm/ioremap.o \
     kernel/panic.o kernel/printk.o kernel/hwinfo.o kernel/task.o kernel/sched.o kernel/syscall.o kernel/elf.o kernel/exec.o kernel/signal.o kernel/time.o \
-    fs/vfs.o fs/dcache.o fs/ramfs.o fs/initramfs.o fs/fdtable.o fs/console.o fs/poll.o fs/pipe.o fs/procfs.o fs/ext2.o block/block.o init/main.o init/rootfs.o \
+    block/block.o init/main.o init/rootfs.o \
     lib/string.o lib/vsprintf.o drivers/pci/pci.o drivers/net/igc.o drivers/net/igc_net.o) \
-    $(patsubst %.c,$(ARCH_BUILD_DIR)/%.o,$(wildcard net/*.c drivers/tty/*.c))
+    $(patsubst %.c,$(ARCH_BUILD_DIR)/%.o,$(foreach d,$(FS_DIRS),$(wildcard $(d)/*.c)) $(wildcard net/*.c drivers/tty/*.c))
 X86_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,entry.o kernel.o paging.o ioremap.o acpi.o aml.o irq.o ioapic.o serial.o \
     trap.o trap_entry.o syscall.o timer.o switch_to.o init/images.o) $(X86_COMMON_OBJECTS)
 X86_SELFTEST_MAIN := $(ARCH_BUILD_DIR)/selftest/main.o

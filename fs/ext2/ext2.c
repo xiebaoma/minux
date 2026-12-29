@@ -18,7 +18,7 @@
 #include <minux/fs.h>
 #include <minux/slab.h>
 #include <minux/string.h>
-#include "ext2_internal.h"
+#include "internal.h"
 
 #define EXT2_ROOT_INO 2
 #define EXT2_FIRST_INO 11

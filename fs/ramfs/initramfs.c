@@ -1,7 +1,7 @@
 #include <minux/errno.h>
 #include <minux/fs.h>
 #include <minux/string.h>
-#include "ramfs_internal.h"
+#include "internal.h"
 
 /* newc 的 6 字节 magic 后是 13 个字段，各用 8 个 ASCII 十六进制字符表示，与 CPU 字节序无关。 */
 enum { MODE = 1, NLINK = 4, FILESIZE = 6, NAMESIZE = 11, CHECKSUM = 12, NFIELDS };

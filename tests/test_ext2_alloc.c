@@ -7,7 +7,7 @@
 #include <minux/slab.h>
 #include <minux/sprintf.h>
 #include <minux/string.h>
-#include "../fs/ext2_internal.h"
+#include "../fs/ext2/internal.h"
 #include "test.h"
 
 #define SUPER_SECTOR (1024 / BLK_SECTOR_SIZE)
