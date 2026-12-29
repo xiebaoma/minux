@@ -6,6 +6,11 @@ English | [简体中文](README.zh-CN.md)
 
 The program embeds a fixed-seed (`0x44454e5452593236`) SplitMix64 generator that deterministically builds **a single large, highly dispersed dentry dataset** under `/tmp` (backed by `ramfs` on Minux; default `65536` entries, configurable from `64` to `65536` via `--dentries N`). It combines **a 49,152-entry high-fanout directory (`flat/`)** with **a 16,384-entry multi-level directory tree (`tree/`, 1,024 subdirectories across depths 1–4 with heavy-tailed fanout)**, spans 4–52 byte filenames (covering both `< 32 B` inline `dentry->iname` storage and `>= 32 B` heap-allocated names) across 5 collision-prone naming patterns, and interleaves randomized topological insertion with temporary `churn` file allocations/unlinks to fragment kernel slab pages realistically.
 
+On the `65,536`-entry irregular shuffled dataset, modifying only the VFS layer (leaving `ramfs` untouched) to replace linear per-directory `children` scanning (`834e0c1`) with a **global dynamically resized hash table while keeping the `children` list** (`eb32cea`, [fs/dcache.c](../../fs/dcache.c), [include/minux/hash.h](../../include/minux/hash.h), keeping `struct dentry` within the 128 B slab class) delivers:
+- **`83.4×` (`lookup_flat`) and `65.0×` (`open_close`) speedups** on pure VFS cache-hit paths, with core IQR collapsing from `5.3%–6.4%` down to **`1.4%–1.7%`**;
+- **`1.72×–2.39×` speedups** on `lookup_miss`, `create`, `unlink`, and `rename` even with `ramfs`'s untouched singly-linked list, cutting arena build time from `42.36 s` to `23.94 s` (`1.77×`) and full 11-batch wall time from `1m 48s` to `1m 03s`;
+- Only **`+520 kB`** peak extra RAM (`+512 kB` for the 65,536-bucket dynamic hash table + `+8 kB` static kernel overhead, or **`+8.1 B/dentry`** — under `1.9%` of the dataset footprint), with automatic shrink-back to the 256-bucket static table and full reclamation upon teardown (`retained_kb = 0`).
+
 ## Running
 
 ### Inspecting the dataset
@@ -77,16 +82,56 @@ All static `.bss` working buffers in user space are pre-touched before measureme
 
 1. `free_before_kb`: free kernel pages before building the arena (comparing baseline vs. optimized under identical RAM captures static `.bss` or boot-time global hash table overhead);
 2. `free_loaded_kb`: free kernel pages with all 65,536 dentries live (`dataset_kb = free_before_kb - free_loaded_kb`; the delta in `free_loaded_kb` between baseline and optimized kernels captures total peak space overhead);
-3. `free_after_kb`: free kernel pages after full teardown (verifying dentry/inode reclamation and showing any retained dynamic hash table allocation).
+3. `free_after_kb`: free kernel pages after full teardown (verifying dentry, inode, and dynamic hash table reclamation).
 
-## Linked-list baseline (`834e0c1`)
+## Linked list vs. global hash table
 
-### Environment
+### Measurement setup
 
-- **Baseline revision**: commit `834e0c1` (VFS `dentry_find_cached()` linearly scans the parent's `children` doubly linked list; `sizeof(struct dentry) = 112 B`, 128 B slab class; `/tmp` backed by `ramfs`).
-- **Host & guest**: arm64 macOS 15.7.4 host running single-core x86-64 QEMU 11.1.3 TCG (`q35`, `256M`, `-smp 1`, OVMF, USB boot, no NIC), 4 KiB pages, 100 Hz, HPET monotonic clock, Apple Clang 17.0.0 (`-O2`) + Zig linker. Full 1 warm-up + 11 measured batches completed in `1m 48s`. Raw serial log archived at `build/benchmarks/dentry/x86_64/baseline-list.log`.
+- **Revisions compared**:
+  - **Linked-list baseline (`834e0c1`)**: VFS `dentry_find_cached()` linearly scans the parent's `children` doubly linked list; `sizeof(struct dentry) = 112 B` (128 B slab class).
+  - **Global dentry hash table (`eb32cea`)**: dedicated [fs/dcache.c](../../fs/dcache.c) and [include/minux/hash.h](../../include/minux/hash.h) retaining `children` while indexing entries via an intrusive `struct hash_node` and cached `u32 hash` (FNV-1a seeded with `parent` + avalanche mix); `sizeof(struct dentry) = 128 B` (stays in the 128 B slab class, enforced by `_Static_assert`). Starts with a 256-bucket static table, doubles via `kzalloc` whenever `entry_count >= 2 * bucket_count` (growing to 65,536 buckets / 512 KiB at peak load), and shrinks back to the 256-bucket static table when `entry_count` falls to 256. Backing `ramfs` is unchanged.
+- **Host & guest**: same arm64 macOS 15.7.4 host, single-core x86-64 QEMU 11.1.3 TCG (`q35`, `256M`, `-smp 1`, OVMF, USB boot, no NIC), 4 KiB pages, 100 Hz, HPET monotonic clock, Apple Clang 17.0.0 (`-O2`) + Zig linker. Both runs execute the exact same `dentry_bench` source, 65,536-entry dataset, and 11-batch workflow. Raw serial logs are archived at `build/benchmarks/dentry/x86_64/baseline-list.log` and `build/benchmarks/dentry/x86_64/hash.log`.
 
-### Latency breakdown (65,536-entry irregular dataset, 11 batches, `ns/op`)
+### Core speedup summary (65,536-entry irregular dataset, 11-batch median, `ns/op`)
+
+| Workload | Linked list (`834e0c1`) | Global hash (`eb32cea`) | Speedup | List IQR | Hash IQR |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `lookup_flat` | 197,549.8 | **2,368.2** | **83.42×** | 5.3% | **1.5%** |
+| `lookup_tree` | 5,163.6 | **3,240.7** | **1.59×** | 2.9% | **1.4%** |
+| `open_close` | 195,050.8 | **3,002.9** | **64.95×** | 6.4% | **1.7%** |
+| `lookup_miss` | 2,014,142.6 | **900,902.3** | **2.24×** | 17.0% | **10.9%** |
+| `create` | 2,915,910.2 | **1,691,093.8** | **1.72×** | 11.1% | 17.5% |
+| `unlink` | 2,009,578.1 | **841,914.1** | **2.39×** | 17.1% | 20.5% |
+| `rename` | 3,645,871.1 | **2,013,898.4** | **1.81×** | 15.5% | 23.6% |
+| `readdir` | 60,754,750.0 | **58,778,500.0** | **1.03×** | 3.5% | **1.1%** |
+| `build` (ms) | 42,359.5 | **23,942.3** | **1.77×** | — | — |
+| `teardown` (ms) | 1,302.3 | **1,171.9** | **1.11×** | — | — |
+
+### Memory footprint comparison (`/proc/meminfo`, `kB`)
+
+| Metric | Linked list (`834e0c1`) | Global hash (`eb32cea`) | Delta | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `total_kb` | `207,320` | `207,312` | `-8` | Static kernel code + 256-bucket initial table add 2 pages (8 kB) |
+| `free_before_kb` | `196,708` | `196,700` | `-8` | Pre-load static/boot overhead: `+8 kB` |
+| `dataset_kb` | `28,124` | `28,636` | **`+512`** | Zero slab class increase for `struct dentry` (still 128 B); `+512 kB` is exactly the 65,536-bucket dynamic hash table (`65536 × 8 B`) |
+| `free_loaded_kb` | `168,584` | `168,064` | **`-520`** | Total peak space overhead: **`+520 kB`** (**`+8.1 B/dentry`**, `1.85%` of dataset memory) |
+| `free_after_kb` | `196,708` | `196,700` | `-8` | Exact recovery to pre-load free RAM (`retained_kb = 0`, 512 kB table freed) |
+
+### Global hash breakdown (`eb32cea`, 11 batches, `ns/op`)
+
+| Workload | Median | `[p25, p75]` | `[min, max]` | `iqr_pct` | `span_pct` |
+| :--- | ---: | --- | --- | ---: | ---: |
+| `lookup_flat` | **2,368.2** | [2,360.8, 2,395.5] | [2,353.0, 2,704.6] | 1.5% | 14.8% |
+| `lookup_tree` | **3,240.7** | [3,222.2, 3,269.0] | [3,204.1, 3,312.0] | 1.4% | 3.3% |
+| `open_close` | **3,002.9** | [2,971.7, 3,021.5] | [2,957.0, 3,080.1] | 1.7% | 4.1% |
+| `lookup_miss` | **900,902.3** | [829,220.7, 927,812.5] | [784,523.4, 974,007.8] | 10.9% | 21.0% |
+| `create` | **1,691,093.8** | [1,559,558.6, 1,856,082.0] | [1,468,687.5, 1,977,398.4] | 17.5% | 30.1% |
+| `unlink` | **841,914.1** | [727,453.1, 900,074.2] | [630,171.9, 938,531.2] | 20.5% | 36.6% |
+| `rename` | **2,013,898.4** | [1,852,113.3, 2,326,718.8] | [1,622,800.8, 2,346,132.8] | 23.6% | 35.9% |
+| `readdir` | **58,778,500.0** | [58,245,250.0, 58,869,500.0] | [56,084,500.0, 65,313,000.0] | 1.1% | 15.7% |
+
+### Linked-list baseline breakdown (`834e0c1`, 11 batches, `ns/op`)
 
 | Workload | Median | `[p25, p75]` | `[min, max]` | `iqr_pct` | `span_pct` |
 | :--- | ---: | --- | --- | ---: | ---: |
@@ -99,20 +144,14 @@ All static `.bss` working buffers in user space are pre-touched before measureme
 | `rename` | **3,645,871.1** | [3,202,554.7, 3,766,710.9] | [3,027,648.4, 3,909,519.5] | 15.5% | 24.2% |
 | `readdir` | **60,754,750.0** | [59,512,500.0, 61,619,750.0] | [57,898,500.0, 64,127,250.0] | 3.5% | 10.3% |
 
-- **Arena lifecycle**: `build = 42,359.5 ms` (`646.4 µs/entry`), `teardown = 1,302.3 ms`.
+### Analysis
 
-### Memory baseline (`/proc/meminfo`, `kB`)
-
-| Metric | Baseline | Notes |
-| :--- | ---: | :--- |
-| `total_kb` | `207,320` | Total buddy-managed physical memory |
-| `free_before_kb` | `196,708` | Free RAM before arena construction (user `.bss` pre-touched) |
-| `free_loaded_kb` | `168,584` | Free RAM with all 65,536 dentries resident |
-| `free_after_kb` | `196,708` | Free RAM after teardown (`retained_kb = 0`, exact match) |
-| `dataset_kb` | **`28,124`** | Dynamic kernel RAM for 65,536 entries (~**27.46 MiB**, **`439.4 B/entry`**) |
-
-### Baseline observations
-
-1. **Pure VFS cache-hit bottleneck**: `lookup_flat` (`197.5 µs/op`, IQR `5.3%`) and `open_close` (`195.1 µs/op`, IQR `6.4%`) hit VFS dentry cache directly without calling `ramfs`, scanning an average of `24,576` scattered `128 B` dentry slab nodes per lookup; multi-hop `lookup_tree` still costs `5.16 µs/op` (IQR `2.9%`) across 2–5 path components.
-2. **Miss and mutation paths combine VFS + `ramfs` scans**: On `lookup_miss` (`2.01 ms`), `create` (`2.92 ms`), `unlink` (`2.01 ms`), and `rename` (`3.65 ms`), the VFS linear scan across all `49,152` dentries accounts for ~`0.40 ms` (~`0.60 ms` on `rename`), while the remaining time comes from the untouched `ramfs` singly-linked list (`256 B` slabs totaling ~12.6 MiB). Replacing VFS dentry lookup with a global hash table will deliver orders-of-magnitude gains on pure hit paths and cleanly strip away the VFS scan portion on miss/mutation paths.
-3. **Zero-drift memory baseline**: `free_before_kb == free_after_kb == 196,708 kB`, giving exact page-level fidelity for quantifying the space-for-time trade-off of the global dentry hash table in the next step.
+1. **$O(N) \to O(1)$ leap on pure VFS cache-hit paths**:
+   - In the 49,152-entry `flat/` directory, `lookup_flat` drops from `197.5 µs` to **`2.37 µs`** (**83.42×**) and `open_close` drops from `195.1 µs` to **`3.00 µs`** (**64.95×**), leaving syscall entry/exit, user path copy, and `stat`/file setup as the dominant cost.
+   - Multi-hop `lookup_tree` (2–5 components across 1,024 heavy-tailed directories) improves from `5.16 µs` to **`3.24 µs`** (**1.59×**); relative to 1-hop `lookup_flat` (`2.37 µs`), each additional path component costs only ~`280 ns` via the global hash table, and IQR drops to **`1.4%–1.7%`** across all three pure hit workloads.
+2. **Miss and mutation speedups vs. remaining `ramfs` bottleneck**:
+   - Even without touching `ramfs`, `lookup_miss` (`2.01 → 0.90 ms`, **2.24×**), `unlink` (`2.01 → 0.84 ms`, **2.39×**), `create` (`2.92 → 1.69 ms`, **1.72×**), and `rename` (`3.65 → 2.01 ms`, **1.81×**) save `1.11–1.63 ms/op` by eliminating both the 49,152-entry VFS scan and the cache/QEMU SoftMMU TLB thrashing from walking 6.3 MiB of scattered dentry slabs ahead of `ramfs`.
+   - The remaining `0.84–2.01 ms/op` comes purely from `ramfs`'s tail-less singly-linked list (`find_child`, `add_child`, `detach_child`), cleanly isolating where future filesystem-layer gains would come from.
+3. **Preserved list iteration at minimal space cost**:
+   - `readdir` remains steady (`60.8 → 58.8 ms`, **1.03×**, IQR `1.1%`), confirming zero regression for sequential listing.
+   - Fitting `hash_node` (16 B) and `u32 hash` (4 B) inside `sizeof(struct dentry) <= 128 B` avoids any slab size-class jump; the entire peak space overhead is **`+520 kB`** (`+512 kB` for the 65,536-bucket array + `+8 kB` static footprint, or **`+8.1 B/dentry`**, `< 1.9%` of dataset RAM), and the 512 kB bucket array is automatically released upon teardown (`retained_kb = 0`).
