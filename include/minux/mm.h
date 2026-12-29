@@ -1,7 +1,7 @@
 #ifndef _MINUX_MM_H
 #define _MINUX_MM_H
 
-#include <minux/list.h>
+#include <minux/types.h>
 
 struct arch_pgd;
 struct page;
@@ -19,12 +19,12 @@ enum vm_flags {
  * Per-process user virtual address space.
  * @pgd:        Root page table (empty user half; shares kernel high half).
  * @mmap_limit: Upper bound for anonymous mmap allocations.
- * @vmas:       Address-sorted, non-overlapping list of vm_area_struct nodes.
+ * @vma_root:   AVL tree of non-overlapping VMAs keyed by vm_start.
  */
 struct mm_struct {
 	struct arch_pgd *pgd;
 	uintptr_t mmap_limit;
-	struct list_head vmas;
+	struct vm_area_struct *vma_root;
 };
 
 /*
@@ -35,8 +35,12 @@ struct vm_area_struct {
 	uintptr_t vm_start;
 	uintptr_t vm_end;
 	unsigned int vm_flags;
+	int height;
 	struct mm_struct *vm_mm;
-	struct list_head vm_link;
+	struct vm_area_struct *parent, *left, *right;
+
+	/* Subtree bounds and largest gap strictly between its mappings. */
+	uintptr_t min_start, max_end, max_gap;
 };
 
 /*

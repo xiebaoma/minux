@@ -251,19 +251,88 @@ static void release_vma_slab(struct test_held_obj *head)
 	}
 }
 
-static bool vmas_ordered(const struct mm_struct *mm)
+static bool valid_subtree(const struct mm_struct *mm, const struct vm_area_struct *vma,
+			  const struct vm_area_struct *parent)
 {
-	uintptr_t prev_end = PAGE_SIZE;
-	const struct vm_area_struct *vma;
+	const struct vm_area_struct *l = vma->left, *r = vma->right;
+	int lh = l ? l->height : 0, rh = r ? r->height : 0;
+	uintptr_t gap = 0;
 
-	list_for_each_entry(vma, &mm->vmas, vm_link) {
-		if (vma->vm_mm != mm || vma->vm_start < prev_end ||
-		    vma->vm_start >= vma->vm_end ||
-		    (vma->vm_start | vma->vm_end) % PAGE_SIZE)
+	if (vma->vm_mm != mm || vma->parent != parent ||
+	    vma->vm_start >= vma->vm_end || (vma->vm_start | vma->vm_end) % PAGE_SIZE ||
+	    lh - rh > 1 || rh - lh > 1 || vma->height != 1 + (lh > rh ? lh : rh) ||
+	    vma->min_start != (l ? l->min_start : vma->vm_start) ||
+	    vma->max_end != (r ? r->max_end : vma->vm_end))
+		return false;
+	if (l) {
+		if (l->max_end > vma->vm_start || !valid_subtree(mm, l, vma))
 			return false;
-		prev_end = vma->vm_end;
+		gap = vma->vm_start - l->max_end;
+		if (gap < l->max_gap)
+			gap = l->max_gap;
 	}
-	return true;
+	if (r) {
+		if (r->min_start < vma->vm_end || !valid_subtree(mm, r, vma))
+			return false;
+		if (gap < r->max_gap)
+			gap = r->max_gap;
+		if (gap < r->min_start - vma->vm_end)
+			gap = r->min_start - vma->vm_end;
+	}
+	return vma->max_gap == gap;
+}
+
+static bool valid_vmas(const struct mm_struct *mm)
+{
+	const struct vm_area_struct *root = mm->vma_root;
+
+	return !root || (root->min_start >= arch_user_base() &&
+			 root->max_end <= arch_user_limit() && valid_subtree(mm, root, NULL));
+}
+
+static void test_vma_tree(void)
+{
+	struct mm_struct *mm = mm_alloc();
+	int err;
+
+	check(mm != NULL, "mm: allocate an address space for AVL checks");
+	if (!mm)
+		return;
+	/* Permute 31 three-page mappings, leaving one page between neighbors. */
+	for (unsigned int i = 0; i < 31; i++) {
+		uintptr_t start = (1 + 4 * (i * 13 % 31)) * PAGE_SIZE;
+
+		if (!mm_add_vma(mm, start, start + 3 * PAGE_SIZE, VM_READ) ||
+		    !valid_vmas(mm)) {
+			check(false, "mm: out-of-order insertion preserves AVL invariants");
+			goto out;
+		}
+	}
+
+	/* Cut through the top mapping and create two five-page gaps below it. */
+	mm->mmap_limit = 122 * PAGE_SIZE;
+	check(!mm_munmap(mm, 69 * PAGE_SIZE, 3 * PAGE_SIZE) &&
+	      !mm_munmap(mm, 101 * PAGE_SIZE, 3 * PAGE_SIZE) && valid_vmas(mm) &&
+	      mm_mmap_anon(mm, 0, 5 * PAGE_SIZE, VM_READ, &err) == 100 * PAGE_SIZE &&
+	      mm_mmap_anon(mm, 0, 4 * PAGE_SIZE, VM_READ, &err) == 69 * PAGE_SIZE &&
+	      valid_vmas(mm), "mm: take the highest fitting gap below a clipped limit");
+	check(!mm_munmap(mm, 102 * PAGE_SIZE, PAGE_SIZE) && valid_vmas(mm) &&
+	      mm_mmap_anon(mm, 0, PAGE_SIZE, VM_READ, &err) == 120 * PAGE_SIZE &&
+	      valid_vmas(mm), "mm: split preserves higher gaps in other subtrees");
+
+	/* Repeated root removal exercises successor transplants and rotations. */
+	for (unsigned int i = 0; i < 33; i++) {
+		const struct vm_area_struct *root = mm->vma_root;
+
+		if (!root || mm_munmap(mm, root->vm_start, root->vm_end - root->vm_start) ||
+		    !valid_vmas(mm)) {
+			check(false, "mm: root removal preserves AVL invariants");
+			goto out;
+		}
+	}
+	check(!mm->vma_root, "mm: all AVL nodes removed");
+out:
+	mm_destroy(mm);
 }
 
 static void test_mmap_placement(void)
@@ -329,11 +398,16 @@ static void test_mmap_placement(void)
 	check(low == 2 * PAGE_SIZE && err == 0 &&
 	      !mm_mmap_anon(mm, 0, 2 * PAGE_SIZE, rw, &err) && err == -ENOMEM,
 	      "mmap: use the lowest gap above the null page and fail when gaps are exhausted");
-	check(vmas_ordered(mm), "mmap: VMA list stays strictly ordered and non-overlapping");
+	check(valid_vmas(mm), "mmap: VMA tree stays balanced, ordered and non-overlapping");
 
 	dup = mm_dup(mm);
-	check(dup && dup->mmap_limit == mm->mmap_limit && vmas_ordered(dup),
+	check(dup && dup->mmap_limit == mm->mmap_limit && valid_vmas(dup),
 	      "mmap: mm_dup preserves mmap_limit and sorted VMAs");
+	check(dup && !mm_munmap(dup, 3 * PAGE_SIZE, 2 * PAGE_SIZE) &&
+	      valid_vmas(dup) && valid_vmas(mm) &&
+	      mm_mmap_anon(dup, 0, 2 * PAGE_SIZE, rw, &err) == 3 * PAGE_SIZE &&
+	      !mm_mmap_anon(mm, 0, 2 * PAGE_SIZE, rw, &err) && err == -ENOMEM,
+	      "munmap: trimming both boundaries opens a gap only in the clone");
 out:
 	mm_destroy(dup);
 	mm_destroy(mm);
@@ -434,7 +508,7 @@ static void test_munmap_and_split(void)
 	      !mm_handle_user_fault(mm, base + 2 * PAGE_SIZE, VM_READ) &&
 	      expect_byte(mm, base + PAGE_SIZE, 0x11) &&
 	      expect_byte(mm, base + 3 * PAGE_SIZE, 0x13) &&
-	      vmas_ordered(mm),
+	      valid_vmas(mm),
 	      "munmap: split produces two ordered VMAs around an unmapped hole");
 
 	check(mm_mmap_anon(mm, base + 6 * PAGE_SIZE, 3 * PAGE_SIZE, rw, &err) ==
@@ -451,7 +525,7 @@ static void test_munmap_and_split(void)
 	      find_vma(mm, 0) && find_vma(mm, 0)->vm_start == base + 8 * PAGE_SIZE,
 	      "munmap: spanning unmap removes full VMAs, skips holes and trims trailing VMA");
 	check(mm_munmap(mm, base + 8 * PAGE_SIZE, PAGE_SIZE) == 0 &&
-	      list_empty(&mm->vmas) && !find_vma(mm, 0),
+	      !mm->vma_root && !find_vma(mm, 0),
 	      "munmap: unmapping the last VMA leaves an empty address space");
 
 	/* 验证 COW 共享映射在子进程部分解除映射后，父子两侧引用计数与缺页语义独立。 */
@@ -498,6 +572,7 @@ void test_mm(void)
 	u64 before = buddy_free_pages();
 
 	test_vmas();
+	test_vma_tree();
 	test_population_failure();
 	test_anonymous_faults();
 	test_fork_cow();
