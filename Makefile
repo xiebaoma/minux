@@ -76,35 +76,30 @@ QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) \
 ifneq ($(PCAP_FILE),)
 PREPARE_PCAP = @mkdir -p "$(dir $(PCAP_FILE))"
 endif
-USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
-DISK_CHILD := $(BUILD)/$(ARCH_CHILD_SRC:.S=.elf)
 PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
 
 .PHONY: all run test test-network test-ext2-persistence debug dump clean
 
 ifeq ($(TEST),1)
-EXT2_FIXTURE := $(BLOCK_FIXTURE)
+USER_INIT := $(BUILD)/$(ARCH_TEST_INIT_SRC:.S=.elf)
+DISK_CHILD := $(BUILD)/$(ARCH_CHILD_SRC:.S=.elf)
 BLKDEBUG_CONF := $(BUILD)/blkdebug.conf
+else
+USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
 endif
 
 all: $(KERNEL) $(EXT2_DISK) $(BLKDEBUG_CONF)
 
-$(EXT2_DISK): $(DISK_CHILD) tools/mkext2.py $(EXT2_FIXTURE)
-	python3 tools/mkext2.py $@ $< $(if $(EXT2_FIXTURE),--sector-fixture $(EXT2_FIXTURE))
+ifeq ($(TEST),1)
+$(EXT2_DISK): $(DISK_CHILD) tools/mkext2.py $(BLOCK_FIXTURE)
+	python3 tools/mkext2.py $@ $< --sector-fixture $(BLOCK_FIXTURE)
 
-ifeq ($(MINUX_WINDOWS_BUILD),1)
-MINUX_PYTHON ?= python.exe
-# A development boot disk is created once and reused even when the kernel changes.
-build/disk.ext2: | $(DISK_CHILD)
-	"$(MINUX_PYTHON)" tools/mkbootdisk.py $@ $(DISK_CHILD)
-endif
-
-$(BUILD)/user/child-alt.o: $(ARCH_CHILD_SRC) Makefile $(ARCH_CONFIG)
+$(BUILD)/tests/user/child-alt.o: $(ARCH_CHILD_SRC) Makefile $(ARCH_CONFIG)
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DCHILD_EXIT_CODE=73 -c $< -o $@
 
-$(BUILD)/disk-alt.ext2: $(BUILD)/user/child-alt.elf tools/mkext2.py $(EXT2_FIXTURE)
-	python3 tools/mkext2.py $@ $< $(if $(EXT2_FIXTURE),--sector-fixture $(EXT2_FIXTURE))
+$(BUILD)/disk-alt.ext2: $(BUILD)/tests/user/child-alt.elf tools/mkext2.py $(BLOCK_FIXTURE)
+	python3 tools/mkext2.py $@ $< --sector-fixture $(BLOCK_FIXTURE)
 
 $(BLOCK_FIXTURE): tools/mkblockimage.py
 	@mkdir -p $(dir $@)
@@ -115,6 +110,19 @@ $(BUILD)/blkdebug.conf: Makefile
 	@mkdir -p $(dir $@)
 	printf '[inject-error]\nevent = "none"\niotype = "write"\nerrno = "5"\nsector = "4"\n' > $@.tmp
 	mv $@.tmp $@
+
+else
+# 普通数据盘只在首次构建时创建，后续启动复用已有文件。
+ifeq ($(MINUX_WINDOWS_BUILD),1)
+MINUX_PYTHON ?= python.exe
+BOOT_DISK := build/disk.ext2
+else
+MINUX_PYTHON ?= python3
+BOOT_DISK := $(EXT2_DISK)
+endif
+$(BOOT_DISK): | tools/mkbootdisk.py
+	"$(MINUX_PYTHON)" tools/mkbootdisk.py $@
+endif
 
 # 构建带自测的内核，在 QEMU 中验证内核自测和 UART/PLIC 中断
 TEST_STAGE = sh tests/run_stage.sh
@@ -156,23 +164,25 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
-ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS)) disk/bin/child
-ROOT_DIRS := bin tmp dev disk disk/bin proc
+ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
+ROOT_DIRS := bin tmp dev disk proc
 ifeq ($(TEST),1)
-ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
+ROOT_FILES += disk/bin/child test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
 ROOT_FILES += test/cksum test/libc test/tools test/time test/rusage test/poll test/proc test/ps-race test/udp test/icmp
 ROOT_FILES += test/udp-network
-ROOT_DIRS += test
+ROOT_DIRS += disk/bin test
 endif
 
 $(ROOTDIR)/init: $(USER_INIT)
 	@mkdir -p $(dir $@)
 	cp $< $@
 
-# 无块设备时 /init 使用这份程序。挂载 ext2 时由盘上的同路径程序接管。
+ifeq ($(TEST),1)
+# 无盘自测使用内嵌副本；挂载测试盘后由盘上的同路径程序接管。
 $(ROOTDIR)/disk/bin/child: $(DISK_CHILD)
 	@mkdir -p $(dir $@)
 	cp $< $@
+endif
 
 USER_LIBDIR := $(BUILD)/user/libc
 USER_CRT := $(BUILD)/$(ARCH_CRT_SRC:.S=.o)
@@ -272,7 +282,7 @@ dump: $(KERNEL)
 clean:
 	rm -rf $(BUILD)
 
--include $(OBJS:.o=.d) $(USER_INIT:.elf=.d) $(DISK_CHILD:.elf=.d) $(BUILD)/user/child-alt.d $(PIPE_TEST_OBJ:.o=.d)
+-include $(OBJS:.o=.d) $(USER_INIT:.elf=.d) $(DISK_CHILD:.elf=.d) $(DISK_CHILD:.elf=-alt.d) $(PIPE_TEST_OBJ:.o=.d)
 -include $(USER_OBJS:.o=.d) $(USER_CRT:.o=.d) $(LIBC_OBJS:.o=.d) $(USER_TEST_LIBC_OBJS:.o=.d)
 -include $(BUILD)/tests/user/sh_fork.d
 .SECONDARY: $(USER_INIT:.elf=.o) $(DISK_CHILD:.elf=.o)

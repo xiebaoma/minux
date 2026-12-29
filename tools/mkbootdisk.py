@@ -1,4 +1,4 @@
-"""Create the single-group ext2 boot disk used by the Windows launcher."""
+"""Create the single-group ext2 boot disk for normal RISC-V boots."""
 
 import argparse
 import os
@@ -22,8 +22,8 @@ INODE_TABLE = 5
 ROOT_BLOCK = INODE_TABLE + INODES * INODE_SIZE // BLOCK_SIZE
 BIN_BLOCK = ROOT_BLOCK + 1
 RECOVERY_BLOCK = BIN_BLOCK + 1
-ROOT_INODE, BIN_INODE, RECOVERY_INODE, CHILD_INODE = 2, 11, 12, 13
-TYPE_FILE, TYPE_DIR = 1, 2
+ROOT_INODE, BIN_INODE, RECOVERY_INODE = 2, 11, 12
+TYPE_DIR = 2
 
 
 def write_bitmap(image, block, allocated, capacity):
@@ -54,16 +54,10 @@ def write_directory(image, block, entries):
         offset += length
 
 
-def make_image(child):
-    child_count = (len(child) + BLOCK_SIZE - 1) // BLOCK_SIZE
-    if not 1 <= child_count <= 12:
-        raise ValueError('boot child ELF must fit in the 12 direct ext2 blocks')
-
-    child_start = RECOVERY_BLOCK + 1
-    child_blocks = range(child_start, child_start + child_count)
-    allocated_blocks = child_blocks.stop - FIRST_BLOCK
+def make_image():
+    allocated_blocks = RECOVERY_BLOCK + 1 - FIRST_BLOCK
     free_blocks = BLOCKS - FIRST_BLOCK - allocated_blocks
-    free_inodes = INODES - CHILD_INODE
+    free_inodes = INODES - RECOVERY_INODE
     image = bytearray(BLOCKS * BLOCK_SIZE)
 
     # Superblock with 1 KiB blocks, revision 1 and only the filetype feature.
@@ -77,32 +71,27 @@ def make_image(child):
     pack_into('<IIIHHH', image, GROUP_DESC * BLOCK_SIZE, BLOCK_BITMAP, INODE_BITMAP,
               INODE_TABLE, free_blocks, free_inodes, 3)
     write_bitmap(image, BLOCK_BITMAP, allocated_blocks, BLOCKS - FIRST_BLOCK)
-    write_bitmap(image, INODE_BITMAP, CHILD_INODE, INODES)
+    write_bitmap(image, INODE_BITMAP, RECOVERY_INODE, INODES)
 
     write_inode(image, ROOT_INODE, 0o40755, BLOCK_SIZE, 4, [ROOT_BLOCK])
     write_inode(image, BIN_INODE, 0o40755, BLOCK_SIZE, 2, [BIN_BLOCK])
     write_inode(image, RECOVERY_INODE, 0o40700, BLOCK_SIZE, 2, [RECOVERY_BLOCK])
-    write_inode(image, CHILD_INODE, 0o100755, len(child), 1, child_blocks)
     write_directory(image, ROOT_BLOCK, [
         (ROOT_INODE, TYPE_DIR, b'.'), (ROOT_INODE, TYPE_DIR, b'..'),
         (BIN_INODE, TYPE_DIR, b'bin'), (RECOVERY_INODE, TYPE_DIR, b'lost+found'),
     ])
     write_directory(image, BIN_BLOCK, [
         (BIN_INODE, TYPE_DIR, b'.'), (ROOT_INODE, TYPE_DIR, b'..'),
-        (CHILD_INODE, TYPE_FILE, b'child'),
     ])
     write_directory(image, RECOVERY_BLOCK, [
         (RECOVERY_INODE, TYPE_DIR, b'.'), (ROOT_INODE, TYPE_DIR, b'..'),
     ])
-    start = child_start * BLOCK_SIZE
-    image[start:start + len(child)] = child
     return image
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
-    parser.add_argument('child', type=Path)
     args = parser.parse_args()
     if args.output.is_file():
         return
@@ -110,7 +99,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as work:
         staged = Path(work) / 'disk.ext2'
-        staged.write_bytes(make_image(args.child.read_bytes()))
+        staged.write_bytes(make_image())
         try:
             os.link(staged, args.output)
         except FileExistsError:

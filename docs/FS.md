@@ -2,7 +2,7 @@
 
 ## 启动和挂载
 
-分页后，平台层探测启动盘并把 `struct block_device` 交给通用启动代码。`rootfs_init(disk)` 将内嵌的 newc 归档展开成 ramfs，通过 `vfs_mount_root()` 建立根挂载，并在 `/dev` 下注册控制台设备。有启动盘时，它将该盘的 ext2 根挂到 `/disk`，由 ext2 根据镜像格式和设备能力决定是否启用写入。路径查找到达挂载点时进入子 `vfsmount`，在挂载根遇到 `..` 时退回父挂载的挂载点再取父目录，因此 `/disk/..` 回到 `/`。`/init` 在进入 shell 前执行 `/disk/bin/child` 并回收其退出状态，随后带着 `PATH=/bin` 启动 `/bin/sh`。`make run` 默认挂载构建生成的可写镜像 `build/disk.ext2`。[根文件系统初始化](../init/rootfs.c) · [用户态启动过程](../user/init.S)
+分页后，平台层探测启动盘并把 `struct block_device` 交给通用启动代码。`rootfs_init(disk)` 将内嵌的 newc 归档展开成 ramfs，通过 `vfs_mount_root()` 建立根挂载，并在 `/dev` 下注册控制台设备。有启动盘时，它将该盘的 ext2 根挂到 `/disk`，由 ext2 根据镜像格式和设备能力决定是否启用写入。路径查找到达挂载点时进入子 `vfsmount`，在挂载根遇到 `..` 时退回父挂载的挂载点再取父目录，因此 `/disk/..` 回到 `/`。RISC-V 普通镜像的 `/init` 直接带着 `PATH=/bin` 启动 `/bin/sh`，无盘时也能进入 shell。`make run` 默认挂载构建生成的可写镜像 `build/disk.ext2`。[根文件系统初始化](../init/rootfs.c) · [用户态启动过程](../user/init.S)
 
 | 路径 | 来源和用途 |
 |---|---|
@@ -10,7 +10,7 @@
 | `/bin` | initramfs 中的原生命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`、`cksum`、`mkdir`、`rm`、`cp`、`mv`、`head`、`tail`、`grep`、`tee`） |
 | `/tmp` | 可写 ramfs，保存本次启动创建的文件 |
 | `/dev/console` | 串口 TTY，连接初始进程的标准输入、输出和错误 |
-| `/disk/bin/child` | ext2 中的 ELF，可由 `/init` 或交互式 shell 执行 |
+| `/disk/bin/child` | 仅供 RISC-V 自测使用。挂载测试盘时从 ext2 加载，无盘时从自测 initramfs 加载 |
 
 ## VFS 路径、工作目录与目录枚举
 
@@ -37,7 +37,7 @@
 
 ## 标准流、复制与管道
 
-内核在首次调度 `/init` 之前打开 `/dev/console`，将 fd 0 设为只读，将 fd 1 和 fd 2 设为只写。启动日志中的 `minux: hello through pipe` 是子进程写入匿名管道、父进程从管道读回后通过 `write(1, …)` 输出的内容。
+内核在首次调度 `/init` 之前打开 `/dev/console`，将 fd 0 设为只读，将 fd 1 和 fd 2 设为只写。RISC-V 自测启动日志中的 `minux: hello through pipe` 是子进程写入匿名管道、父进程从管道读回后通过 `write(1, …)` 输出的内容。
 
 `dup3(oldfd, newfd, 0)` 将目标槽替换为源打开文件的引用，两个 fd 共享访问模式、状态标志和偏移。替换时释放目标槽的旧引用，因此覆盖管道的最后一个写端也会触发 EOF。Minux 当前支持 flags 为 0，源和目标必须不同。
 

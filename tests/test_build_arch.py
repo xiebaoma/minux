@@ -137,6 +137,17 @@ class BuildSelectionTest(unittest.TestCase):
             self.assertNotIn(obj, release)
             self.assertIn(f"build/test/{obj}", selftest)
 
+    def test_riscv_disk_child_is_selftest_only(self):
+        normal = plan("ARCH=riscv").stdout
+        selftest = plan("ARCH=riscv", "TEST=1").stdout
+        self.assertIn("tools/mkbootdisk.py build/disk.ext2", normal)
+        self.assertIn(" -c user/init.S ", normal)
+        self.assertIn(" -c tests/user/init.S ", selftest)
+        self.assertIn("tools/mkext2.py build/test/disk.ext2 build/test/tests/user/child.elf", selftest)
+        for path in ("tests/user/child.S", "disk/bin/child"):
+            self.assertNotIn(path, normal)
+            self.assertIn(path, selftest)
+
     def test_unknown_arch_is_rejected(self):
         result = plan("ARCH=missing-arch", check=False)
         self.assertNotEqual(result.returncode, 0)

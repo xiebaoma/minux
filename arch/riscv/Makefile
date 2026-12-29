@@ -13,7 +13,8 @@ ARCH_DRIVER_DIRS := drivers/virtio
 ARCH_CRT_SRC := user/libc/arch/riscv/crt0.S
 ARCH_SYSCALLS_SRC := user/libc/arch/riscv/syscalls.S
 ARCH_INIT_SRC := user/init.S
-ARCH_CHILD_SRC := user/child.S
+ARCH_TEST_INIT_SRC := tests/user/init.S
+ARCH_CHILD_SRC := tests/user/child.S
 
 # Sv39 自测与探针只链接到 RISC-V 自测内核。
 ARCH_TEST_SRCS := $(wildcard $(ARCH_DIR)/tests/*.c $(ARCH_DIR)/tests/*.S)

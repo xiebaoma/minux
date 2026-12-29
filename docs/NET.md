@@ -228,7 +228,7 @@ UDP 套接字同时覆盖本机回环和 `eth0` 外部收发两条路径，以 `
 
 - `make run NET=1 PCAP=build/eth0.pcap`（仅传 `PCAP=...` 也会自动启用 `eth0`）：在交互运行中抓取 `eth0` 的全部收发以太网帧。
 - `make test-network PCAP=build/test/network.pcap`：在独立 QEMU 用户网络验收中保存本次 `eth0` 抓包。
-- `make -f tools/clion-debug.mk debug NET=1 PCAP=build/debug/eth0.pcap`：在 CLion / GDB 调试会话中同步抓包。
+- `make debug NET=1 PCAP=build/debug/eth0.pcap`：用 GDB 调试时同步抓包。
 
 > 注意：`lo`（`127.0.0.1`）在内核内部直接回环到 `rx_queue`，不经过 `virtio-net`，因此不会出现在 `eth0` 抓包中。
 

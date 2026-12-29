@@ -17,7 +17,7 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 make run
 ```
 
-构建 `build/minux.elf`，并在首次启动时创建持久化 ext2 数据盘 `build/disk.ext2` 挂载到 `/disk`（后续启动自动复用）。
+构建 `build/minux.elf`，并在首次启动时创建持久化 ext2 数据盘 `build/disk.ext2` 挂载到 `/disk`（后续启动自动复用）。普通镜像的 `/init` 直接启动 shell。新建数据盘的 `/disk/bin` 为空，已有数据盘保留原有文件。`make test` 在 `build/test/` 下单独构建自测内核和含 `/disk/bin/child` 的测试盘。
 
 常用命令：
 
