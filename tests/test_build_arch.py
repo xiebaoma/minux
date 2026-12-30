@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -141,17 +142,25 @@ class BuildSelectionTest(unittest.TestCase):
         selftest = plan("ARCH=riscv", "TEST=1").stdout
         for build in (normal, selftest, plan(goal="all").stdout, plan(goal="debug").stdout):
             self.assertNotIn("virtio-blk-device", build)
-        with tempfile.TemporaryDirectory() as directory:
-            blank = Path(directory) / "blank.img"
-            blank.touch()
-            attached = plan(f"DISK={blank}").stdout
-            self.assertIn(f'-drive if=none,id=vd0,format=raw,file="{blank}"', attached)
         self.assertIn(" -c user/init.S ", normal)
         self.assertIn(" -c tests/user/init.S ", selftest)
         self.assertIn("tests/mktestfs.py build/test/testfs.cpio build/test/tests/user/child.elf", selftest)
         for path in ("tests/user/child.S", "testfs.cpio"):
             self.assertNotIn(path, normal)
             self.assertIn(path, selftest)
+
+    def test_riscv_blank_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            disk = Path(directory) / "blank disk,1.img"
+            create = [sys.executable, "tools/mkblankdisk.py", "--size-mib", "1", disk]
+            subprocess.run(create, check=True)
+            self.assertEqual(disk.read_bytes(), bytes(1024 * 1024))
+            attached = plan(f"DISK={disk}").stdout
+            self.assertIn(f'-drive if=none,id=vd0,format=raw,file="{directory}/blank disk,,1.img"', attached)
+
+            disk.write_bytes(b"keep")
+            self.assertNotEqual(subprocess.run(create, capture_output=True).returncode, 0)
+            self.assertEqual(disk.read_bytes(), b"keep")
 
     def test_unknown_arch_is_rejected(self):
         result = plan("ARCH=missing-arch", check=False)

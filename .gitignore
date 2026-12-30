@@ -1,5 +1,7 @@
 build/
 /build-x86_64/
+*.img
+*.raw
 *.dtb
 *.dts
 .DS_Store

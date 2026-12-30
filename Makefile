@@ -64,11 +64,11 @@ UDP_PORT ?=
 BOOTARGS ?=
 PCAP_FILE := $(strip $(PCAP))
 NET_ENABLED := $(or $(filter 1,$(NET)),$(PCAP_FILE),$(strip $(UDP_PORT)))
-QEMU_PCAP_ARG = $(subst $(COMMA),$(COMMA)$(COMMA),$(PCAP_FILE))
-QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) \
+qemu_file_arg = $(subst $(COMMA),$(COMMA)$(COMMA),$(1))
+QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(call qemu_file_arg,$(DISK))) \
              $(if $(strip $(BOOTARGS)),-append "$(BOOTARGS)") \
              $(if $(NET_ENABLED),$(call qemu_net,$(strip $(UDP_PORT)))) \
-             $(if $(PCAP_FILE),$(call qemu_pcap,$(QEMU_PCAP_ARG)))
+             $(if $(PCAP_FILE),$(call qemu_pcap,$(call qemu_file_arg,$(PCAP_FILE))))
 ifneq ($(PCAP_FILE),)
 PREPARE_PCAP = @mkdir -p "$(dir $(PCAP_FILE))"
 endif
@@ -226,12 +226,13 @@ $(BUILD)/%.o: %.S Makefile $(ARCH_CONFIG)
 
 $(OBJS): $(KERNEL_CONFIG_HEADER)
 
-run: $(KERNEL) $(DISK)
+# DISK 只作为 QEMU 的输入路径，避免 make 把它当作构建目标。
+run: $(KERNEL)
 	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS)
 
 # 启动后暂停，等待 GDB 连接 localhost:1234
-debug: $(KERNEL) $(DISK)
+debug: $(KERNEL)
 	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS) $(QEMU_DEBUG_FLAGS)
 

@@ -17,6 +17,34 @@
 | 设备发现 | `virt_probe_devices()` 遍历设备树，记录 `HW_DEV_VIRTIO_MMIO` 和 MMIO 资源。平台探测时取出资源并转换地址。[boot.c](../../arch/riscv/boot.c) · [virt.c](../../arch/riscv/virt.c) | `scan_pci()` 调用 `pci_scan_ecam()`，已有 PCI 枚举、配置空间访问和 BAR 探测能力。[kernel.c](../../arch/x86_64/kernel.c) · [drivers/pci/pci.c](../../drivers/pci/pci.c) |
 | 运行期后端 | `platform_probe_boot_disk()` 调用 `probe_virtio_disk(0, …)`，返回首个匹配成功的 virtio-mmio 块设备。遇到 `-ENODEV` 跳过该设备，其他探测错误终止扫描并记录错误。[virt.c](../../arch/riscv/virt.c) · [blk.c](../../drivers/virtio/blk.c) | `platform_probe_boot_disk()` 返回 `NULL`。当前内核构建包含通用块层和 PCI 代码，缺少把存储控制器接到块层的驱动。固件读取启动文件的能力仅用于引导。[kernel.c](../../arch/x86_64/kernel.c) · [架构构建清单](../../arch/x86_64/Makefile) |
 
+### 在 RISC-V QEMU 中接入空白盘
+
+在仓库根目录运行以下命令。首次使用时创建镜像，之后直接用第二条命令启动。
+
+```sh
+python3 tools/mkblankdisk.py
+make run DISK=mxfs.img
+```
+
+[mkblankdisk.py](../../tools/mkblankdisk.py) 默认在当前目录创建 128 MiB 的 `mxfs.img`。工具只设置新文件的长度，所有扇区读出均为零，盘上没有分区表或文件系统元数据。路径已存在时，创建命令会报错并保留原文件。
+
+可指定输出路径和容量。`--size-mib` 接受正整数，单位为 MiB。例如，创建并接入一块 256 MiB 的数据盘。
+
+```sh
+python3 tools/mkblankdisk.py --size-mib 256 data.img
+make run DISK=data.img
+```
+
+将镜像放在构建目录之外，以便 `make clean` 后继续使用。`make` 和 `make run` 都不会创建或重写镜像。省略 `DISK` 时默认无盘启动，指定的文件缺失时 QEMU 会报错。Minux 从内置 initramfs 启动，只探测这块数据盘。
+
+接入默认镜像时，可在启动日志中核对容量和读写状态。
+
+```text
+virtio-blk: 262144 sectors of 512 bytes, read-write
+```
+
+容量等于扇区数乘以 512 字节。128 MiB 对应 262144 个扇区，256 MiB 对应 524288 个扇区。`read-write` 表示 Minux 将其识别为可读写的 VirtIO Block 设备。
+
 ### RISC-V 的设备初始化
 
 在 [drivers/virtio/blk.c](../../drivers/virtio/blk.c) 中，`virtio_blk_probe()` 通过 [drivers/virtio/mmio.c](../../drivers/virtio/mmio.c) 的 `virtio_mmio_match()` 检查魔数、设备 ID 2 和 MMIO 版本 2。驱动协商 `VIRTIO_F_VERSION_1` 和只读特性 `VIRTIO_BLK_F_RO`，初始化队列 0，调用 `virtio_mmio_ready()`，再用 `virtio_mmio_config64()` 读取配置偏移 0 的容量。读取前后核对配置代次，避免拼接两次不同的容量值。
