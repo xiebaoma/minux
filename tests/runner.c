@@ -4,10 +4,11 @@
 #include <asm/selftest.h>
 #include <minux/selftest.h>
 #include <minux/console.h>
-#include <minux/fs.h>
+#include <minux/block.h>
 #include <minux/hwinfo.h>
 #include <minux/init.h>
 #include <minux/irq.h>
+#include <minux/panic.h>
 #include <minux/printk.h>
 #include <minux/reboot.h>
 #include <minux/string.h>
@@ -47,12 +48,7 @@ static int all_failures;
 static int all_total;
 static bool test_net_irq;
 static bool test_user_network;
-static enum {
-	EXT2_PERSIST_NONE,
-	EXT2_PERSIST_WRITE,
-	EXT2_PERSIST_VERIFY,
-	EXT2_PERSIST_SHELL,
-} ext2_persistence;
+static bool test_shell;
 
 static void parse_bootargs(void)
 {
@@ -60,12 +56,8 @@ static void parse_bootargs(void)
 
 	if (!hwinfo_cmdline_get(&boot_hwinfo, "minux.test", mode, sizeof(mode)))
 		return;
-	if (strcmp(mode, "ext2-write") == 0)
-		ext2_persistence = EXT2_PERSIST_WRITE;
-	else if (strcmp(mode, "ext2-verify") == 0)
-		ext2_persistence = EXT2_PERSIST_VERIFY;
-	else if (strcmp(mode, "ext2-shell") == 0)
-		ext2_persistence = EXT2_PERSIST_SHELL;
+	if (strcmp(mode, "shell") == 0)
+		test_shell = true;
 	else if (strcmp(mode, "virtio-net") == 0)
 		test_net_irq = true;
 	else if (strcmp(mode, "network") == 0)
@@ -125,7 +117,7 @@ static void run_suite(const char *name, void (*run)(void))
 
 static void run_early_tests(void)
 {
-	if (ext2_persistence == EXT2_PERSIST_SHELL)
+	if (test_shell)
 		return;
 	test_puts("==== selftest ====\n");
 	for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++)
@@ -134,29 +126,11 @@ static void run_early_tests(void)
 
 static void run_rootfs_tests(void)
 {
-	if (ext2_persistence == EXT2_PERSIST_SHELL || test_user_network)
+	if (test_shell || test_user_network)
 		return;
-	if (ext2_persistence != EXT2_PERSIST_NONE) {
-		struct vfsmount *mnt = vfs_root.mnt;
-
-		if (ext2_persistence == EXT2_PERSIST_WRITE)
-			run_suite("ext2 persistence write", test_ext2_persistence_write);
-		else
-			run_suite("ext2 persistence verify", test_ext2_persistence_verify);
-		vfs_set_root(NULL);
-		vfs_umount_tree(mnt);
-		machine_power_off();
-	}
-	run_suite("block (virtio-mmio)", test_virtio_block);
+	if (boot_disk)
+		run_suite("block (virtio-mmio)", test_virtio_block);
 	run_suite("rootfs", test_rootfs);
-	run_suite("ext2", test_ext2);
-	run_suite("ext2 allocation", test_ext2_alloc);
-	run_suite("ext2 direct write", test_ext2_write);
-	run_suite("ext2 indirect write", test_ext2_indirect_write);
-	run_suite("ext2 create", test_ext2_create);
-	run_suite("ext2 truncate", test_ext2_truncate);
-	run_suite("ext2 dir ops", test_ext2_dir_ops);
-	run_suite("ext2 recovery", test_ext2_recovery);
 	run_suite("user wait", test_user_wait);
 }
 
@@ -164,7 +138,7 @@ static void run_runtime_tests(void)
 {
 	if (test_user_network)
 		return;
-	if (ext2_persistence == EXT2_PERSIST_SHELL) {
+	if (test_shell) {
 		console_loglevel = CONSOLE_LOGLEVEL_ALL;
 		return;
 	}
@@ -183,7 +157,7 @@ static void run_runtime_tests(void)
 
 static void run_network_tests(void)
 {
-	if (ext2_persistence == EXT2_PERSIST_SHELL)
+	if (test_shell)
 		return;
 	run_suite("IPv4 and ICMP", test_ipv4);
 	if (test_net_irq)
@@ -220,6 +194,8 @@ __noreturn void run_selftests(void)
 	kernel_init_tasks();
 	run_early_tests();
 	kernel_init_rootfs();
+	if (test_mount_fixture())
+		panic("cannot mount selftest ramfs");
 	run_rootfs_tests();
 	kernel_init_irqs();
 	run_runtime_tests();
@@ -239,13 +215,6 @@ __noreturn void run_selftests(void)
 		unsigned long current;
 
 		task_idle_once();
-		if (ext2_persistence == EXT2_PERSIST_SHELL && !task_has_user_tasks()) {
-			struct vfsmount *mnt = vfs_root.mnt;
-
-			vfs_set_root(NULL);
-			vfs_umount_tree(mnt);
-			machine_power_off();
-		}
 		current = timer_ticks() - shell_start;
 		if (!reported_tick && current >= TIMER_HZ) {
 			pr_info("timer: %u ticks\n", TIMER_HZ);

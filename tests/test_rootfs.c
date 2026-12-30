@@ -223,17 +223,17 @@ static void test_path_objects(void)
 	check(root_st.st_dev > VFS_PIPE_DEV && disk_st.st_dev > VFS_PIPE_DEV &&
 	      root_st.st_dev != disk_st.st_dev && disk_st.st_dev == bin_st.st_dev &&
 	      S_ISDIR(root_st.st_mode) && root_st.st_nlink >= 6 &&
-	      S_ISDIR(disk_st.st_mode) && disk_st.st_ino == 2 && disk_st.st_nlink == 5 &&
-	      S_ISDIR(bin_st.st_mode) && bin_st.st_nlink == 2 && bin_st.st_blksize == 1024,
-	      "stat: report distinct mount devices and directory link counts across ramfs and ext2");
+	      S_ISDIR(disk_st.st_mode) && disk_st.st_ino == disk.dentry->inode->ino && disk_st.st_nlink == 4 &&
+	      S_ISDIR(bin_st.st_mode) && bin_st.st_nlink == 2 && bin_st.st_blksize == PAGE_SIZE,
+	      "stat: report distinct mount devices and directory link counts across ramfs mounts");
 	check(!vfs_open_path(&vfs_root, &vfs_root, "/disk/share/probe/pattern", O_RDONLY, &pat_file) &&
 	      !vfs_stat_file(&pat_file, &pat_fst) &&
 	      pat_st.st_dev == disk_st.st_dev && pat_st.st_ino == pattern_inode->ino &&
 	      S_ISREG(pat_st.st_mode) && pat_st.st_nlink == 1 &&
-	      pat_st.st_size == 17 * 1024 + 37 && pat_st.st_blksize == 1024 &&
-	      pat_st.st_blocks == 38 && pat_st.st_mtime == 1700000000L &&
+	      pat_st.st_size == 17 * 1024 + 37 && pat_st.st_blksize == PAGE_SIZE &&
+	      pat_st.st_blocks == 35 && pat_st.st_mtime == 0 &&
 	      !memcmp(&pat_st, &pat_fst, sizeof(pat_st)),
-	      "stat: match path and open-file metadata including ext2 blocks and timestamps");
+	      "stat: match path and open-file metadata including ramfs blocks and timestamps");
 	vfs_close(&pat_file);
 	check(!path_walk(&vfs_root, &vfs_root, "/dev/console", 0, &tty_path) &&
 	      !vfs_open_path(&vfs_root, &vfs_root, "/dev/console", O_RDWR, &tty_file) &&
@@ -361,6 +361,26 @@ static void test_ramfs_mutations(void)
 		       slab_allocated_objects() == slab_before;
 	check(dir_move_ok,
 	      "vfs/ramfs: rename long directory over empty dir, report ENOENT on unlinked pwd and leak nothing");
+}
+
+/* /disk 只用于测试跨挂载点访问，与 virtio-blk 测试盘独立。 */
+int test_mount_fixture(void)
+{
+	extern const u8 testfs_start[], testfs_end[];
+	struct path mountpoint;
+	struct inode *root;
+	size_t size = (uintptr_t)testfs_end - (uintptr_t)testfs_start;
+	int err = path_walk(&vfs_root, &vfs_root, "/disk", 0, &mountpoint);
+
+	if (err)
+		return err;
+	err = ramfs_mount(testfs_start, size, &root);
+	if (err)
+		return err;
+	err = vfs_mount(&mountpoint, root, ramfs_destroy);
+	if (err)
+		ramfs_destroy(root);
+	return err;
 }
 
 void test_rootfs(void)

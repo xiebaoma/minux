@@ -129,9 +129,9 @@ struct file {
 /* 当前发布的根；root_inode 是 vfs_root.dentry->inode 的兼容别名。 */
 extern struct path vfs_root;
 extern struct inode *root_inode;
-struct block_device;
+
 /* 构建新的名字空间，成功后发布为 vfs_root；失败时保留原来的根。 */
-int rootfs_init(struct block_device *disk);
+int rootfs_init(void);
 
 /*
  * 以 root 为根的文件系统建立根挂载。成功后挂载接管 root，

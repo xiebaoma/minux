@@ -59,7 +59,7 @@ void kernel_init_rootfs(void)
 	int err;
 
 	boot_disk = platform_probe_boot_disk();
-	err = rootfs_init(boot_disk);
+	err = rootfs_init();
 	if (err)
 		panic("cannot initialize root filesystem: %d", err);
 }

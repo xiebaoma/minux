@@ -11,8 +11,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from mkext2 import probe_pattern
+from mktestfs import probe_pattern
 
 
 TYPED = b"IRQ-onxy"
@@ -20,7 +19,6 @@ EDITED_LINE = b"IRQ-one\r\n"
 PROMPT = b"minux$ "
 TIMEOUT = 20
 SECTOR_SIZE = 512
-EXT2_BYTES = 2 * 1024 * 1024
 FIXTURE_SECTORS = 32
 WRITE_SECTOR = 29
 WRITE_COUNT = 2
@@ -58,13 +56,11 @@ def host_cksum(data):
 def check_disk_persistence(origin_path, image_path):
     origin = origin_path.read_bytes()
     actual = image_path.read_bytes()
-    expected_size = EXT2_BYTES + FIXTURE_SECTORS * SECTOR_SIZE
+    expected_size = FIXTURE_SECTORS * SECTOR_SIZE
     if len(origin) != expected_size or len(actual) != expected_size:
         raise RuntimeError(f"unexpected disk image size {len(actual)} (expected {expected_size})")
-    if actual[:EXT2_BYTES] != origin[:EXT2_BYTES]:
-        raise RuntimeError("block sector test altered the ext2 volume")
     for sector in range(FIXTURE_SECTORS):
-        start = EXT2_BYTES + sector * SECTOR_SIZE
+        start = sector * SECTOR_SIZE
         got = actual[start:start + SECTOR_SIZE]
         if WRITE_SECTOR <= sector < WRITE_SECTOR + WRITE_COUNT:
             if got != written_sector(sector):
@@ -512,7 +508,7 @@ def run(args, net=None, peer=None, reply=None):
                 not re.search(rb"user task (\d+): exec /bin/cat\r\n1\r\nuser task \1: exit 0\r\n", count)):
             raise RuntimeError("wc -l via PATH did not write the pipeline line count")
         command_output(b"cd /")
-        # The ext2 pattern has 68 newlines, embedded NULs and a final unterminated fragment.
+        # The ramfs pattern has 68 newlines, embedded NULs and a final unterminated fragment.
         for path, line, status in [
             (b"/disk/share/many/entry-00-multi-block-dir", b"0", b"0"),
             (b"/test/truncated", b"0", b"0"),
@@ -923,7 +919,7 @@ def run(args, net=None, peer=None, reply=None):
                 proc.wait()
 
     if args.quiet:
-        print("[       OK ] cksum (disk, pipe, empty file and missing file)")
+        print("[       OK ] cksum (file, pipe, empty file and missing file)")
         print("[       OK ] free, uptime and ps (PATH, procfs and reaped PID)")
         print(f"[       OK ] serial integration (disk child exited {args.expected_status})")
         if args.image:
@@ -944,7 +940,7 @@ def run(args, net=None, peer=None, reply=None):
     print("Status commands match procfs and ps continues after a PID is reaped")
     print("Foreground process groups, TTY Ctrl-C, SIGINT pipeline termination and recovery passed")
     if args.image:
-        print("Host readback of written fixture sectors and ext2 volume integrity passed")
+        print("Host readback of written fixture sectors and unchanged neighboring sectors passed")
 
 
 def main(args):

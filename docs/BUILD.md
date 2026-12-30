@@ -6,7 +6,7 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 
 通用工具：GNU Make、`cpio`（支持 `-o -H newc`）、Python 3。
 
-- **RISC-V**：RISC-V 交叉编译工具链、`qemu-system-riscv64`、`e2fsprogs`
+- **RISC-V**：RISC-V 交叉编译工具链、`qemu-system-riscv64`
 - **x86-64**：`clang`、`zig`（使用 `zig lld-link`、`zig ld.lld`、`zig ar`；也可通过 `UEFI_LD` / `X86_LD` / `X86_AR` 指定独立工具）、`mtools`、`qemu-system-x86_64` 及 OVMF 固件
 
 ## 在 QEMU 上启动
@@ -17,20 +17,20 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 make run
 ```
 
-构建 `build/minux.elf`，并在首次启动时创建持久化 ext2 数据盘 `build/disk.ext2` 挂载到 `/disk`（后续启动自动复用）。普通镜像的 `/init` 直接启动 shell。新建数据盘的 `/disk/bin` 为空，已有数据盘保留原有文件。`make test` 在 `build/test/` 下单独构建自测内核和含 `/disk/bin/child` 的测试盘。
+构建 `build/minux.elf`，默认从内置 initramfs 启动。`/init` 直接启动 shell。根文件系统使用 ramfs，写入的文件只在本次运行期间有效。可用 `DISK` 将已有镜像接入 QEMU，内核会探测 virtio-blk 设备，镜像内容不参与根文件系统初始化。
 
 常用命令：
 
 | 命令 | 说明 |
 |---|---|
-| `make` | 仅构建内核与默认数据盘 |
-| `make run DISK=/path/to/data.ext2` | 挂载指定 ext2 镜像 |
+| `make` | 构建带 initramfs 的内核 |
+| `make run DISK=/path/to/data.img` | 接入指定的原始块设备镜像 |
 | `make run DISK=` | 不挂数据盘，仅使用内存文件系统启动 |
 | `make run NET=1` | 启用 QEMU 用户网络（`eth0`：`10.0.2.15/24`，网关 `10.0.2.2`） |
 | `make run UDP_PORT=42001` | 启用网络，将宿主机 `127.0.0.1:42001` UDP 转发到 Minux 同端口 |
 | `make run PCAP=build/eth0.pcap` | 启用网络并将 `eth0` 抓包写入指定 `pcap` 文件 |
 | `make debug` | 启动并暂停 QEMU，等待 GDB 连接 `localhost:1234` |
-| `make clean` | 清理 `build/` 目录（需保留 `build/disk.ext2` 请先备份） |
+| `make clean` | 清理 `build/` 目录（目录中的旧数据盘也会被删除） |
 
 ### x86-64
 
@@ -70,16 +70,9 @@ make ARCH=x86_64 CONFIG_HZ=250
 make test
 ```
 
-依次运行构建检查、串口与双盘回归、QEMU 用户网络测试及 ext2 重启持久化测试。串口回归使用 QEMU 的指令计数时钟验证亚毫秒定时等待。传入 `V=1` 可查看完整日志。
+依次运行构建检查、内核自测、串口回归和 QEMU 用户网络测试。块设备测试使用独立的原始扇区镜像。串口回归使用 QEMU 的指令计数时钟验证亚毫秒定时等待。传入 `V=1` 可查看完整日志。
 
-也可单独运行子测试：
-
-```sh
-make test-network            # 仅运行网络测试（可传 PCAP=... 保存抓包）
-make test-ext2-persistence   # 仅运行 ext2 写入与重启持久化测试
-```
-
-持久化测试还会让 shell 脚本删除自身和当前工作目录，在仍持有引用时分别执行 `reboot` 和 `poweroff`。每轮结束后，宿主机用 `e2fsck -fn` 检查临时磁盘副本。
+使用 `make test-network` 单独运行网络测试，可传入 `PCAP=build/eth0.pcap` 保存抓包。
 
 ### x86-64
 

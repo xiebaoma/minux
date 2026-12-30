@@ -95,7 +95,7 @@ static void check_read_device(struct block_device *dev, u64 expected_capacity)
 	check(dev && dev->sectors == expected_capacity, "discover the full fixture capacity");
 	if (!dev || dev->sectors != expected_capacity)
 		return;
-	u64 base = dev->sectors - FIXTURE_SECTORS; /* ext2 测试盘尾部保留原扇区样本。 */
+	u64 base = dev->sectors - FIXTURE_SECTORS;
 	memset(bytes, 0xa5, sizeof(bytes));
 	check(!blk_read(dev, base, 1, buf) && matches(buf, 0, 1), "raw read of first sector");
 	check(!blk_read(dev, base + 4, 3, buf) && matches(buf, 4, 3), "three consecutive raw sectors");
@@ -130,7 +130,7 @@ static void check_write_device(struct block_device *dev)
 	u8 raw_bytes[WRITE_COUNT * BLK_SECTOR_SIZE];
 	u8 *src = src_bytes + 1; /* 任意内核源缓冲区，包括非对齐地址。 */
 
-	if (!dev || dev->sectors < FIXTURE_SECTORS)
+	if (!dev || dev->sectors != FIXTURE_SECTORS)
 		return;
 	u64 base = dev->sectors - FIXTURE_SECTORS;
 
@@ -370,7 +370,7 @@ void test_virtio_block(void)
 	      arch_probe_test_disk(0) == boot_disk &&
 	      !arch_probe_test_disk(3),
 	      "boot disk is writable and test slot probing is bounded");
-	check_read_device(boot_disk, (2 * 1024 * 1024) / BLK_SECTOR_SIZE + FIXTURE_SECTORS);
+	check_read_device(boot_disk, FIXTURE_SECTORS);
 	check_write_device(boot_disk);
 	check_readonly_device(ro);
 	check_error_device(err_disk, ro);

@@ -10,7 +10,7 @@ import unittest
 def run_make(*options, goal="run", check=True, dry_run=False):
     # Exercise the defaults even when the parent was invoked with ARCH, TEST or CONFIG_HZ.
     env = os.environ.copy()
-    for name in ("ARCH", "TEST", "CONFIG_HZ", "OS", "MINUX_WINDOWS_BUILD", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
+    for name in ("ARCH", "TEST", "CONFIG_HZ", "OS", "MINUX_WINDOWS_BUILD", "DISK", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
                  "GNUMAKEFLAGS", "MAKEOVERRIDES"):
         env.pop(name, None)
     return subprocess.run(
@@ -51,7 +51,7 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertNotIn("CONFIG_X86_USER_TEST", build)
         self.assertNotIn("user_init_probe.c", build)
         self.assertNotIn("arch/riscv/", build)
-        self.assertNotIn("disk.ext2", build)
+        self.assertNotIn("ext2", build)
 
     def test_x86_64_can_still_build_the_standalone_probe(self):
         build = plan("ARCH=x86_64", goal="probe").stdout
@@ -140,11 +140,16 @@ class BuildSelectionTest(unittest.TestCase):
     def test_riscv_disk_child_is_selftest_only(self):
         normal = plan("ARCH=riscv").stdout
         selftest = plan("ARCH=riscv", "TEST=1").stdout
-        self.assertIn("tools/mkbootdisk.py build/disk.ext2", normal)
+        for build in (normal, selftest, plan(goal="all").stdout, plan(goal="debug").stdout):
+            self.assertNotIn("ext2", build)
+            self.assertNotIn("mkbootdisk", build)
+            self.assertNotIn("virtio-blk-device", build)
+        attached = plan("DISK=build/blank.img", "BOOT_DISK_PREREQ=").stdout
+        self.assertIn('-drive if=none,id=vd0,format=raw,file="build/blank.img"', attached)
         self.assertIn(" -c user/init.S ", normal)
         self.assertIn(" -c tests/user/init.S ", selftest)
-        self.assertIn("tools/mkext2.py build/test/disk.ext2 build/test/tests/user/child.elf", selftest)
-        for path in ("tests/user/child.S", "disk/bin/child"):
+        self.assertIn("tests/mktestfs.py build/test/testfs.cpio build/test/tests/user/child.elf", selftest)
+        for path in ("tests/user/child.S", "testfs.cpio"):
             self.assertNotIn(path, normal)
             self.assertIn(path, selftest)
 
@@ -182,9 +187,9 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertIn("tools\\windows.cmd", launch)
         self.assertNotIn("riscv64-elf-gcc", launch)
         native = plan("OS=Windows_NT", "MINUX_WINDOWS_BUILD=1",
-                      "ARCH_BUILD_DIR=build/windows", "DISK=build/disk.ext2").stdout
-        self.assertIn("tools/mkbootdisk.py build/disk.ext2", native)
-        self.assertIn('-drive if=none,id=vd0,format=raw,file="build/disk.ext2"', native)
+                      "ARCH_BUILD_DIR=build/windows").stdout
+        self.assertNotIn("mkbootdisk", native)
+        self.assertNotIn("virtio-blk-device", native)
 
     def test_network_and_pcap_flags(self):
         plain = plan().stdout

@@ -2,7 +2,9 @@
 
 ## 启动和挂载
 
-分页后，平台层探测启动盘并把 `struct block_device` 交给通用启动代码。`rootfs_init(disk)` 将内嵌的 newc 归档展开成 ramfs，通过 `vfs_mount_root()` 建立根挂载，并在 `/dev` 下注册控制台设备。有启动盘时，它将该盘的 ext2 根挂到 `/disk`，由 ext2 根据镜像格式和设备能力决定是否启用写入。路径查找到达挂载点时进入子 `vfsmount`，在挂载根遇到 `..` 时退回父挂载的挂载点再取父目录，因此 `/disk/..` 回到 `/`。RISC-V 普通镜像的 `/init` 直接带着 `PATH=/bin` 启动 `/bin/sh`，无盘时也能进入 shell。`make run` 默认挂载构建生成的可写镜像 `build/disk.ext2`。[根文件系统初始化](../init/rootfs.c) · [用户态启动过程](../user/init.S)
+两种架构都从内置 initramfs 启动。`kernel_init_rootfs()` 调用 `platform_probe_boot_disk()`，将探测结果保存在 `boot_disk`。随后 `rootfs_init()` 将 newc 归档展开为 ramfs，用 `vfs_mount_root()` 建立根挂载，注册 `/dev/console`，挂载 `/proc` 并发布根路径。RISC-V 的 `/init` 带着 `PATH=/bin` 启动 `/bin/sh`。[内核启动](../init/main.c) · [根文件系统初始化](../init/rootfs.c) · [用户态启动](../user/init.S)
+
+RISC-V 默认无盘启动。`make run DISK=路径` 可接入已有的 virtio-blk 镜像。块设备探测与文件系统挂载相互独立，接入磁盘不会触发格式化或自动挂载。
 
 | 路径 | 来源和用途 |
 |---|---|
@@ -10,7 +12,7 @@
 | `/bin` | initramfs 中的原生命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`、`cksum`、`mkdir`、`rm`、`cp`、`mv`、`head`、`tail`、`grep`、`tee`） |
 | `/tmp` | 可写 ramfs，保存本次启动创建的文件 |
 | `/dev/console` | 串口 TTY，连接初始进程的标准输入、输出和错误 |
-| `/disk/bin/child` | 仅供 RISC-V 自测使用。挂载测试盘时从 ext2 加载，无盘时从自测 initramfs 加载 |
+| `/disk/bin/child` | RISC-V 自测专用，来自挂在 `/disk` 的第二个 ramfs 实例 |
 
 ## VFS 路径、工作目录与目录枚举
 
@@ -28,12 +30,12 @@
 - `chdir(pathname)`（49）/ `fchdir(fd)`（50）：将当前任务的 `pwd` 更新为目标目录；不存在返回 `-ENOENT`，非目录返回 `-ENOTDIR`，无效 `fd` 返回 `-EBADF`。
 - `getcwd(buf, size)`（17）：经 `vfs_path_name()` 从 `pwd` 沿 `dentry` 与挂载链反向拼出相对 `root` 的绝对路径；当前工作目录已被删除（`!hashed`）或超出 `root` 范围返回 `-ENOENT`，缓冲区不足返回 `-ERANGE`，成功写回以 `NUL` 结尾的路径并返回包含 `NUL` 的字节长度。
 - `openat(dirfd, pathname, flags, mode)`（56）为每进程提供 64 个 fd 槽，分配最低可用编号，表满时返回 `-EMFILE`。支持 `O_RDONLY`、`O_WRONLY`、`O_RDWR`、`O_CREAT`、`O_EXCL`、`O_APPEND`、`O_NONBLOCK`、可写打开时的 `O_TRUNC`，以及只读打开目录和 `O_DIRECTORY`（`0200000`）。可写、截断或带 `O_CREAT` 打开目录返回 `-EISDIR`，对非目录指定 `O_DIRECTORY` 返回 `-ENOTDIR`，`O_DIRECTORY | O_CREAT` 返回 `-EINVAL`。创建时接受 `mode` 参数，权限检查留待后续版本。
-- `getdents64(fd, dirent, count)`（61）：要求 `fd` 为已打开目录（否则返回 `-EBADF` 或 `-ENOTDIR`）。`ramfs` 采用尾插子项并以单调递增序号为游标，先合成 `.` 与 `..` 再输出子项，枚举中途增删文件不会扰乱已遍历位置；`ext2` 复用 `next_dirent()` 以目录内字节偏移为游标，跳过空槽并将磁盘文件类型映射为 `DT_*`。`vfs_iterate()` 确保 `.`、`..` 和挂载点子项（如 `/` 下的 `disk`）均报告为 `DT_DIR`。内核按 8 字节对齐填充 `struct minux_dirent64`（与 Linux `linux_dirent64` 布局一致），清零对齐尾字节；连首条记录都放不下时返回 `-EINVAL` 且不推进游标，读至末尾返回 `0`。游标保存在 `file->pos`，`fork` 共享的目录 `fd` 共享游标。
+- `getdents64(fd, dirent, count)`（61）：要求 `fd` 为已打开目录（否则返回 `-EBADF` 或 `-ENOTDIR`）。`ramfs` 采用尾插子项并以单调递增序号为游标，先合成 `.` 与 `..` 再输出子项，枚举中途增删文件不会扰乱已遍历位置。`vfs_iterate()` 确保 `.`、`..` 和挂载点子项（如 `/` 下的 `proc`）均报告为 `DT_DIR`。内核按 8 字节对齐填充 `struct minux_dirent64`（与 Linux `linux_dirent64` 布局一致），清零对齐尾字节；连首条记录都放不下时返回 `-EINVAL` 且不推进游标，读至末尾返回 `0`。游标保存在 `file->pos`，`fork` 共享的目录 `fd` 共享游标。
 - `lseek(fd, offset, whence)`（62）：支持 `SEEK_SET`、`SEEK_CUR`、`SEEK_END`，拒绝负偏移与 `off_t` 溢出；对匿名管道和 `/dev/console` 等流设备返回 `-ESPIPE`。带 `O_APPEND` 打开的普通文件每次写入在锁内原子定位到当前文件尾并推进偏移。
 - `newfstatat(dirfd, pathname, statbuf, flags)`（79）/ `fstat(fd, statbuf)`（80）：输出 128 字节 Linux RV64 布局的 `struct minux_stat`（含 `st_dev`、`st_ino`、`st_mode`、`st_nlink`、`st_size`、`st_blksize`、`st_blocks`），覆盖普通文件、目录、字符设备（`/dev/console`）与匿名管道（`S_IFIFO`），支持 `AT_SYMLINK_NOFOLLOW` 与 `AT_EMPTY_PATH`。
 - `mkdirat(dirfd, pathname, mode)`（34）、`unlinkat(dirfd, pathname, flags)`（35，含 `AT_REMOVEDIR`）与 `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`（276，含 `RENAME_NOREPLACE`）：统一在 VFS 层完成父目录解析、挂载点 `-EBUSY`、跨挂载 `-EXDEV`、`.`/`..` 拦截、目录移入自身子树 `-EINVAL`、目录/非目录覆盖规则与非空目录 `-ENOTEMPTY` 校验；删除仍有活跃打开句柄或工作目录引用的文件/目录时先摘除名字项，待最后一个引用关闭后经 `vfs_close()` / `path_put_locked()` 触发底层 `evict()` 回收。
 
-普通文件的 `read` 和 `write` 按实际传输量推进偏移；对已打开目录调用 `read` 返回 `-EISDIR`。独立打开各有自己的位置，`fork` 继承的 `fd` 共享位置，`execve` 保留 `fd`，`close` 和进程退出释放引用。归档文件首次写入时复制到可写内存，重启后恢复归档内容。当前 `VFS_PATH_MAX`（128 字节，含结尾 `NUL`）同时约束传入路径和 `getcwd` 输出长度；`fs_lock` 为关本地中断自旋锁，ext2 目录查找与遍历在持锁期间轮询扇区。
+普通文件的 `read` 和 `write` 按实际传输量推进偏移；对已打开目录调用 `read` 返回 `-EISDIR`。独立打开各有自己的位置，`fork` 继承的 `fd` 共享位置，`execve` 保留 `fd`，`close` 和进程退出释放引用。归档文件首次写入时复制到可写内存，重启后恢复归档内容。当前 `VFS_PATH_MAX`（128 字节，含结尾 `NUL`）同时约束传入路径和 `getcwd` 输出长度；`fs_lock` 为关本地中断自旋锁。
 
 ## 标准流、复制与管道
 
@@ -98,19 +100,23 @@ Minux libc 提供带缓冲的 `FILE` 标准流（`stdin`/`stdout`/`stderr`、`fo
 
 [TTY 输出队列](../drivers/tty/output.c) 保存 2048 个原始字节，其中 128 个位置预留给回显、终端恢复和日志。用户写满队列后进入可中断等待，发送中断腾出空间时唤醒写者和 `ppoll`。若遇到信号或用户内存错误，已经写入的字节数优先返回，零进度才返回 `-EINTR` 或 `-EFAULT`。出队时将 LF 扩展成 CRLF，其余字节原样发送。中断回显不睡眠，预留空间也耗尽时会跳过回显，仍处理输入和信号。
 
-## 从 ext2 文件偏移到扇区
-
-路径查找和目录遍历从根 inode 2 开始。每一级目录通过 `next_dirent()` 校验并读取目录项，根据块组描述符找到对应的 inode 表。普通文件的前 12 个逻辑块直接从 inode 取块号，后续块号从一级间接块读取。驱动把一次跨块请求拆开，读满调用者请求的字节数或到达文件尾。普通文件中块号为零的区域读作零。默认 1 KiB 块的镜像可寻址 12 + 256 个数据块，单文件上限为 268 KiB。可写卷支持普通文件的创建、写入、追加、截短，以及 `mkdir`/`unlink`/`rmdir`/`rename` 目录变更（维护文件类型、`i_links_count`、块组 `bg_used_dirs_count` 与跨目录移动时的 `..` 指向）、打开中文件 `unlink` 延迟释放数据块/inode，并对任一扇区写失败执行元数据回滚（回滚再失败则锁定卷拒绝后续写入）。[ext2 实现](../fs/ext2/ext2.c)
+## 块设备与自测
 
 通用层提供直接读 `blk_read`、缓存读 `blk_read_cached` 和扇区写 `blk_write`，参数为起始扇区、扇区数和内核缓冲区。每台设备持有自旋锁与 8 个直接映射的扇区读缓存槽。整个范围在发出 I/O 前检查，对只读设备或未提供写回调的设备调用 `blk_write` 返回 `-EROFS`。零长度读写可从盘尾开始，后端在多扇区传输中途出错时，前面的扇区可能已完成。写入命中缓存槽时，先将槽位标为失效再调用后端写回调；成功则同步更新槽内数据并恢复有效，失败则保持失效以迫使后续缓存读重新向后端取数，未命中的同槽其他扇区不会被驱逐。[块设备实现](../block/block.c)
 
 RISC-V 平台从设备树收集启用的 virtio-mmio 窗口，启动时选取第一块现代 MMIO v2 块设备作为启动盘。驱动协商 `VIRTIO_BLK_F_RO` 以识别只读设备，队列 0 串行处理单个读（`VIRTIO_BLK_T_IN`）或写（`VIRTIO_BLK_T_OUT`）请求，按方向切换数据描述符的设备可写标志并轮询完成。写请求校验设备仅写回 1 字节状态字；后端返回 I/O 错误状态时向上层报告 `-EIO` 且队列继续可用，超时或违反协议长度时停用该队列并保留静态 DMA 缓冲区。[virtio-blk 驱动](../drivers/virtio/blk.c)
 
-`make test` 会分别报告 `block (memory)` 和 `block (virtio-mmio)`。测试每次启动 QEMU 前为启动盘生成工作副本，在 ext2 卷尾之外附加 32 个已知扇区，与内存模拟盘共用容量、读写、缓存一致性、相邻扇区边界和越界检查。内存模拟盘统计后端读写次数并注入错误，QEMU 测试环境同时额外挂接只读盘与 `blkdebug` 写故障盘，覆盖 `VIRTIO_BLK_F_RO` 只读拦截、后端写入报错及队列恢复。QEMU 正常关机退出后，宿主机脚本直接读取镜像副本，核对专用扇区落盘内容、未写扇区和 ext2 分区完整性。[块设备自测](../tests/test_block.c)
+`make test` 会分别报告 `block (memory)` 和 `block (virtio-mmio)`。测试为 QEMU 准备包含 32 个已知扇区的原始镜像副本，与内存模拟盘共用容量、读写、缓存一致性、相邻扇区边界和越界检查。内存模拟盘统计后端读写次数并注入错误，QEMU 测试环境同时额外挂接只读盘与 `blkdebug` 写故障盘，覆盖 `VIRTIO_BLK_F_RO` 只读拦截、后端写入报错及队列恢复。QEMU 正常关机退出后，宿主机脚本直接读取镜像副本，核对写入内容及其余扇区的完整性。[块设备自测](../tests/test_block.c)
 
 文件系统只向 `struct block_device` 请求扇区。QEMU 平台发现、MMIO 地址映射和 DMA 地址转换留在平台层，virtio 请求队列由驱动管理。移植到其他架构时，新块设备后端实现相同的扇区接口即可复用上层文件系统逻辑。[块设备接口](../include/minux/block.h) · [RISC-V 平台探测](../arch/riscv/virt.c)
 
-## 测试镜像与验收
+RISC-V 自测将子程序、二进制样本和目录枚举样本打包为 `testfs.cpio`，通过第二个 ramfs 实例挂到 `/disk`。这样可以验证跨挂载点路径解析、`EXDEV` 和程序加载。[样本生成脚本](../tests/mktestfs.py) · [挂载和路径测试](../tests/test_rootfs.c)
+
+## ext2 实现与历史验收
+
+仓库保留了 ext2 实现、镜像工具和专用测试。以下记录对应此前接入 ext2 的版本，当前正式内核和自测内核均排除 ext2。原先的 RISC-V 启动流程在块设备探测后直接调用 `ext2_mount()` 读取超级块和根 inode，再调用 `vfs_mount()` 把卷挂到 `/disk`。挂载失败会使根文件系统初始化失败。
+
+路径查找和目录遍历从根 inode 2 开始。每一级目录通过 `next_dirent()` 校验并读取目录项，根据块组描述符找到对应的 inode 表。普通文件的前 12 个逻辑块直接从 inode 取块号，后续块号从一级间接块读取。驱动把一次跨块请求拆开，读满调用者请求的字节数或到达文件尾。普通文件中块号为零的区域读作零。默认 1 KiB 块的镜像可寻址 12 + 256 个数据块，单文件上限为 268 KiB。可写卷支持普通文件的创建、写入、追加、截短，以及 `mkdir`/`unlink`/`rmdir`/`rename` 目录变更（维护文件类型、`i_links_count`、块组 `bg_used_dirs_count` 与跨目录移动时的 `..` 指向）、打开中文件 `unlink` 延迟释放数据块/inode，并对任一扇区写失败执行元数据回滚（回滚再失败则锁定卷拒绝后续写入）。[ext2 实现](../fs/ext2/ext2.c)
 
 宿主机使用 `mke2fs`、`debugfs` 和 `e2fsck` 生成并校验 2 MiB 镜像，固定块大小、inode 数量和大小、UUID、时间戳及文件系统特性。测试文件 `/disk/share/probe/pattern` 长 17 KiB 加 37 字节，`/disk/share/many` 含 36 个定长文件（连同 `.` 和 `..` 共 38 项，跨越两个 1 KiB 目录块）。内核自测校验跨直接块和一级间接块读取、跨块目录单条分批遍历、短读、EOF、只读错误和损坏目录项，用户态 `/test/dirs` 进一步核对单条目 `getdents64` 分批读取、`opendir`/`readdir` 缓冲区重填、`fork` 工作目录隔离与共享目录游标。[镜像生成脚本](../tools/mkext2.py) · [ext2 自测](../tests/test_ext2.c) · [目录用户态测试](../tests/user/dirs.c)
 

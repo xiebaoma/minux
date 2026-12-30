@@ -1,30 +1,11 @@
-#include <minux/block.h>
 #include <minux/console.h>
-#include <minux/ext2.h>
 #include <minux/fs.h>
 #include <minux/procfs.h>
 #include <minux/ramfs.h>
 
 extern const u8 initramfs_start[], initramfs_end[];
 
-static int mount_disk(const struct path *root, struct block_device *dev)
-{
-	struct path mountpoint;
-	struct inode *disk;
-	int err = path_walk(root, root, "/disk", 0, &mountpoint);
-
-	if (err)
-		return err;
-	err = ext2_mount(dev, &disk);
-	if (err)
-		return err;
-	err = vfs_mount(&mountpoint, disk, ext2_destroy);
-	if (err)
-		ext2_destroy(disk);
-	return err;
-}
-
-int rootfs_init(struct block_device *disk)
+int rootfs_init(void)
 {
 	struct inode *ramfs;
 	struct path root, dev;
@@ -43,8 +24,6 @@ int rootfs_init(struct block_device *disk)
 		err = ramfs_add_device(dev.dentry->inode, "console", console_get_operations());
 	if (!err)
 		err = procfs_mount(&root);
-	if (!err && disk)
-		err = mount_disk(&root, disk);
 	if (err)
 		vfs_umount_tree(root.mnt);
 	else

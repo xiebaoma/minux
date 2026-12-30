@@ -439,7 +439,7 @@ void test_user_wait(void)
 		{ wait_probe_getdents, 0, 0, 0,
 		  "getdents64: batched reads, EINVAL/ENOTDIR/EFAULT, shared fork cursor and mountpoint DT_DIR" },
 		{ wait_probe_dirs, 0, 0, 0,
-		  "dirs: libc paths, multi-block getdents64, ext2 create and truncate, and shell redirection" },
+		  "dirs: libc paths, batched getdents64, file create and truncate, and shell redirection" },
 		{ wait_probe_signals, 0, 0, 0,
 		  "signals: libc pgrp/exec inheritance, group SIGINT paths, tty handoff and script kill" },
 		{ wait_probe_libc, 0, 0, 0,
@@ -475,11 +475,20 @@ void test_user_wait(void)
 		    cases[i].entry == wait_probe_cwd || cases[i].entry == wait_probe_getdents ||
 		    cases[i].entry == wait_probe_dirs || cases[i].entry == wait_probe_signals ||
 		    cases[i].entry == wait_probe_libc || cases[i].entry == wait_probe_tools) {
-			int err = test_rootfs_disk_copy();
+			int err = rootfs_init();
 			check(!err, "mount a private filesystem for the user file probe");
 			if (err)
 				continue;
 			private_fs = true;
+			err = test_mount_fixture();
+			check(!err, "mount the private cross-mount fixture");
+			if (err) {
+				struct vfsmount *mnt = vfs_root.mnt;
+
+				vfs_set_root(&saved_root);
+				vfs_umount_tree(mnt);
+				continue;
+			}
 			if (cases[i].entry == wait_probe_files) {
 				struct inode *inode;
 

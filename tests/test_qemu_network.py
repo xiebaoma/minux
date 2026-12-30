@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import re
 import select
-import shutil
 import socket
 import struct
 import subprocess
@@ -112,7 +111,7 @@ def run_qemu(command, verbose, test, *, pass_fds=()):
 
 
 def udpcat_path(size):
-    return f"/disk/udp-{size}".encode()
+    return f"/tmp/udp-{size}".encode()
 
 
 def require_exits(output, commands, status=0):
@@ -180,9 +179,6 @@ def check_udpcat(console, client, listener, forward, prompt):
         if b"usage: udpcat" not in output:
             raise RuntimeError(f"udpcat did not diagnose invalid arguments {args!r}")
 
-
-def check_udpcat_disk(console):
-    prompt = console.wait_for(PROMPT).end()
     for size in UDPCAT_LENGTHS:
         path, payload = udpcat_path(size), udpcat_payload(size)
         output, prompt = console.command(b"cat " + path, prompt)
@@ -192,11 +188,11 @@ def check_udpcat_disk(console):
         if not cat:
             raise RuntimeError(f"missing cat trace for {size} bytes")
         compare_bytes(output[cat.end():], serial_payload + b"user task " + cat[1] + b": exit 0\r\n",
-                      f"rebooted udpcat file {size}B")
+                      f"udpcat file {size}B")
         output, prompt = console.command(b"cksum " + path, prompt)
         require_exits(output, (b"cksum",))
         if b"\r\n" + checksum(payload) + b" " + path + b"\r\n" not in output:
-            raise RuntimeError(f"rebooted udpcat cksum mismatch for {size} bytes")
+            raise RuntimeError(f"udpcat cksum mismatch for {size} bytes")
 
 
 def test_session(console, client, listener, forward):
@@ -365,7 +361,7 @@ def run_static_lan(qemu, verbose, prefix, offlink):
     with net, peer, net.makefile("rb") as reply:
         net.settimeout(4)
         command = qemu + [
-            "-append", f"minux.test=ext2-shell minux.ip=192.168.77.2/{prefix}",
+            "-append", f"minux.test=shell minux.ip=192.168.77.2/{prefix}",
             "-netdev", f"socket,id=static-net,fd={peer.fileno()}",
             "-device", f"virtio-net-device,netdev=static-net,mac={NET_MAC.hex(':')}",
         ]
@@ -378,9 +374,6 @@ def main(args):
     with tempfile.TemporaryDirectory(prefix="minux-network-") as tmpdir, \
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, \
          socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
-        image = Path(tmpdir) / "disk.ext2"
-        shutil.copyfile(args.disk, image)
-        drive = str(image).replace(",", ",,")
         pcap_path = Path(args.pcap) if args.pcap else Path(tmpdir) / "eth0.pcap"
         pcap_path.parent.mkdir(parents=True, exist_ok=True)
         pcap_arg = str(pcap_path).replace(",", ",,")
@@ -391,7 +384,7 @@ def main(args):
             reserved.bind((HOST, 0))
             forward = reserved.getsockname()
         # The forward is bound by QEMU, so release its temporary port just before launch.
-        command = [arg.replace("{image}", drive) for arg in args.qemu] + [
+        command = args.qemu + [
             "-append", "minux.test=network",
             "-netdev", f"user,id=test-net,ipv6=off,hostfwd=udp:{HOST}:{forward[1]}-{GUEST}:{GUEST_PORT}",
             "-device", "virtio-net-device,netdev=test-net",
@@ -399,16 +392,14 @@ def main(args):
         ]
         run_qemu(command, args.verbose, lambda console: test_session(console, client, listener, forward))
         verify_pcap(pcap_path, listener_port)
-        reboot = [arg.replace("{image}", drive + ",readonly=on") for arg in args.qemu]
-        run_qemu(reboot + ["-append", "minux.test=ext2-shell"], args.verbose, check_udpcat_disk)
-        run_static_lan(reboot, args.verbose, 24, "192.168.78.1")
-        run_static_lan(reboot, args.verbose, 26, "192.168.77.65")
+        run_static_lan(args.qemu, args.verbose, 24, "192.168.78.1")
+        run_static_lan(args.qemu, args.verbose, 26, "192.168.77.65")
     print("[       OK ] ICMP Echo Reply from the QEMU gateway (10.0.2.2)")
     print("[       OK ] UDP guest-initiated and hostfwd round trips (17 and 1472 bytes each)")
     print("[       OK ] UDP queues drained and page frames and slab objects restored")
     print("[       OK ] shell ping (loopback, gateway, count, RTT, timeout and Ctrl-C)")
     print("[       OK ] shell udpcat (loopback and host UDP, 0/17/1472 bytes, oversize, timeout and Ctrl-C rebind)")
-    print("[       OK ] udpcat | tee | cksum (file bytes and cksum match after read-only reboot)")
+    print("[       OK ] udpcat | tee | cksum (ramfs file bytes and cksum match)")
     print("[       OK ] eth0 pcap capture recorded ARP, ICMP and UDP frames")
     print("[       OK ] Static IPv4 /24 and /26 (ARP, ICMP, UDP and no off-link route)")
 
@@ -417,11 +408,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--pcap", help="save QEMU eth0 capture to this pcap path")
-    parser.add_argument("--disk", type=Path, required=True, help="unmodified ext2 template")
     parser.add_argument("qemu", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if not any(arg.endswith("file={image}") for arg in args.qemu):
-        parser.error("the QEMU boot drive must use file={image}")
     try:
         main(args)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:

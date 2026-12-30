@@ -6,7 +6,7 @@ MINUX_WINDOWS_BUILD ?= 0
 .DEFAULT_GOAL := all
 ARCH_DIR := arch/$(ARCH)
 ARCH_CONFIG := $(ARCH_DIR)/Makefile
-FS_DIRS := fs fs/ramfs fs/proc fs/ext2
+FS_DIRS := fs fs/ramfs fs/proc
 USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps ping udpcat poweroff reboot
 LIBC_SOURCES := errno sys ctype string stdlib libgen regex malloc env dirent signal write_all stdio exit
 ifeq ($(filter $(ARCH_CONFIG),$(wildcard arch/*/Makefile)),)
@@ -49,7 +49,7 @@ USER_LDFLAGS := -T $(USER_LDSCRIPT) $(ARCH_LDFLAGS) -s
 SRC_DIRS := $(ARCH_DIR) init lib kernel mm $(FS_DIRS) block net drivers/tty $(ARCH_DRIVER_DIRS)
 SRCS := $(foreach d,$(SRC_DIRS),$(wildcard $(d)/*.c $(d)/*.S))
 ifeq ($(TEST),1)
-SRCS     += $(wildcard tests/*.c) $(ARCH_TEST_SRCS)
+SRCS     += $(filter-out tests/test_ext2%.c,$(wildcard tests/*.c)) $(ARCH_TEST_SRCS)
 CFLAGS   += -DCONFIG_SELFTEST
 endif
 OBJS := $(patsubst %,$(BUILD)/%.o,$(basename $(SRCS)))
@@ -58,8 +58,7 @@ OBJS := $(patsubst %,$(BUILD)/%.o,$(basename $(SRCS)))
 $(BUILD)/$(ARCH_DIR)/tests/%.o: CPPFLAGS += -Itests
 
 BLOCK_FIXTURE := $(BUILD)/block-test.img
-EXT2_DISK := $(BUILD)/disk.ext2
-DISK ?= $(EXT2_DISK)
+DISK ?=
 COMMA := ,
 NET ?= 0
 PCAP ?=
@@ -78,7 +77,7 @@ PREPARE_PCAP = @mkdir -p "$(dir $(PCAP_FILE))"
 endif
 PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
 
-.PHONY: all run test test-network test-ext2-persistence debug dump clean
+.PHONY: all run test test-network debug dump clean
 
 ifeq ($(TEST),1)
 USER_INIT := $(BUILD)/$(ARCH_TEST_INIT_SRC:.S=.elf)
@@ -88,19 +87,9 @@ else
 USER_INIT := $(BUILD)/$(ARCH_INIT_SRC:.S=.elf)
 endif
 
-all: $(KERNEL) $(EXT2_DISK) $(BLKDEBUG_CONF)
+all: $(KERNEL) $(BLKDEBUG_CONF)
 
 ifeq ($(TEST),1)
-$(EXT2_DISK): $(DISK_CHILD) tools/mkext2.py $(BLOCK_FIXTURE)
-	python3 tools/mkext2.py $@ $< --sector-fixture $(BLOCK_FIXTURE)
-
-$(BUILD)/tests/user/child-alt.o: $(ARCH_CHILD_SRC) Makefile $(ARCH_CONFIG)
-	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DCHILD_EXIT_CODE=73 -c $< -o $@
-
-$(BUILD)/disk-alt.ext2: $(BUILD)/tests/user/child-alt.elf tools/mkext2.py $(BLOCK_FIXTURE)
-	python3 tools/mkext2.py $@ $< --sector-fixture $(BLOCK_FIXTURE)
-
 $(BLOCK_FIXTURE): tools/mkblockimage.py
 	@mkdir -p $(dir $@)
 	python3 $< $@.tmp
@@ -111,17 +100,6 @@ $(BUILD)/blkdebug.conf: Makefile
 	printf '[inject-error]\nevent = "none"\niotype = "write"\nerrno = "5"\nsector = "4"\n' > $@.tmp
 	mv $@.tmp $@
 
-else
-# 普通数据盘只在首次构建时创建，后续启动复用已有文件。
-ifeq ($(MINUX_WINDOWS_BUILD),1)
-MINUX_PYTHON ?= python.exe
-BOOT_DISK := build/disk.ext2
-else
-MINUX_PYTHON ?= python3
-BOOT_DISK := $(EXT2_DISK)
-endif
-$(BOOT_DISK): | tools/mkbootdisk.py
-	"$(MINUX_PYTHON)" tools/mkbootdisk.py $@
 endif
 
 # 构建带自测的内核，在 QEMU 中验证内核自测和 UART/PLIC 中断
@@ -130,30 +108,18 @@ QUIET_TEST = $(if $(filter 1,$(V)),,@)
 SERIAL_CHECK = $(QUIET_TEST)python3 -B $(SERIAL_TEST) --virtio-net --hz $(CONFIG_HZ) $(if $(filter 1,$(V)),,--quiet)
 NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter 1,$(V)),--verbose) \
 	$(if $(PCAP_FILE),--pcap "$(PCAP_FILE)") \
-	--disk "$(TEST_BUILD)/disk.ext2" $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) \
-	-monitor none -serial stdio
-EXT2_PERSISTENCE_CHECK = $(QUIET_TEST)python3 -B tools/test_ext2_persistence.py \
-	$(if $(filter 1,$(V)),--verbose) "$(TEST_BUILD)/disk.ext2" \
-	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,{image}) -monitor none -serial stdio
+	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf) -monitor none -serial stdio
 test:
 	@MAKE="$(MAKE)" $(TEST_STAGE) "architecture checks" python3 tests/test_build_arch.py
-	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/disk-alt.ext2
-	$(QUIET_TEST)cp $(TEST_BUILD)/disk.ext2 $(TEST_BUILD)/disk-run.ext2
+	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/block-test.img
+	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-run.img
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
-	$(SERIAL_CHECK) --disk disk.ext2 --origin $(TEST_BUILD)/disk.ext2 --image $(TEST_BUILD)/disk-run.ext2 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-run.ext2) $(QEMU_TEST_FLAGS)
-	$(QUIET_TEST)cp $(TEST_BUILD)/disk-alt.ext2 $(TEST_BUILD)/disk-alt-run.ext2
-	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
-	$(SERIAL_CHECK) --disk disk-alt.ext2 --origin $(TEST_BUILD)/disk-alt.ext2 --image $(TEST_BUILD)/disk-alt-run.ext2 73 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/disk-alt-run.ext2) $(QEMU_TEST_FLAGS)
+	$(SERIAL_CHECK) --disk block-run.img --origin $(TEST_BUILD)/block-test.img --image $(TEST_BUILD)/block-run.img 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/block-run.img) $(QEMU_TEST_FLAGS)
 	$(NETWORK_CHECK)
-	$(EXT2_PERSISTENCE_CHECK)
 
 test-network:
-	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf $(TEST_BUILD)/disk.ext2
+	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf
 	$(NETWORK_CHECK)
-
-test-ext2-persistence:
-	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf $(TEST_BUILD)/disk.ext2
-	$(EXT2_PERSISTENCE_CHECK)
 
 $(KERNEL): $(OBJS) $(KERNEL_LDSCRIPT)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
@@ -165,12 +131,12 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
-ROOT_DIRS := bin tmp dev disk proc
+ROOT_DIRS := bin tmp dev proc
 ifeq ($(TEST),1)
-ROOT_FILES += disk/bin/child test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
+ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
 ROOT_FILES += test/cksum test/libc test/tools test/time test/rusage test/poll test/proc test/ps-race test/udp test/icmp
 ROOT_FILES += test/udp-network
-ROOT_DIRS += disk/bin test
+ROOT_DIRS += disk test
 endif
 
 $(ROOTDIR)/init: $(USER_INIT)
@@ -178,10 +144,12 @@ $(ROOTDIR)/init: $(USER_INIT)
 	cp $< $@
 
 ifeq ($(TEST),1)
-# 无盘自测使用内嵌副本；挂载测试盘后由盘上的同路径程序接管。
-$(ROOTDIR)/disk/bin/child: $(DISK_CHILD)
-	@mkdir -p $(dir $@)
-	cp $< $@
+# 自测专用的第二个 ramfs，供跨挂载点测试使用。
+$(BUILD)/testfs.cpio: $(DISK_CHILD) tests/mktestfs.py
+	python3 tests/mktestfs.py $@ $< $(CPIO_CREATE)
+
+$(BUILD)/init/images.o: $(BUILD)/testfs.cpio
+$(BUILD)/init/images.o: CPPFLAGS += -DTESTFS='"$(BUILD)/testfs.cpio"'
 endif
 
 USER_LIBDIR := $(BUILD)/user/libc
@@ -282,7 +250,7 @@ dump: $(KERNEL)
 clean:
 	rm -rf $(BUILD)
 
--include $(OBJS:.o=.d) $(USER_INIT:.elf=.d) $(DISK_CHILD:.elf=.d) $(DISK_CHILD:.elf=-alt.d) $(PIPE_TEST_OBJ:.o=.d)
+-include $(OBJS:.o=.d) $(USER_INIT:.elf=.d) $(DISK_CHILD:.elf=.d) $(PIPE_TEST_OBJ:.o=.d)
 -include $(USER_OBJS:.o=.d) $(USER_CRT:.o=.d) $(LIBC_OBJS:.o=.d) $(USER_TEST_LIBC_OBJS:.o=.d)
 -include $(BUILD)/tests/user/sh_fork.d
 .SECONDARY: $(USER_INIT:.elf=.o) $(DISK_CHILD:.elf=.o)

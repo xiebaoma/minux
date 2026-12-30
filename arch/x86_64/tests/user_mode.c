@@ -632,7 +632,7 @@ static void test_shell_abi(void)
     struct exit_record record = {0};
 
     /* Use a separate ramfs for writable probes and reclaim all cached paths afterwards. */
-    check(rootfs_init(NULL) == 0, "mount a private initramfs for the shell ABI tests");
+    check(rootfs_init() == 0, "mount a private initramfs for the shell ABI tests");
     task_set_user_exit_observer(record_user_exit, &record);
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
         const char *argv[3], *envp[1];

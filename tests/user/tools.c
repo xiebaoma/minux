@@ -127,7 +127,7 @@ static void test_mkdir_cp_mv_rm(void)
 	struct stat st;
 	char buf[256];
 
-	/* mkdir 与 mkdir -p（ramfs 与可写 ext2） */
+	/* mkdir 与 mkdir -p（两个 ramfs 挂载点） */
 	char *mk1[] = { "/bin/mkdir", "-p", "/tmp/ws/a/b", "/disk/share/probe/tdir/sub", NULL };
 	REQUIRE(run_cmd(mk1, NULL, NULL, 0) == 0);
 	REQUIRE(stat("/tmp/ws/a/b", &st) == 0 && S_ISDIR(st.st_mode));
@@ -163,7 +163,7 @@ static void test_mkdir_cp_mv_rm(void)
 	REQUIRE(read_file_str("/disk/share/probe/tdir/moved/b/f2", buf, sizeof(buf)) == 6 &&
 		!strcmp(buf, "alpha\n"));
 
-	/* rm 拒绝无 -r 删除目录，-f 忽略缺失，-rf 清理 ramfs 与 ext2 */
+	/* rm 拒绝无 -r 删除目录，-f 忽略缺失，-rf 清理 两个 ramfs 挂载点 */
 	char *rm_dir_fail[] = { "/bin/rm", "/tmp/ws", NULL };
 	REQUIRE(run_cmd(rm_dir_fail, NULL, NULL, 0) == 1);
 	char *rm_missing_f[] = { "/bin/rm", "-f", "/tmp/no-such-file", NULL };
@@ -268,10 +268,10 @@ static void test_ls_lah(void)
 {
 	char out[2048];
 
-	/* 已知的 ext2 样本可完整校验长格式、UTC 时间和人性化大小。 */
+	/* 已知的 ramfs 样本可完整校验长格式、UTC 时间和人性化大小。 */
 	char *ls_file[] = { "/bin/ls", "-lah", "/disk/share/probe/pattern", NULL };
 	REQUIRE(run_cmd(ls_file, NULL, out, sizeof(out)) == 0);
-	REQUIRE(!strcmp(out, "-rw-r--r-- 1 root root 18K Nov 14 22:13 "
+	REQUIRE(!strcmp(out, "-rw-r--r-- 1 root root 18K Jan 01 00:00 "
 			     "/disk/share/probe/pattern\n"));
 
 	REQUIRE(mkdir("/tmp/ls-lah", 0755) == 0);

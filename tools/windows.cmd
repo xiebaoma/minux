@@ -2,11 +2,8 @@
 setlocal DisableDelayedExpansion
 
 set "TARGET=run"
-set "DISK_ARG=build/disk.ext2"
-set "DISK_PREREQ=build/disk.ext2"
-if "%~1"=="" goto tools
 set "DISK_ARG="
-set "DISK_PREREQ="
+if "%~1"=="" goto tools
 if /i "%~1"=="--no-disk" (
     if not "%~2"=="" goto usage
     goto tools
@@ -24,18 +21,18 @@ set "DISK_ATTR=%~a2"
 if /i "%DISK_ATTR:~0,1%"=="d" goto invalid_disk
 
 rem QEMU uses doubled commas in drive options. sh expands the path as data.
-set "MINUX_EXT2_IMAGE=%~f2"
-set "MINUX_EXT2_IMAGE=%MINUX_EXT2_IMAGE:\=/%"
-set "MINUX_EXT2_IMAGE=%MINUX_EXT2_IMAGE:,=,,%"
-set "DISK_ARG=$${MINUX_EXT2_IMAGE}"
+set "MINUX_DISK_IMAGE=%~f2"
+set "MINUX_DISK_IMAGE=%MINUX_DISK_IMAGE:\=/%"
+set "MINUX_DISK_IMAGE=%MINUX_DISK_IMAGE:,=,,%"
+set "DISK_ARG=$${MINUX_DISK_IMAGE}"
 goto tools
 
 :usage
->&2 echo Usage: windows.cmd [--build-only ^| --no-disk ^| --disk "path\to\disk.ext2"]
+>&2 echo Usage: windows.cmd [--build-only ^| --no-disk ^| --disk "path\to\disk.img"]
 exit /b 2
 
 :invalid_disk
->&2 echo Cannot find the ext2 image "%~f2".
+>&2 echo Cannot find the disk image "%~f2".
 exit /b 1
 
 :tools
@@ -49,20 +46,6 @@ if defined MINUX_QEMU_DIR set "PATH=%MINUX_QEMU_DIR%;%PATH%"
 if defined MINUX_ZIG_DIR set "PATH=%MINUX_ZIG_DIR%;%PATH%"
 if defined MINUX_SH_DIR set "PATH=%MINUX_SH_DIR%;%PATH%"
 set "PATH=%SystemRoot%\System32;%PATH%"
-
-if not defined MINUX_PYTHON (
-    where.exe /q py.exe && set "MINUX_PYTHON=py.exe"
-    if not defined MINUX_PYTHON if exist "%LOCALAPPDATA%\Programs\Python\Python313\python.exe" set "MINUX_PYTHON=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
-    if not defined MINUX_PYTHON set "MINUX_PYTHON=python.exe"
-)
-set "MINUX_PYTHON=%MINUX_PYTHON:\=/%"
-
-if defined DISK_PREREQ if not exist "%~dp0..\build\disk.ext2" (
-    "%MINUX_PYTHON%" -c "import sys; sys.exit(sys.version_info < (3, 9))" >nul 2>&1 || (
-        >&2 echo Python 3.9 or newer is needed to create build/disk.ext2. Install Python or set MINUX_PYTHON.
-        exit /b 1
-    )
-)
 
 if not defined MINUX_MAKE (
     where.exe /q mingw32-make.exe && set "MINUX_MAKE=mingw32-make.exe"
@@ -92,7 +75,7 @@ pushd "%~dp0.." || exit /b 1
 rem The kernel executes at its physical address before enabling Sv39.
 "%MINUX_MAKE%" -j8 ^
     "SHELL=sh.exe" "MINUX_WINDOWS_BUILD=1" "ARCH_BUILD_DIR=build/windows" ^
-    "DISK=%DISK_ARG%" "BOOT_DISK_PREREQ=%DISK_PREREQ%" ^
+    "DISK=%DISK_ARG%" "BOOT_DISK_PREREQ=" ^
     "CC=zig cc -target riscv64-freestanding-none" "LD=zig ld.lld" "AR=zig ar" ^
     "ARCH_KERNEL_CFLAGS=-mcpu=baseline_rv64+m+a+c-d-f+zicsr+zifencei -fno-jump-tables" ^
     "ARCH_USER_CFLAGS=-mcpu=baseline_rv64+m+a+c-d-f" ^

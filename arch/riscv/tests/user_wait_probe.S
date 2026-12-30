@@ -1009,8 +1009,7 @@ wait_probe_getdents:
     ecall
     expect_result 24
     ld      t0, 0(sp)
-    li      t1, 2
-    bne     t0, t1, .Lfail
+    beqz    t0, .Lfail
     lbu     t0, 18(sp)
     li      t1, DT_DIR
     bne     t0, t1, .Lfail

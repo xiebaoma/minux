@@ -100,7 +100,7 @@ static void test_relative_open_openat_and_execve(void)
 }
 
 /*
- * 在跨块 ext2 目录 (/disk/share/many, 38 项) 与可写 ramfs 目录 (/tmp) 上，
+ * 在多条目目录 (/disk/share/many, 38 项) 与可写 ramfs 目录 (/tmp) 上，
  * 用恰好容纳单条记录的缓冲区分批调用 getdents64，并与 opendir/readdir 全量结果逐项比对。
  */
 static void verify_batched_directory(const char *path, size_t expected_min, size_t item_buf_size)
@@ -151,7 +151,7 @@ static void verify_batched_directory(const char *path, size_t expected_min, size
 
 static void test_batched_getdents_and_shared_cursor(void)
 {
-	/* /disk/share/many 含 "." + ".." + 36 个 24 字节文件名（reclen = 48），跨越 2 个 ext2 块。 */
+	/* /disk/share/many 含 "." + ".." + 36 个 24 字节文件名（reclen = 48）。 */
 	verify_batched_directory("/disk/share/many", 38, 48);
 
 	/* 在 /tmp 创建若干定长文件名（len = 10，reclen = 32），验证 ramfs 单条分批读取。 */
@@ -262,15 +262,15 @@ static void test_stat_and_lseek(int writable)
 	REQUIRE(stat("/", &root_st) == 0 && errno == 333);
 	REQUIRE(stat("/disk", &disk_st) == 0 && errno == 333);
 	REQUIRE(S_ISDIR(root_st.st_mode) && S_ISDIR(disk_st.st_mode));
-	REQUIRE(root_st.st_dev != disk_st.st_dev && disk_st.st_ino == 2 && disk_st.st_nlink == 5);
+	REQUIRE(root_st.st_dev != disk_st.st_dev && disk_st.st_ino != 0 && disk_st.st_nlink == 4);
 
 	REQUIRE(stat("/disk/share/probe/pattern", &pat_st) == 0);
 	REQUIRE(lstat("/disk/share/probe/pattern", &pat_lst) == 0);
 	REQUIRE(!memcmp(&pat_st, &pat_lst, sizeof(pat_st)));
 	REQUIRE(S_ISREG(pat_st.st_mode) && (pat_st.st_mode & 0777) == 0644);
 	REQUIRE(pat_st.st_dev == disk_st.st_dev && pat_st.st_nlink == 1);
-	REQUIRE(pat_st.st_size == 17 * 1024 + 37 && pat_st.st_blksize == 1024 &&
-		pat_st.st_blocks == 38 && pat_st.st_mtime == 1700000000L);
+	REQUIRE(pat_st.st_size == 17 * 1024 + 37 && pat_st.st_blksize == 4096 &&
+		pat_st.st_blocks == 35 && pat_st.st_mtime == 0);
 
 	int pat_fd = open("/disk/share/probe/pattern", O_RDONLY);
 	int probe_dfd = open("/disk/share/probe", O_RDONLY | O_DIRECTORY);
@@ -380,10 +380,10 @@ static void test_stat_and_lseek(int writable)
 	REQUIRE(close(afd1) == 0 && close(afd2) == 0);
 
 	if (writable) {
-		int efd = open("/disk/share/probe/ext2-append", O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0644);
+		int efd = open("/disk/share/probe/test-append", O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0644);
 		REQUIRE(efd >= 0 && fstat(efd, &f_st) == 0 && f_st.st_size == 0 && f_st.st_blocks == 0);
 		REQUIRE(write(efd, "alpha", 5) == 5);
-		REQUIRE(fstat(efd, &f_st) == 0 && f_st.st_size == 5 && f_st.st_blocks == 2);
+		REQUIRE(fstat(efd, &f_st) == 0 && f_st.st_size == 5 && f_st.st_blocks == 1);
 		REQUIRE(lseek(efd, 0, SEEK_SET) == 0 && write(efd, "-beta", 5) == 5);
 		REQUIRE(lseek(efd, 0, SEEK_SET) == 0 && read(efd, buf, 16) == 10 &&
 			!memcmp(buf, "alpha-beta", 10));
@@ -488,39 +488,39 @@ static void test_ramfs_mutations_user(void)
 	REQUIRE(remove("/tmp/u-b") == 0 && errno == 777);
 }
 
-static void test_ext2_dir_ops_user(void)
+static void test_dir_ops_user(void)
 {
 	struct stat st;
 	char buf[16], cwd[64];
 
-	REQUIRE(mkdir("/disk/share/probe/ext2-dir", 0755) == 0);
-	REQUIRE(mkdir("/disk/share/probe/ext2-dir/sub", 0700) == 0);
-	REQUIRE(stat("/disk/share/probe/ext2-dir", &st) == 0 && S_ISDIR(st.st_mode) && st.st_nlink == 3);
-	REQUIRE(rmdir("/disk/share/probe/ext2-dir") == -1 && errno == ENOTEMPTY);
+	REQUIRE(mkdir("/disk/share/probe/test-dir", 0755) == 0);
+	REQUIRE(mkdir("/disk/share/probe/test-dir/sub", 0700) == 0);
+	REQUIRE(stat("/disk/share/probe/test-dir", &st) == 0 && S_ISDIR(st.st_mode) && st.st_nlink == 3);
+	REQUIRE(rmdir("/disk/share/probe/test-dir") == -1 && errno == ENOTEMPTY);
 
-	int fd = open("/disk/share/probe/ext2-dir/sub/temp", O_CREAT | O_EXCL | O_RDWR, 0644);
+	int fd = open("/disk/share/probe/test-dir/sub/temp", O_CREAT | O_EXCL | O_RDWR, 0644);
 	REQUIRE(fd >= 0 && write(fd, "hello", 5) == 5);
-	REQUIRE(unlink("/disk/share/probe/ext2-dir/sub/temp") == 0);
+	REQUIRE(unlink("/disk/share/probe/test-dir/sub/temp") == 0);
 	REQUIRE(fstat(fd, &st) == 0 && st.st_nlink == 0 && st.st_size == 5);
-	REQUIRE(write(fd, "-ext2", 5) == 5 && lseek(fd, 0, SEEK_SET) == 0);
-	REQUIRE(read(fd, buf, 10) == 10 && !memcmp(buf, "hello-ext2", 10));
+	REQUIRE(write(fd, "-test", 5) == 5 && lseek(fd, 0, SEEK_SET) == 0);
+	REQUIRE(read(fd, buf, 10) == 10 && !memcmp(buf, "hello-test", 10));
 	REQUIRE(close(fd) == 0);
 
-	REQUIRE(chdir("/disk/share/probe/ext2-dir/sub") == 0);
-	REQUIRE(rename("/disk/share/probe/ext2-dir/sub", "/disk/share/probe/ext2-moved") == 0);
-	REQUIRE(getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, "/disk/share/probe/ext2-moved"));
+	REQUIRE(chdir("/disk/share/probe/test-dir/sub") == 0);
+	REQUIRE(rename("/disk/share/probe/test-dir/sub", "/disk/share/probe/test-moved") == 0);
+	REQUIRE(getcwd(cwd, sizeof(cwd)) == cwd && !strcmp(cwd, "/disk/share/probe/test-moved"));
 	REQUIRE(chdir("..") == 0 && getcwd(cwd, sizeof(cwd)) == cwd &&
 		!strcmp(cwd, "/disk/share/probe"));
-	REQUIRE(chdir("/disk/share/probe/ext2-moved") == 0);
-	REQUIRE(rmdir("/disk/share/probe/ext2-moved") == 0);
+	REQUIRE(chdir("/disk/share/probe/test-moved") == 0);
+	REQUIRE(rmdir("/disk/share/probe/test-moved") == 0);
 	REQUIRE(getcwd(cwd, sizeof(cwd)) == NULL && errno == ENOENT);
 	REQUIRE(stat(".", &st) == 0 && S_ISDIR(st.st_mode) && st.st_nlink == 0);
 	REQUIRE(open("x", O_CREAT | O_RDWR, 0644) == -1 && errno == ENOENT);
 	REQUIRE(chdir("/") == 0);
-	REQUIRE(rmdir("/disk/share/probe/ext2-dir") == 0);
+	REQUIRE(rmdir("/disk/share/probe/test-dir") == 0);
 }
 
-static void test_ext2_create(void)
+static void test_create(void)
 {
 	char buf[16];
 	int fd = open("/disk/created-root", O_CREAT | O_EXCL | O_RDWR | O_TRUNC, 0644);
@@ -542,7 +542,7 @@ static void test_ext2_create(void)
 	REQUIRE(close(fd) == 0 && close(dir) == 0);
 }
 
-static void test_ext2_truncate(void)
+static void test_truncate(void)
 {
 	static const char path[] = "/disk/share/probe/pattern";
 	char buf[16];
@@ -598,7 +598,7 @@ static void test_execvp_and_shell(int writable)
 	REQUIRE(waitpid(pid, &status, 0) == pid);
 	REQUIRE(status == (42 << 8) || status == (73 << 8));
 
-	/* 运行非交互 shell，覆盖路径查找、跨挂载点和 ext2 重定向。 */
+	/* 运行非交互 shell，覆盖路径查找、跨挂载点和 文件重定向。 */
 	static const char script[] =
 		"cd /disk/bin\n"
 		"pwd\n"
@@ -686,9 +686,9 @@ int main(int argc, char **argv)
 	test_stat_and_lseek(writable);
 	test_ramfs_mutations_user();
 	if (writable) {
-		test_ext2_create();
-		test_ext2_truncate();
-		test_ext2_dir_ops_user();
+		test_create();
+		test_truncate();
+		test_dir_ops_user();
 	}
 	test_execvp_and_shell(writable);
 	return 0;
