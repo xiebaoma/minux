@@ -38,6 +38,7 @@ static const struct test_suite suites[] = {
 	{ "elf",    test_elf },
 	{ "initramfs", test_initramfs },
 	{ "block (memory)", test_memory_block },
+	{ "mxfs block", test_mxfs_block },
 	{ "task",   test_task },
 	{ "sched",  test_sched },
 };

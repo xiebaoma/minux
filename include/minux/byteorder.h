@@ -15,5 +15,6 @@ static inline u64 cpu_to_le64(u64 n) { return __builtin_bswap64(n); }
 #endif
 #define le16_to_cpu cpu_to_le16
 #define le32_to_cpu cpu_to_le32
+#define le64_to_cpu cpu_to_le64
 
 #endif

@@ -1,14 +1,12 @@
 """Check ICMP and both UDP directions through QEMU user networking."""
 
 import argparse
-import os
 from pathlib import Path
 import re
 import select
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -16,10 +14,10 @@ from net_common import (
     INBOUND_SEED, OUTBOUND_SEED, UDP_LENGTHS, UDPCAT_LENGTHS,
     checksum, compare_bytes, parse_pcap_packets, receive_udp, udpcat_payload,
 )
+from qemu_console import PROMPT, run_qemu
 from test_uart_irq import NET_MAC, NET_PEER_MAC, arp_frame, internet_checksum, read_net_frame, send_net_frames
 
 
-PROMPT = rb"minux\$ "
 HOST = "127.0.0.1"
 GUEST = "10.0.2.15"
 GUEST_BYTES = bytes((10, 0, 2, 15))
@@ -48,66 +46,6 @@ def exchange_udp(client, listener, forward, deadline):
             raise RuntimeError("guest-initiated UDP changed its source endpoint")
         origin = peer
         listener.sendto(payload, peer)
-
-
-class Console:
-    def __init__(self, qemu, verbose):
-        self.qemu = qemu
-        self.verbose = verbose
-        self.deadline = time.monotonic() + 15
-        self.output = bytearray()
-
-    def read_chunk(self, waiting_for="QEMU shutdown"):
-        left = self.deadline - time.monotonic()
-        if left <= 0 or not select.select([self.qemu.stdout], [], [], left)[0]:
-            raise RuntimeError(f"timed out waiting for {waiting_for}")
-        chunk = os.read(self.qemu.stdout.fileno(), 4096)
-        self.output.extend(chunk)
-        if self.verbose and chunk:
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
-        return chunk
-
-    def wait_for(self, pattern, start=0):
-        regex = re.compile(pattern)
-        while not (match := regex.search(self.output, start)):
-            if not self.read_chunk(repr(pattern)):
-                raise RuntimeError(f"QEMU exited before {pattern!r}")
-        return match
-
-    def send(self, data):
-        self.qemu.stdin.write(data)
-        self.qemu.stdin.flush()
-
-    def command(self, command, start):
-        self.send(command + b"\n")
-        prompt = self.wait_for(PROMPT, start)
-        return bytes(self.output[start:prompt.start()]), prompt.end()
-
-
-def run_qemu(command, verbose, test, *, pass_fds=()):
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, pass_fds=pass_fds) as qemu:
-        console = Console(qemu, verbose)
-        try:
-            test(console)
-            console.send(b"\x04")
-            while console.read_chunk():
-                pass
-            if qemu.wait(timeout=max(0.1, console.deadline - time.monotonic())):
-                raise RuntimeError("QEMU returned a nonzero status")
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            if not verbose:
-                sys.stderr.buffer.write(console.output[-6000:])
-            raise
-        finally:
-            if qemu.poll() is None:
-                qemu.terminate()
-                try:
-                    qemu.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    qemu.kill()
-                    qemu.wait()
 
 
 def udpcat_path(size):

@@ -3,6 +3,7 @@
 #include <minux/container_of.h>
 #include <minux/errno.h>
 #include <minux/limits.h>
+#include <minux/mxfs.h>
 #include <minux/string.h>
 #include "test.h"
 
@@ -194,16 +195,58 @@ static void check_write_device(struct block_device *dev)
 	      "writes preserve neighboring sectors and survive cache eviction");
 }
 
+static void init_memory_disk(void)
+{
+	memset(&memory, 0, sizeof(memory));
+	memory.dev.read_sector = memory_read;
+	memory.dev.write_sector = memory_write;
+	memory.dev.sectors = FIXTURE_SECTORS;
+}
+
+void test_mxfs_block(void)
+{
+	static u8 buf[MXFS_BLOCK_SIZE];
+	struct block_device *dev = &memory.dev;
+	struct mxfs_layout layout = { .data_start = 123 };
+
+	init_memory_disk();
+	dev->flush = memory_flush;
+	fill_written(buf, 24, 8);
+	check(!mxfs_write_block(dev, 3, buf) && memory.writes == 8 &&
+	      memory.data[23][0] == 0 && memory.flushes == 0,
+	      "write eight sectors without an implicit flush");
+	memset(buf, 0, sizeof(buf));
+	check(!blk_read(dev, 24, 8, buf) && matches_written(buf, 24, 8),
+	      "MXFS block 3 maps to sectors 24 through 31");
+	memset(buf, 0, sizeof(buf));
+	check(!mxfs_read_block(dev, 3, buf) && matches_written(buf, 24, 8) && memory.reads == 16,
+	      "read the last complete MXFS block");
+	check(!mxfs_flush(dev) && memory.flushes == 1, "explicit MXFS flush");
+
+	dev->sectors--;
+	check(mxfs_read_block(dev, 3, buf) == -EINVAL &&
+	      mxfs_write_block(dev, 3, buf) == -EINVAL &&
+	      mxfs_read_block(dev, 1ULL << 61, buf) == -EINVAL &&
+	      mxfs_write_block(dev, ULLONG_MAX, buf) == -EINVAL &&
+	      memory.reads == 16 && memory.writes == 8,
+	      "reject partial and overflowing blocks before I/O");
+	dev->sectors++;
+	dev->read_only = true;
+	check(mxfs_write_block(dev, 0, buf) == -EROFS, "MXFS respects read-only devices");
+	dev->read_only = false;
+	memory.fail = true;
+	check(mxfs_read_super(dev, &layout) == -EIO && layout.data_start == 123 &&
+	      mxfs_write_block(dev, 0, buf) == -EIO && mxfs_flush(dev) == -ETIMEDOUT,
+	      "propagate read/write/flush errors without publishing a layout");
+}
+
 void test_memory_block(void)
 {
 	u8 buf[2 * BLK_SECTOR_SIZE];
 	u8 src[2 * BLK_SECTOR_SIZE];
 	unsigned int reads, writes;
 
-	memset(&memory, 0, sizeof(memory));
-	memory.dev.read_sector = memory_read;
-	memory.dev.write_sector = memory_write;
-	memory.dev.sectors = FIXTURE_SECTORS;
+	init_memory_disk();
 	for (size_t sector = 0; sector < FIXTURE_SECTORS; sector++)
 		for (size_t j = 0; j < BLK_SECTOR_SIZE; j++)
 			memory.data[sector][j] = expected_byte(sector, j);

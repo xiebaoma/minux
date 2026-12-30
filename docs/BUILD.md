@@ -6,7 +6,7 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 
 通用工具：GNU Make、`cpio`（支持 `-o -H newc`）、Python 3。
 
-- **RISC-V**：RISC-V 交叉编译工具链、`qemu-system-riscv64`
+- **RISC-V**：RISC-V 交叉编译工具链、`qemu-system-riscv64`。构建 `mkfs.mxfs` 或运行完整回归还需宿主机 C 编译器（默认 `cc`，可用 `HOSTCC` 指定）。
 - **x86-64**：`clang`、`zig`（使用 `zig lld-link`、`zig ld.lld`、`zig ar`；也可通过 `UEFI_LD` / `X86_LD` / `X86_AR` 指定独立工具）、`mtools`、`qemu-system-x86_64` 及 OVMF 固件
 
 ## 在 QEMU 上启动
@@ -17,13 +17,14 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 make run
 ```
 
-构建 `build/minux.elf`，默认从内置 initramfs 启动。`/init` 直接启动 shell。根文件系统使用 ramfs，写入的文件只在本次运行期间有效。可用 `DISK` 将已有镜像接入 QEMU，内核会探测 virtio-blk 设备，镜像内容不参与根文件系统初始化。
+构建 `build/minux.elf`，默认从内置 initramfs 启动。`/init` 直接启动 shell。根文件系统使用 ramfs，写入的文件只在本次运行期间有效。可用 `DISK` 将已有镜像接入 QEMU，内核会探测 virtio-blk 设备并只读校验 MXFS 超级块。启动不会格式化或挂载该镜像。 [创建并格式化 MXFS 镜像](MXFS.md#创建格式化和探测)
 
 常用命令：
 
 | 命令 | 说明 |
 |---|---|
 | `make` | 构建带 initramfs 的内核 |
+| `make mkfs.mxfs` | 单独构建宿主机工具 `build/mkfs.mxfs` |
 | `make run DISK=/path/to/data.img` | 接入指定的原始块设备镜像 |
 | `make run DISK=` | 不挂数据盘，仅使用内存文件系统启动 |
 | `make run NET=1` | 启用 QEMU 用户网络（`eth0`：`10.0.2.15/24`，网关 `10.0.2.2`） |
@@ -70,7 +71,9 @@ make ARCH=x86_64 CONFIG_HZ=250
 make test
 ```
 
-依次运行构建检查、内核自测、串口回归和 QEMU 用户网络测试。块设备测试使用独立的原始扇区镜像。串口回归使用 QEMU 的指令计数时钟验证亚毫秒定时等待。传入 `V=1` 可查看完整日志。
+依次运行构建检查、MXFS 格式和启动回归、内核自测、串口回归和 QEMU 用户网络测试。块设备测试使用独立的原始扇区镜像。串口回归使用 QEMU 的指令计数时钟验证亚毫秒定时等待。传入 `V=1` 可查看完整日志。
+
+使用 `make test-mxfs` 单独运行格式化与正式内核探测测试。测试创建独立临时镜像，包括超过 512 MiB 的稀疏文件，不使用开发者的 `DISK`。
 
 使用 `make test-network` 单独运行网络测试，可传入 `PCAP=build/eth0.pcap` 保存抓包。
 

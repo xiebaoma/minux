@@ -1,0 +1,31 @@
+#include <minux/block.h>
+#include <minux/errno.h>
+#include <minux/mxfs.h>
+
+_Static_assert(MXFS_BLOCK_SIZE == MXFS_SECTORS_PER_BLOCK * BLK_SECTOR_SIZE,
+	       "MXFS v1 requires 512-byte sectors");
+
+/* 先按整块检查容量，保证换算扇区号时不会溢出。 */
+static bool valid_block(const struct block_device *dev, u64 block)
+{
+	return dev && block < dev->sectors / MXFS_SECTORS_PER_BLOCK;
+}
+
+int mxfs_read_block(struct block_device *dev, u64 block, void *dst)
+{
+	if (!valid_block(dev, block))
+		return -EINVAL;
+	return blk_read(dev, block * MXFS_SECTORS_PER_BLOCK, MXFS_SECTORS_PER_BLOCK, dst);
+}
+
+int mxfs_write_block(struct block_device *dev, u64 block, const void *src)
+{
+	if (!valid_block(dev, block))
+		return -EINVAL;
+	return blk_write(dev, block * MXFS_SECTORS_PER_BLOCK, MXFS_SECTORS_PER_BLOCK, src);
+}
+
+int mxfs_flush(struct block_device *dev)
+{
+	return blk_flush(dev);
+}

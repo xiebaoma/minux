@@ -1,17 +1,26 @@
 # Minux 构建脚本
 
 ARCH ?= riscv
+HOSTCC ?= cc
 CONFIG_HZ ?= 100
 .DEFAULT_GOAL := all
 ARCH_DIR := arch/$(ARCH)
 ARCH_CONFIG := $(ARCH_DIR)/Makefile
-FS_DIRS := fs fs/ramfs fs/proc
+FS_DIRS := fs fs/ramfs fs/proc fs/mxfs
 USER_COMMANDS := hello echo cat pwd ls sh wc cksum mkdir rm cp mv head tail grep tee vim clear free uptime ps ping udpcat poweroff reboot
 LIBC_SOURCES := errno sys ctype string stdlib libgen regex malloc env dirent signal write_all stdio exit
 ifeq ($(filter $(ARCH_CONFIG),$(wildcard arch/*/Makefile)),)
 $(error Unsupported ARCH '$(ARCH)': missing $(ARCH_CONFIG))
 endif
 include $(ARCH_CONFIG)
+
+MKFS_MXFS := $(ARCH_BUILD_DIR)/mkfs.mxfs
+.PHONY: mkfs.mxfs
+mkfs.mxfs: $(MKFS_MXFS)
+
+$(MKFS_MXFS): tools/mkfs.mxfs.c include/minux/mxfs_format.h
+	@mkdir -p $(@D)
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Iinclude $< -o $@
 
 # The x86-64 loader and early kernel have their own build rules.
 ifneq ($(ARCH),x86_64)
@@ -74,7 +83,7 @@ PREPARE_PCAP = @mkdir -p "$(dir $(PCAP_FILE))"
 endif
 PIPE_TEST_OBJ := $(BUILD)/$(ARCH_PIPE_TEST_SRC:.c=.o)
 
-.PHONY: all run test test-network debug dump clean
+.PHONY: all run test test-network test-mxfs debug dump clean
 
 ifeq ($(TEST),1)
 USER_INIT := $(BUILD)/$(ARCH_TEST_INIT_SRC:.S=.elf)
@@ -109,11 +118,22 @@ NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf) -monitor none -serial stdio
 test:
 	@MAKE="$(MAKE)" $(TEST_STAGE) "architecture checks" python3 tests/test_build_arch.py
+	@$(TEST_STAGE) "MXFS format and boot" $(MAKE) test-mxfs
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/block-test.img
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-run.img
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
 	$(SERIAL_CHECK) --disk block-run.img --origin $(TEST_BUILD)/block-test.img --image $(TEST_BUILD)/block-run.img 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/block-run.img) $(QEMU_TEST_FLAGS)
 	$(NETWORK_CHECK)
+
+# 探测回归需要正式内核，不能进入会写测试扇区的块设备自测。
+ifeq ($(TEST),1)
+test-mxfs:
+	@$(MAKE) TEST=0 test-mxfs
+else
+test-mxfs: $(MKFS_MXFS) $(KERNEL)
+	$(QUIET_TEST)MAKE="$(MAKE)" python3 -B tests/test_mxfs.py $(MKFS_MXFS) \
+		$(QEMU) $(call qemu_boot,$(KERNEL),@IMAGE@) -monitor none -serial stdio
+endif
 
 test-network:
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 $(TEST_BUILD)/minux.elf

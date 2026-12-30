@@ -6,6 +6,7 @@
 #include <minux/init.h>
 #include <minux/irq.h>
 #include <minux/memblock.h>
+#include <minux/mxfs.h>
 #include <minux/netdevice.h>
 #include <minux/page.h>
 #include <minux/panic.h>
@@ -59,6 +60,8 @@ void kernel_init_rootfs(void)
 	int err;
 
 	boot_disk = platform_probe_boot_disk();
+	if (boot_disk)
+		mxfs_probe(boot_disk);
 	err = rootfs_init();
 	if (err)
 		panic("cannot initialize root filesystem: %d", err);
