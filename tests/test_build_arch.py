@@ -51,7 +51,6 @@ class BuildSelectionTest(unittest.TestCase):
         self.assertNotIn("CONFIG_X86_USER_TEST", build)
         self.assertNotIn("user_init_probe.c", build)
         self.assertNotIn("arch/riscv/", build)
-        self.assertNotIn("ext2", build)
 
     def test_x86_64_can_still_build_the_standalone_probe(self):
         build = plan("ARCH=x86_64", goal="probe").stdout
@@ -141,7 +140,6 @@ class BuildSelectionTest(unittest.TestCase):
         normal = plan("ARCH=riscv").stdout
         selftest = plan("ARCH=riscv", "TEST=1").stdout
         for build in (normal, selftest, plan(goal="all").stdout, plan(goal="debug").stdout):
-            self.assertNotIn("ext2", build)
             self.assertNotIn("virtio-blk-device", build)
         with tempfile.TemporaryDirectory() as directory:
             blank = Path(directory) / "blank.img"

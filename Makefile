@@ -47,7 +47,7 @@ USER_LDFLAGS := -T $(USER_LDSCRIPT) $(ARCH_LDFLAGS) -s
 SRC_DIRS := $(ARCH_DIR) init lib kernel mm $(FS_DIRS) block net drivers/tty $(ARCH_DRIVER_DIRS)
 SRCS := $(foreach d,$(SRC_DIRS),$(wildcard $(d)/*.c $(d)/*.S))
 ifeq ($(TEST),1)
-SRCS     += $(filter-out tests/test_ext2%.c,$(wildcard tests/*.c)) $(ARCH_TEST_SRCS)
+SRCS     += $(wildcard tests/*.c) $(ARCH_TEST_SRCS)
 CFLAGS   += -DCONFIG_SELFTEST
 endif
 OBJS := $(patsubst %,$(BUILD)/%.o,$(basename $(SRCS)))

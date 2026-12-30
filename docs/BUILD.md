@@ -30,7 +30,7 @@ make run
 | `make run UDP_PORT=42001` | 启用网络，将宿主机 `127.0.0.1:42001` UDP 转发到 Minux 同端口 |
 | `make run PCAP=build/eth0.pcap` | 启用网络并将 `eth0` 抓包写入指定 `pcap` 文件 |
 | `make debug` | 启动并暂停 QEMU，等待 GDB 连接 `localhost:1234` |
-| `make clean` | 清理 `build/` 目录（目录中的旧数据盘也会被删除） |
+| `make clean` | 清理 `build/` 构建产物 |
 
 ### x86-64
 

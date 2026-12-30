@@ -1,6 +1,6 @@
 # MXFS 设计前调查：Minux 的存储与 VFS
 
-本文记录 ext2 退出默认构建后的源码现状，供后续设计架构无关的持久化文件系统时查阅。调查范围从内核发现设备到普通文件 I/O、挂载和回收。磁盘布局、空间分配算法、索引结构和事务机制均留待后续设计。
+本文记录移除 ext2 后的源码现状，供后续设计架构无关的持久化文件系统时查阅。调查范围从内核发现设备到普通文件 I/O、挂载和回收。磁盘布局、空间分配算法、索引结构和事务机制均留待后续设计。
 
 **两种架构共用 VFS 和块设备接口，当前只有 RISC-V 能把运行期磁盘交给内核。** RISC-V 可以用现有接口验证扇区读写和设备报错。x86-64 还需要内核存储后端。两种架构都缺少可由上层调用并验证的持久化刷新接口。
 
@@ -54,7 +54,7 @@ inode 回调收到文件内的字节偏移。持久化文件系统需要根据�
 
 * 对设备内字节位置 `p`，扇区号为 `p / BLK_SECTOR_SIZE`，扇区内偏移为 `p % BLK_SECTOR_SIZE`。例如从设备字节 510 读取 6 字节，涉及扇区 0 的最后 2 字节和扇区 1 的前 4 字节。
 * 块层只接受整扇区。更新扇区的一部分且需要保留其余内容时，调用者要取得原内容、修改对应字节并写回整扇区。两次调用之间设备锁已释放，其他写者可能插入，必须考虑整个读改写过程的并发。
-* 保留的 [fs/ext2/ext2.c](../ext2/ext2.c) 可用于核对接口用法。`ext2_read()` 经 `data_block()` 和 `disk_bytes()` 进入 `blk_read_cached()`。已有数据的写入经 `ext2_write()`、`write_allocated_block()`、`ext2_write_bytes()` 进入 `blk_write()`。这些函数属于旧实现，当前 [Makefile](../../Makefile) 的 `FS_DIRS` 只包含 `fs`、`fs/ramfs` 和 `fs/proc`。
+* 当前仓库已移除旧的磁盘文件系统实现，[Makefile](../../Makefile) 的 `FS_DIRS` 只包含 `fs`、`fs/ramfs` 和 `fs/proc`。`blk_read()`、`blk_read_cached()` 和 `blk_write()` 的具体调用方式可对照 [block/block.c](../../block/block.c) 与 [tests/test_block.c](../../tests/test_block.c)。
 
 ### 通用块层与 RISC-V 驱动
 
