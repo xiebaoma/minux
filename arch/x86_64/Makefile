@@ -6,7 +6,6 @@ X86_CC ?= clang
 X86_LD ?= zig ld.lld
 X86_AR ?= zig ar
 QEMU ?= qemu-system-x86_64
-CPIO_CREATE ?= cpio -o -H newc
 OVMF_DIR ?= /opt/homebrew/share/qemu
 OVMF_CODE ?= $(OVMF_DIR)/edk2-x86_64-code.fd
 OVMF_VARS ?= $(OVMF_DIR)/edk2-i386-vars.fd
@@ -196,7 +195,7 @@ $(X86_ROOTDIR)/init: $(X86_USER_INIT)
 
 $(X86_INITRAMFS): $(addprefix $(X86_ROOTDIR)/,$(X86_ROOT_FILES)) Makefile $(ARCH_CONFIG)
 	@mkdir -p $(addprefix $(X86_ROOTDIR)/,$(X86_ROOT_DIRS))
-	cd "$(X86_ROOTDIR)" && printf '%s\n' $(X86_ROOT_DIRS) $(X86_ROOT_FILES) | $(CPIO_CREATE) > ../initramfs.cpio.tmp
+	cd "$(X86_ROOTDIR)" && printf '%s\n' $(X86_ROOT_DIRS) $(X86_ROOT_FILES) | cpio -o -H newc > ../initramfs.cpio.tmp
 	mv "$(ARCH_BUILD_DIR)/initramfs.cpio.tmp" "$@"
 
 $(ARCH_BUILD_DIR)/init/images.o: init/images.S $(X86_INITRAMFS) $(ARCH_CONFIG)
@@ -234,7 +233,7 @@ $(addprefix $(X86_USER_TEST_ROOTDIR)/test/,$(X86_USER_TESTS)): $(X86_USER_TEST_R
 
 $(X86_USER_TEST_INITRAMFS): $(addprefix $(X86_USER_TEST_ROOTDIR)/,$(X86_USER_TEST_FILES)) Makefile $(ARCH_CONFIG)
 	@mkdir -p $(addprefix $(X86_USER_TEST_ROOTDIR)/,$(X86_ROOT_DIRS) test)
-	cd "$(X86_USER_TEST_ROOTDIR)" && printf '%s\n' $(X86_ROOT_DIRS) test $(X86_USER_TEST_FILES) | $(CPIO_CREATE) > ../initramfs.cpio.tmp
+	cd "$(X86_USER_TEST_ROOTDIR)" && printf '%s\n' $(X86_ROOT_DIRS) test $(X86_USER_TEST_FILES) | cpio -o -H newc > ../initramfs.cpio.tmp
 	mv "$(ARCH_BUILD_DIR)/user-test/initramfs.cpio.tmp" "$@"
 
 $(ARCH_BUILD_DIR)/user-test/images.o: init/images.S $(X86_USER_TEST_INITRAMFS) $(ARCH_CONFIG)

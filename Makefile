@@ -2,7 +2,6 @@
 
 ARCH ?= riscv
 CONFIG_HZ ?= 100
-MINUX_WINDOWS_BUILD ?= 0
 .DEFAULT_GOAL := all
 ARCH_DIR := arch/$(ARCH)
 ARCH_CONFIG := $(ARCH_DIR)/Makefile
@@ -20,7 +19,6 @@ CC      := $(CROSS_COMPILE)gcc
 LD      := $(CROSS_COMPILE)ld
 AR      := $(CROSS_COMPILE)ar
 OBJDUMP := $(CROSS_COMPILE)objdump
-CPIO_CREATE ?= cpio -o -H newc
 
 # TEST=1：把 tests/ 下的自测编进内核（`make test` 会自动设置）。
 # 测试版和正式版的目标文件放在不同目录，避免互相混用。
@@ -67,7 +65,6 @@ BOOTARGS ?=
 PCAP_FILE := $(strip $(PCAP))
 NET_ENABLED := $(or $(filter 1,$(NET)),$(PCAP_FILE),$(strip $(UDP_PORT)))
 QEMU_PCAP_ARG = $(subst $(COMMA),$(COMMA)$(COMMA),$(PCAP_FILE))
-BOOT_DISK_PREREQ ?= $(DISK)
 QEMUFLAGS := $(call qemu_boot,$(KERNEL),$(DISK)) \
              $(if $(strip $(BOOTARGS)),-append "$(BOOTARGS)") \
              $(if $(NET_ENABLED),$(call qemu_net,$(strip $(UDP_PORT)))) \
@@ -146,7 +143,7 @@ $(ROOTDIR)/init: $(USER_INIT)
 ifeq ($(TEST),1)
 # 自测专用的第二个 ramfs，供跨挂载点测试使用。
 $(BUILD)/testfs.cpio: $(DISK_CHILD) tests/mktestfs.py
-	python3 tests/mktestfs.py $@ $< $(CPIO_CREATE)
+	python3 tests/mktestfs.py $@ $<
 
 $(BUILD)/init/images.o: $(BUILD)/testfs.cpio
 $(BUILD)/init/images.o: CPPFLAGS += -DTESTFS='"$(BUILD)/testfs.cpio"'
@@ -213,7 +210,7 @@ $(ROOTDIR)/test/truncated: $(USER_INIT)
 
 $(BUILD)/initramfs.cpio: $(addprefix $(ROOTDIR)/,$(ROOT_FILES)) Makefile
 	@mkdir -p $(addprefix $(ROOTDIR)/,$(ROOT_DIRS))
-	cd $(ROOTDIR) && printf '%s\n' $(ROOT_DIRS) $(ROOT_FILES) | $(CPIO_CREATE) > ../initramfs.cpio.tmp
+	cd $(ROOTDIR) && printf '%s\n' $(ROOT_DIRS) $(ROOT_FILES) | cpio -o -H newc > ../initramfs.cpio.tmp
 	mv $@.tmp $@
 
 $(BUILD)/init/images.o: $(BUILD)/initramfs.cpio
@@ -229,17 +226,12 @@ $(BUILD)/%.o: %.S Makefile $(ARCH_CONFIG)
 
 $(OBJS): $(KERNEL_CONFIG_HEADER)
 
-ifeq ($(OS):$(MINUX_WINDOWS_BUILD),Windows_NT:0)
-run:
-	@cmd.exe /d /c "tools\windows.cmd"
-else
-run: $(KERNEL) $(BOOT_DISK_PREREQ)
+run: $(KERNEL) $(DISK)
 	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS)
-endif
 
 # 启动后暂停，等待 GDB 连接 localhost:1234
-debug: $(KERNEL) $(BOOT_DISK_PREREQ)
+debug: $(KERNEL) $(DISK)
 	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS) $(QEMU_DEBUG_FLAGS)
 

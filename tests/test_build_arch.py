@@ -10,7 +10,7 @@ import unittest
 def run_make(*options, goal="run", check=True, dry_run=False):
     # Exercise the defaults even when the parent was invoked with ARCH, TEST or CONFIG_HZ.
     env = os.environ.copy()
-    for name in ("ARCH", "TEST", "CONFIG_HZ", "OS", "MINUX_WINDOWS_BUILD", "DISK", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
+    for name in ("ARCH", "TEST", "CONFIG_HZ", "DISK", "NET", "PCAP", "UDP_PORT", "MAKEFLAGS", "MFLAGS",
                  "GNUMAKEFLAGS", "MAKEOVERRIDES"):
         env.pop(name, None)
     return subprocess.run(
@@ -142,10 +142,12 @@ class BuildSelectionTest(unittest.TestCase):
         selftest = plan("ARCH=riscv", "TEST=1").stdout
         for build in (normal, selftest, plan(goal="all").stdout, plan(goal="debug").stdout):
             self.assertNotIn("ext2", build)
-            self.assertNotIn("mkbootdisk", build)
             self.assertNotIn("virtio-blk-device", build)
-        attached = plan("DISK=build/blank.img", "BOOT_DISK_PREREQ=").stdout
-        self.assertIn('-drive if=none,id=vd0,format=raw,file="build/blank.img"', attached)
+        with tempfile.TemporaryDirectory() as directory:
+            blank = Path(directory) / "blank.img"
+            blank.touch()
+            attached = plan(f"DISK={blank}").stdout
+            self.assertIn(f'-drive if=none,id=vd0,format=raw,file="{blank}"', attached)
         self.assertIn(" -c user/init.S ", normal)
         self.assertIn(" -c tests/user/init.S ", selftest)
         self.assertIn("tests/mktestfs.py build/test/testfs.cpio build/test/tests/user/child.elf", selftest)
@@ -181,15 +183,6 @@ class BuildSelectionTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("CONFIG_HZ must be an integer from 1 to 1000", result.stderr)
                     self.assertEqual(header.read_text(), "#define CONFIG_HZ 100U\n")
-
-    def test_windows_run_uses_native_launcher(self):
-        launch = plan("OS=Windows_NT").stdout
-        self.assertIn("tools\\windows.cmd", launch)
-        self.assertNotIn("riscv64-elf-gcc", launch)
-        native = plan("OS=Windows_NT", "MINUX_WINDOWS_BUILD=1",
-                      "ARCH_BUILD_DIR=build/windows").stdout
-        self.assertNotIn("mkbootdisk", native)
-        self.assertNotIn("virtio-blk-device", native)
 
     def test_network_and_pcap_flags(self):
         plain = plan().stdout
