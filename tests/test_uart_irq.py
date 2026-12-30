@@ -69,6 +69,17 @@ def check_disk_persistence(origin_path, image_path):
             raise RuntimeError(f"unwritten fixture sector {sector} changed on host")
 
 
+def check_disk_reboot(qemu):
+    # Reopen the same image in a fresh VM before any write tests can run again.
+    result = subprocess.run(qemu + ["-append", "minux.test=block-readback"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=TIMEOUT)
+    if result.returncode or b"[       OK ] block readback (" not in result.stdout:
+        tail = result.stdout[-2048:].decode(errors="replace")
+        raise RuntimeError(f"disk readback after reboot failed:\n{tail}")
+    print("[       OK ] disk readback after independent QEMU boot")
+
+
 def check_boot_reservations(output):
     def ranges(label):
         pattern = rb"(?m)^" + re.escape(label) + rb": \[(0x[0-9a-f]+), (0x[0-9a-f]+)\)"
@@ -950,6 +961,8 @@ def main(args):
             run(args, net, peer, reply)
     else:
         run(args)
+    if args.image:
+        check_disk_reboot(args.qemu)
 
 
 if __name__ == "__main__":

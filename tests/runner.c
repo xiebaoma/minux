@@ -49,6 +49,7 @@ static int all_total;
 static bool test_net_irq;
 static bool test_user_network;
 static bool test_shell;
+static bool test_block_reboot;
 
 static void parse_bootargs(void)
 {
@@ -62,6 +63,8 @@ static void parse_bootargs(void)
 		test_net_irq = true;
 	else if (strcmp(mode, "network") == 0)
 		test_user_network = true;
+	else if (strcmp(mode, "block-readback") == 0)
+		test_block_reboot = true;
 }
 
 void test_puts(const char *s)
@@ -192,6 +195,11 @@ __noreturn void run_selftests(void)
 {
 	parse_bootargs();
 	kernel_init_tasks();
+	if (test_block_reboot) {
+		kernel_init_rootfs();
+		run_suite("block readback", test_block_readback);
+		machine_power_off();
+	}
 	run_early_tests();
 	kernel_init_rootfs();
 	if (test_mount_fixture())

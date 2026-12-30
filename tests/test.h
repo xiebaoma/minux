@@ -53,6 +53,7 @@ void test_mm(void);
 void test_elf(void);
 void test_memory_block(void);
 void test_virtio_block(void);
+void test_block_readback(void);
 void test_rootfs(void);
 int test_mount_fixture(void);
 void test_initramfs(void);

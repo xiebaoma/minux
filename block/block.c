@@ -94,3 +94,16 @@ int blk_write(struct block_device *dev, u64 sector, size_t count, const void *sr
 	}
 	return 0;
 }
+
+int blk_flush(struct block_device *dev)
+{
+	if (!dev || !dev->read_sector)
+		return -EINVAL;
+	if (!dev->flush)
+		return -ENOTSUP;
+
+	unsigned long flags = spin_lock_irqsave(&dev->lock);
+	int err = dev->flush(dev);
+	spin_unlock_irqrestore(&dev->lock, flags);
+	return err;
+}

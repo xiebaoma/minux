@@ -95,6 +95,7 @@ $(BLOCK_FIXTURE): tools/mkblockimage.py
 $(BUILD)/blkdebug.conf: Makefile
 	@mkdir -p $(dir $@)
 	printf '[inject-error]\nevent = "none"\niotype = "write"\nerrno = "5"\nsector = "4"\n' > $@.tmp
+	printf '[inject-error]\nevent = "none"\niotype = "flush"\nerrno = "5"\nonce = "on"\n' >> $@.tmp
 	mv $@.tmp $@
 
 endif

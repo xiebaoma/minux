@@ -15,6 +15,7 @@ static struct memory_disk {
 	struct block_device dev;
 	unsigned int reads;
 	unsigned int writes;
+	unsigned int flushes;
 	unsigned int fail_write_at;
 	bool fail;
 	u8 data[FIXTURE_SECTORS][BLK_SECTOR_SIZE];
@@ -46,6 +47,14 @@ static int memory_write(struct block_device *dev, u64 sector, const void *src)
 	}
 	memcpy(disk->data[sector], src, BLK_SECTOR_SIZE);
 	return 0;
+}
+
+static int memory_flush(struct block_device *dev)
+{
+	struct memory_disk *disk = container_of(dev, struct memory_disk, dev);
+
+	disk->flushes++;
+	return disk->fail ? -ETIMEDOUT : 0;
 }
 
 static u8 expected_byte(u64 sector, unsigned int offset)
@@ -220,7 +229,15 @@ void test_memory_block(void)
 	check(blk_read(&memory.dev, 31, 2, buf) == -EINVAL && memory.reads == reads,
 	      "range validation precedes backend I/O");
 
+	check(blk_flush(NULL) == -EINVAL && blk_flush(&memory.dev) == -ENOTSUP,
+	      "reject missing device and unsupported flush");
+	memory.dev.flush = memory_flush;
 	check_write_device(&memory.dev);
+	check(memory.flushes == 0, "writes do not implicitly flush the device");
+	check(!blk_flush(&memory.dev) && memory.flushes == 1, "explicit flush reaches backend once");
+	memory.fail = true;
+	check(blk_flush(&memory.dev) == -ETIMEDOUT, "propagate backend flush timeout");
+	memory.fail = false;
 
 	/* 命中缓存的扇区写入后直接更新缓存；同槽位未缓存扇区写入不驱逐已有缓存。 */
 	check(!blk_read_cached(&memory.dev, 0, 1, buf) && matches(buf, 0, 1),
@@ -359,6 +376,8 @@ static void check_error_device(struct block_device *dev, const struct block_devi
 	      !blk_read(dev, ERR_SECTOR + 1, 1, buf) &&
 	      matches_written(buf, ERR_SECTOR + 1, 1),
 	      "virtio queue recovers to serve healthy writes after backend I/O error");
+	check(blk_flush(dev) == -EIO, "report injected virtio flush failure after successful write");
+	check(!blk_flush(dev), "virtio queue accepts another flush after I/O error");
 }
 
 void test_virtio_block(void)
@@ -372,6 +391,22 @@ void test_virtio_block(void)
 	      "boot disk is writable and test slot probing is bounded");
 	check_read_device(boot_disk, FIXTURE_SECTORS);
 	check_write_device(boot_disk);
+	check(!blk_flush(boot_disk), "flush written sectors before shutdown");
 	check_readonly_device(ro);
 	check_error_device(err_disk, ro);
+}
+
+void test_block_readback(void)
+{
+	u8 buf[WRITE_COUNT * BLK_SECTOR_SIZE];
+
+	check(boot_disk && boot_disk->sectors == FIXTURE_SECTORS &&
+	      !blk_read(boot_disk, WRITE_SECTOR, WRITE_COUNT, buf) &&
+	      matches_written(buf, WRITE_SECTOR, WRITE_COUNT),
+	      "read flushed sectors from the previous boot");
+	check(!blk_read(boot_disk, WRITE_SECTOR - 1, 1, buf) &&
+	      matches(buf, WRITE_SECTOR - 1, 1) &&
+	      !blk_read(boot_disk, WRITE_SECTOR + WRITE_COUNT, 1, buf) &&
+	      matches(buf, WRITE_SECTOR + WRITE_COUNT, 1),
+	      "neighboring sectors remain intact across boots");
 }

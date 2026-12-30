@@ -19,6 +19,7 @@ struct block_device {
 	bool read_only;
 	int (*read_sector)(struct block_device *dev, u64 sector, void *dst);
 	int (*write_sector)(struct block_device *dev, u64 sector, const void *src);
+	int (*flush)(struct block_device *dev);
 	struct spinlock lock;
 	struct blk_cache_entry cache[BLK_CACHE_SLOTS];
 };
@@ -29,5 +30,8 @@ extern struct block_device *boot_disk;
 int blk_read(struct block_device *dev, u64 sector, size_t count, void *dst);
 int blk_read_cached(struct block_device *dev, u64 sector, size_t count, void *dst);
 int blk_write(struct block_device *dev, u64 sector, size_t count, const void *src);
+
+/* 显式等待此前已完成的写入持久化。后端缺少刷新能力时返回 -ENOTSUP。 */
+int blk_flush(struct block_device *dev);
 
 #endif
