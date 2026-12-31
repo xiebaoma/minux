@@ -57,6 +57,8 @@ int mxfs_inode_validate(const struct mxfs_inode *inode, const struct mxfs_layout
  * - create：分配编号、写入初始元数据及空 Extent Tree 并 Flush；out 可为 NULL。
  * - read：校验编号与位图分配状态，解码并校验目标 256 B 槽位；未分配返回 -ENOENT。
  * - write：整块读取后仅覆盖目标 256 B 槽位并 Flush；禁止改变已有 inode 的文件类型。
+ *   write 仅负责 inode 元数据落盘与本地格式校验，不修改块位图；调用方在写入非空
+ *   extent_root 映射前必须先通过 mxfs_alloc_block() 完成对应数据块/索引块分配。
  * - delete：禁止释放根 inode 或仍有数据块/索引映射的 inode（-EBUSY），清零落盘后归还位图。
  */
 int mxfs_inode_create(struct mxfs *fs, u32 mode, u64 *ino, struct mxfs_inode *out);

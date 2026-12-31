@@ -150,8 +150,16 @@ class MxfsTest(unittest.TestCase):
         self.assertIn("[       OK ] mxfs inode", log)
         self.assertIn("[       OK ] mxfs persistence", log)
 
-        # Independently parse raw on-disk bitmap and 256-byte inode slots on the host.
+        # Independently parse raw on-disk bitmaps and 256-byte inode slots on the host.
         image = self.disk.read_bytes()
+        bbmap = image[BLOCK:2 * BLOCK]
+        used_blocks = {*range(0, 5), 5, 6, 8}
+        for blk in range(80):
+            bit = (bbmap[blk // 8] >> (blk % 8)) & 1
+            self.assertEqual(bit, 1 if blk in used_blocks else 0, f"block bitmap bit {blk}")
+        for bit_idx in range(80, 128):
+            self.assertEqual((bbmap[bit_idx // 8] >> (bit_idx % 8)) & 1, 1)
+
         live = {1, 2, *range(4, 15), 16, 17}
         ibmap = image[2 * BLOCK:3 * BLOCK]
         for ino in range(1, 21):
@@ -178,7 +186,7 @@ class MxfsTest(unittest.TestCase):
         self.assertEqual((ino16["mode"], ino16["size"], ino16["blocks"]),
                          (S_IFREG | 0o640, 20480, 3))
         self.assertEqual(ino16["extent_hdr"], (EXTENT_MAGIC, 2, 0, 0, 0))
-        self.assertEqual(ino16["extents"][:2], [(0, 2, 5), (4, 1, 10)])
+        self.assertEqual(ino16["extents"][:2], [(0, 2, 5), (4, 1, 8)])
         self.assertEqual(ino16["extents"][2:], [(0, 0, 0)] * 5)
 
         ino17 = unpack_inode(slot(17))
@@ -189,7 +197,7 @@ class MxfsTest(unittest.TestCase):
         for deleted in (3, 15, 18, 19, 20):
             self.assertEqual(slot(deleted), bytes(INODE_SIZE), f"deleted slot {deleted}")
 
-        # Second independent QEMU boot reads back, verifies and reallocates freed inodes.
+        # Second independent QEMU boot reads back, skips inode 16's blocks and reallocates freed inodes.
         result = subprocess.run(command + ["-append", "minux.test=mxfs-inode-readback"],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
         log = result.stdout.decode(errors="replace")
@@ -197,6 +205,8 @@ class MxfsTest(unittest.TestCase):
         self.assertIn("[       OK ] mxfs persistence", log)
 
         image = self.disk.read_bytes()
+        bbmap = image[BLOCK:2 * BLOCK]
+        self.assertEqual(bbmap, bitmap(BLOCK, 80, 10))
         self.assertEqual(image[2 * BLOCK:3 * BLOCK], b"\xff" * BLOCK)
         for reused in (3, 15, 18, 19, 20):
             parsed = unpack_inode(slot(reused))

@@ -224,7 +224,7 @@ flowchart TD
 | `mxfs_get_space` | 读取当前 `free_blocks` 与 `free_inodes`。 |
 | `mxfs_inode_create` | 分配编号、编码初始元数据与空 Extent Tree、整块 RMW 写回并 Flush；读取目标块失败时自动回滚已分配的位图位。 |
 | `mxfs_inode_read` | 校验编号范围与位图占用位，读取所在块并解码校验 256 B 记录，成功后才写入调用方输出；未分配返回 `-ENOENT`。 |
-| `mxfs_inode_write` | 读取完整 4096 B 块，禁止篡改已有文件类型，仅更新目标 256 B 槽位并保留同块其余 15 个 inode，写回后 Flush。 |
+| `mxfs_inode_write` | 读取完整 4096 B 块，禁止篡改已有文件类型，仅更新目标 256 B 槽位并保留同块其余 15 个 inode，写回后 Flush。该接口只落盘元数据并做本地格式校验，不维护块位图；写入非空 `extent_root` 映射前须由调用方先通过 `mxfs_alloc_block` 分配对应物理块（v6.6 起由文件数据管理模块统一负责分配与建图）。 |
 | `mxfs_inode_delete` | 拒绝根 inode、未分配编号及仍含数据块或索引映射（`-EBUSY`）的 inode；先将盘上 256 B 槽位清零并 Flush，再调用 `mxfs_free_inode` 归还位图。 |
 
 ### 错误处理与当前限制

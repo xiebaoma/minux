@@ -482,15 +482,21 @@ static void test_validation_and_errors(void)
 	check(mxfs_inode_write(fs, MXFS_ROOT_INO, &root_bad) == -EINVAL,
 	      "forbid dropping root directory nlink below 2");
 
-	/* 仍含数据块或有效映射的 inode 禁止在 v6.5 直接回收。 */
+	/* 仍含数据块或有效映射的 inode 禁止在 v6.5 直接回收；写入映射前先通过分配器分配物理块。 */
+	u64 blk0 = 0, blk1 = 0;
 	bad = good;
+	check(!mxfs_alloc_block(fs, &blk0) && !mxfs_alloc_block(fs, &blk1) &&
+	      blk0 == DATA_START && blk1 == DATA_START + 1,
+	      "allocate real data blocks before attaching test extent");
 	bad.blocks = 2;
 	bad.extent_root.header.entries = 1;
 	bad.extent_root.extents[0] = (struct mxfs_extent){
-		.logical_start = 0, .length = 2, .physical_start = DATA_START
+		.logical_start = 0, .length = 2, .physical_start = blk0
 	};
 	check(!mxfs_inode_write(fs, 2, &bad) && mxfs_inode_delete(fs, 2) == -EBUSY &&
-	      !mxfs_inode_write(fs, 2, &good),
+	      !mxfs_inode_write(fs, 2, &good) &&
+	      !mxfs_free_block(fs, blk0) && !mxfs_free_block(fs, blk1) &&
+	      space_eq(fs, DATA_BLOCKS, TEST_INODES - 2),
 	      "refuse deleting inode that still has extent mappings or blocks");
 
 	/* 逐项注入盘上损坏并确认 mxfs_inode_read 拒绝发布且不污染输出缓冲区。 */
@@ -866,8 +872,9 @@ void test_mxfs_inode(void)
 
 /*
  * tests/test_mxfs.py 独占的 80 块（20 inode，跨块 3..4）QEMU 双启动持久化测试：
- * 第一次启动创建 2..18，修改 2、16（带 Extent）、17，回收 3、15、18；
- * 第二次启动重新校验所有存活/释放状态，并验证 3、15、18 与剩余空闲编号均可重新分配。
+ * 第一次启动创建 2..18，通过分配器分配块 5、6、8 写入 inode 16 的两段 Extent，
+ * 修改 2、17 并回收 3、15、18；第二次启动校验块/inode 位图、全部元数据、Extent 映射，
+ * 并验证再次分配块会跳过 5、6、8（拿到 7 和 9），释放的 inode 编号也可重新分配。
  */
 static void inode_persistence(void *arg)
 {
@@ -881,6 +888,7 @@ static void inode_persistence(void *arg)
 	}
 	if (!readback) {
 		u64 ino = 0;
+		u64 b0 = 0, b1 = 0, b_gap = 0, b2 = 0;
 		bool ok = space_eq(fs, 75, 19);
 
 		for (u64 expected = 2; expected <= 18; expected++) {
@@ -904,13 +912,20 @@ static void inode_persistence(void *arg)
 		node.reserved[23] = 0x5a;
 		check(!mxfs_inode_write(fs, 2, &node), "persist modified inode 2");
 
+		/* 通过真实块分配器申请 {5, 6, 8}（释放中间块 7 构造非连续两段 Extent）。 */
+		check(!mxfs_alloc_block(fs, &b0) && b0 == 5 &&
+		      !mxfs_alloc_block(fs, &b1) && b1 == 6 &&
+		      !mxfs_alloc_block(fs, &b_gap) && b_gap == 7 &&
+		      !mxfs_alloc_block(fs, &b2) && b2 == 8 &&
+		      !mxfs_free_block(fs, b_gap),
+		      "allocate real data blocks {5, 6, 8} for inode 16 extents");
 		check(!mxfs_inode_read(fs, 16, &node), "read boundary inode 16 for extent update");
 		node.size = 20480;
 		node.blocks = 3;
 		node.extent_root.header.entries = 2;
-		node.extent_root.extents[0] = (struct mxfs_extent){ 0, 2, 5 };
-		node.extent_root.extents[1] = (struct mxfs_extent){ 4, 1, 10 };
-		check(!mxfs_inode_write(fs, 16, &node), "persist boundary inode 16 with extents");
+		node.extent_root.extents[0] = (struct mxfs_extent){ 0, 2, b0 };
+		node.extent_root.extents[1] = (struct mxfs_extent){ 4, 1, b2 };
+		check(!mxfs_inode_write(fs, 16, &node), "persist boundary inode 16 with allocated extents");
 
 		check(!mxfs_inode_read(fs, 17, &node), "read boundary inode 17 for update");
 		node.uid = 500;
@@ -921,10 +936,12 @@ static void inode_persistence(void *arg)
 		check(!mxfs_inode_write(fs, 17, &node), "persist boundary inode 17");
 
 		check(!mxfs_inode_delete(fs, 3) && !mxfs_inode_delete(fs, 15) &&
-		      !mxfs_inode_delete(fs, 18) && space_eq(fs, 75, 5),
-		      "delete inodes 3, 15 and 18 before first shutdown");
+		      !mxfs_inode_delete(fs, 18) && space_eq(fs, 72, 5),
+		      "delete inodes 3, 15 and 18 with consistent free block/inode counts");
 	} else {
-		check(space_eq(fs, 75, 5), "reconstruct free counts on second boot");
+		u64 next_blk0 = 0, next_blk1 = 0;
+
+		check(space_eq(fs, 72, 5), "reconstruct free block and inode counts on second boot");
 		check(!mxfs_inode_read(fs, 1, &node) && node.mode == (S_IFDIR | 0755) &&
 		      node.nlink == 2, "verify root inode after reboot");
 		check(!mxfs_inode_read(fs, 2, &node) &&
@@ -940,7 +957,7 @@ static void inode_persistence(void *arg)
 		      node.extent_root.extents[0].length == 2 &&
 		      node.extent_root.extents[0].physical_start == 5 &&
 		      node.extent_root.extents[1].logical_start == 4 &&
-		      node.extent_root.extents[1].physical_start == 10,
+		      node.extent_root.extents[1].physical_start == 8,
 		      "verify boundary inode 16 and extent root after reboot");
 		check(!mxfs_inode_read(fs, 17, &node) &&
 		      node.uid == 500 && node.gid == 600 && node.size == 4096 &&
@@ -964,6 +981,11 @@ static void inode_persistence(void *arg)
 		      mxfs_inode_read(fs, 20, &node) == -ENOENT,
 		      "deleted and unallocated inodes remain unallocated after reboot");
 
+		/* 验证重启后块分配器跳过 inode 16 占用的 5、6、8，依次分配空闲块 7 和 9。 */
+		check(!mxfs_alloc_block(fs, &next_blk0) && next_blk0 == 7 &&
+		      !mxfs_alloc_block(fs, &next_blk1) && next_blk1 == 9,
+		      "skip inode 16 extent blocks {5, 6, 8} when allocating after reboot");
+
 		const u64 expected_reuse[5] = { 3, 15, 18, 19, 20 };
 		bool reused_ok = true;
 		for (size_t i = 0; i < 5; i++) {
@@ -973,8 +995,8 @@ static void inode_persistence(void *arg)
 			    got != expected_reuse[i] || node.size != 0 || node.uid != 0)
 				reused_ok = false;
 		}
-		check(reused_ok && space_eq(fs, 75, 0),
-		      "reallocate freed inode numbers cleanly after reboot");
+		check(reused_ok && space_eq(fs, 70, 0),
+		      "reallocate freed inode numbers with consistent final free counts");
 	}
 	mxfs_destroy(fs);
 }
