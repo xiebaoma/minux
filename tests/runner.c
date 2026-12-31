@@ -71,6 +71,10 @@ static void parse_bootargs(void)
 		mxfs_test = test_mxfs_write;
 	else if (strcmp(mode, "mxfs-readback") == 0)
 		mxfs_test = test_mxfs_readback;
+	else if (strcmp(mode, "mxfs-inode-write") == 0)
+		mxfs_test = test_mxfs_inode_write;
+	else if (strcmp(mode, "mxfs-inode-readback") == 0)
+		mxfs_test = test_mxfs_inode_readback;
 }
 
 void test_puts(const char *s)
@@ -207,6 +211,8 @@ __noreturn void run_selftests(void)
 		kernel_init_irqs();
 		if (mxfs_test == test_mxfs_write)
 			run_suite("mxfs space", test_mxfs_space);
+		if (mxfs_test == test_mxfs_inode_write)
+			run_suite("mxfs inode", test_mxfs_inode);
 		run_suite("mxfs persistence", mxfs_test);
 		machine_power_off();
 	}

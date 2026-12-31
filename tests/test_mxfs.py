@@ -14,7 +14,44 @@ from qemu_console import PROMPT, run_qemu
 
 
 BLOCK = 4096
+INODE_SIZE = 256
+EXTENT_MAGIC = 0x5845584D  # "MXEX"
+S_IFDIR = 0o040000
+S_IFREG = 0o100000
+ROOT_MODE = S_IFDIR | 0o755
 SUPER = struct.Struct("<4sIII7Q")
+INODE_BASE = struct.Struct("<IIIIQQ")
+INODE_TS = struct.Struct("<qII")
+INODE_EXT_META = struct.Struct("<II24s")
+EXTENT_HDR = struct.Struct("<IHHII")
+EXTENT_REC = struct.Struct("<IIQ")
+
+
+def pack_root_inode():
+    buf = bytearray(INODE_SIZE)
+    INODE_BASE.pack_into(buf, 0, ROOT_MODE, 2, 0, 0, 0, 0)
+    EXTENT_HDR.pack_into(buf, 128, EXTENT_MAGIC, 0, 0, 0, 0)
+    return bytes(buf)
+
+
+def unpack_inode(raw):
+    assert len(raw) == INODE_SIZE
+    mode, nlink, uid, gid, size, blocks = INODE_BASE.unpack_from(raw, 0)
+    atime = INODE_TS.unpack_from(raw, 32)
+    mtime = INODE_TS.unpack_from(raw, 48)
+    ctime = INODE_TS.unpack_from(raw, 64)
+    btime = INODE_TS.unpack_from(raw, 80)
+    flags, generation, reserved = INODE_EXT_META.unpack_from(raw, 96)
+    eh_magic, eh_entries, eh_depth, eh_flags, eh_reserved = EXTENT_HDR.unpack_from(raw, 128)
+    extents = [EXTENT_REC.unpack_from(raw, 144 + i * 16) for i in range(7)]
+    return {
+        "mode": mode, "nlink": nlink, "uid": uid, "gid": gid,
+        "size": size, "blocks": blocks,
+        "atime": atime, "mtime": mtime, "ctime": ctime, "btime": btime,
+        "flags": flags, "generation": generation, "reserved": reserved,
+        "extent_hdr": (eh_magic, eh_entries, eh_depth, eh_flags, eh_reserved),
+        "extents": extents,
+    }
 
 
 def bitmap(size, count, used):
@@ -100,6 +137,72 @@ class MxfsTest(unittest.TestCase):
             expected[4 * BLOCK:zero_end * BLOCK] = bytes((zero_end - 4) * BLOCK)
             self.assertEqual(self.disk.read_bytes(), bytes(expected), mode)
 
+    def test_inode(self):
+        # 80 blocks -> 20 inodes across two inode table blocks (blocks 3 and 4).
+        self.blank(80 * BLOCK)
+        self.mkfs()
+        command = self.boot_command(TEST_KERNEL)
+
+        result = subprocess.run(command + ["-append", "minux.test=mxfs-inode-write"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        log = result.stdout.decode(errors="replace")
+        self.assertEqual(result.returncode, 0, log)
+        self.assertIn("[       OK ] mxfs inode", log)
+        self.assertIn("[       OK ] mxfs persistence", log)
+
+        # Independently parse raw on-disk bitmap and 256-byte inode slots on the host.
+        image = self.disk.read_bytes()
+        live = {1, 2, *range(4, 15), 16, 17}
+        ibmap = image[2 * BLOCK:3 * BLOCK]
+        for ino in range(1, 21):
+            bit = (ibmap[(ino - 1) // 8] >> ((ino - 1) % 8)) & 1
+            self.assertEqual(bit, 1 if ino in live else 0, f"bitmap bit for ino {ino}")
+        for bit_idx in range(20, 64):
+            self.assertEqual((ibmap[bit_idx // 8] >> (bit_idx % 8)) & 1, 1)
+
+        def slot(ino):
+            start = 3 * BLOCK + (ino - 1) * INODE_SIZE
+            return image[start:start + INODE_SIZE]
+
+        self.assertEqual(slot(1), pack_root_inode())
+        ino2 = unpack_inode(slot(2))
+        self.assertEqual((ino2["mode"], ino2["nlink"], ino2["uid"], ino2["gid"]),
+                         (S_IFREG | 0o600, 3, 101, 202))
+        self.assertEqual((ino2["size"], ino2["blocks"]), (0x100002000, 0))
+        self.assertEqual(ino2["mtime"], (1735689600, 123456789, 0))
+        self.assertEqual((ino2["flags"], ino2["generation"]), (0x11, 7))
+        self.assertEqual((ino2["reserved"][0], ino2["reserved"][23]), (0xA5, 0x5A))
+        self.assertEqual(ino2["extent_hdr"], (EXTENT_MAGIC, 0, 0, 0, 0))
+
+        ino16 = unpack_inode(slot(16))
+        self.assertEqual((ino16["mode"], ino16["size"], ino16["blocks"]),
+                         (S_IFREG | 0o640, 20480, 3))
+        self.assertEqual(ino16["extent_hdr"], (EXTENT_MAGIC, 2, 0, 0, 0))
+        self.assertEqual(ino16["extents"][:2], [(0, 2, 5), (4, 1, 10)])
+        self.assertEqual(ino16["extents"][2:], [(0, 0, 0)] * 5)
+
+        ino17 = unpack_inode(slot(17))
+        self.assertEqual((ino17["mode"], ino17["uid"], ino17["gid"], ino17["size"], ino17["generation"]),
+                         (S_IFREG | 0o640, 500, 600, 4096, 9))
+        self.assertEqual(ino17["btime"], (1700000000, 999999999, 0))
+
+        for deleted in (3, 15, 18, 19, 20):
+            self.assertEqual(slot(deleted), bytes(INODE_SIZE), f"deleted slot {deleted}")
+
+        # Second independent QEMU boot reads back, verifies and reallocates freed inodes.
+        result = subprocess.run(command + ["-append", "minux.test=mxfs-inode-readback"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        log = result.stdout.decode(errors="replace")
+        self.assertEqual(result.returncode, 0, log)
+        self.assertIn("[       OK ] mxfs persistence", log)
+
+        image = self.disk.read_bytes()
+        self.assertEqual(image[2 * BLOCK:3 * BLOCK], b"\xff" * BLOCK)
+        for reused in (3, 15, 18, 19, 20):
+            parsed = unpack_inode(slot(reused))
+            self.assertEqual((parsed["mode"], parsed["nlink"], parsed["size"], parsed["extent_hdr"]),
+                             (S_IFREG | 0o644, 1, 0, (EXTENT_MAGIC, 0, 0, 0, 0)))
+
     def test_format(self):
         # Minimum disk, 64 MiB, exact and partial bitmap blocks, second inode bitmap.
         for blocks, inodes, ib, table, data in (
@@ -119,7 +222,8 @@ class MxfsTest(unittest.TestCase):
                     self.assertEqual(image.read(BLOCK), header.ljust(BLOCK, b"\0"))
                     self.assertEqual(image.read((ib - 1) * BLOCK), bitmap((ib - 1) * BLOCK, blocks, data))
                     self.assertEqual(image.read((table - ib) * BLOCK), bitmap((table - ib) * BLOCK, inodes, 1))
-                    self.assertEqual(image.read((data - table) * BLOCK), bytes((data - table) * BLOCK))
+                    expected_table = pack_root_inode() + bytes((data - table) * BLOCK - INODE_SIZE)
+                    self.assertEqual(image.read((data - table) * BLOCK), expected_table)
                 self.boot(layout_log(blocks, inodes, ib, table, data))
 
     def test_overwrite_protection(self):
@@ -169,13 +273,21 @@ class MxfsTest(unittest.TestCase):
         self.blank(16 * BLOCK + 512)
         self.boot(["mxfs: invalid device capacity"])
 
-        # A valid non-default inode density must not be rejected by the kernel.
+        # Old pre-v6.5 images with an all-zero root inode must be rejected.
         header = SUPER.pack(b"MXFS", 1, BLOCK, 256, 16, 17, 1, 2, 3, 5, 1)
         self.disk.write_bytes(header.ljust(16 * BLOCK, b"\0"))
+        self.boot(["mxfs: uninitialized root inode"])
+
+        # A valid non-default inode density with a formatted root inode must pass.
+        raw = bytearray(header.ljust(16 * BLOCK, b"\0"))
+        raw[3 * BLOCK:3 * BLOCK + INODE_SIZE] = pack_root_inode()
+        self.disk.write_bytes(raw)
         self.boot(layout_log(16, 17, 2, 3, 5))
         conf = self.disk.with_suffix(".conf")
         conf.write_text('[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "5"\n')
         self.boot(["mxfs: superblock read failed (-5)"], driver=f"blkdebug:{conf}:{self.disk}")
+        conf.write_text('[inject-error]\nevent = "none"\niotype = "read"\nerrno = "5"\nsector = "24"\n')
+        self.boot(["mxfs: root inode read failed (-5)"], driver=f"blkdebug:{conf}:{self.disk}")
 
     def test_corrupt_superblocks(self):
         valid = [b"MXFS", 1, BLOCK, 256, 16, 4, 1, 2, 3, 4, 1]

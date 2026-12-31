@@ -82,17 +82,33 @@ static void write_bitmap(int fd, uint64_t start, uint64_t count, uint64_t used)
 	}
 }
 
+static void mxfs_encode_root_inode(uint8_t *buf)
+{
+	memset(buf, 0, MXFS_INODE_SIZE);
+	put_le32(buf + MXFS_INO_MODE, MXFS_ROOT_MODE);
+	put_le32(buf + MXFS_INO_NLINK, MXFS_ROOT_NLINK);
+	put_le32(buf + MXFS_INO_EXTENT_ROOT + MXFS_EH_MAGIC, MXFS_EXTENT_MAGIC);
+}
+
 static void format_image(int fd, const struct mxfs_layout *layout, bool force)
 {
 	uint8_t buf[MXFS_BLOCK_SIZE] = { 0 };
+	uint64_t root_block;
+	unsigned int root_offset;
 
 	/* Invalidate a previous signature before replacing its metadata. */
 	if (force)
 		write_block(fd, 0, buf);
 	write_bitmap(fd, layout->block_bitmap_start, layout->block_count, layout->data_start);
 	write_bitmap(fd, layout->inode_bitmap_start, layout->inode_count, 1);
-	for (uint64_t block = layout->inode_table_start; block < layout->data_start; block++)
+	if (!mxfs_inode_loc(layout, MXFS_ROOT_INO, &root_block, &root_offset))
+		errx(1, "invalid root inode location");
+	for (uint64_t block = layout->inode_table_start; block < layout->data_start; block++) {
+		memset(buf, 0, MXFS_BLOCK_SIZE);
+		if (block == root_block)
+			mxfs_encode_root_inode(buf + root_offset);
 		write_block(fd, block, buf);
+	}
 	mxfs_encode_super(buf, layout);
 	write_block(fd, 0, buf);
 	if (fsync(fd))

@@ -13,10 +13,10 @@
 #define BITS MXFS_BITS_PER_BLOCK
 #define FIRST (BITS - 3)
 
-/* 稀疏设备只存块 0..4 和最后四个数据块。两张位图各有四个跨块的空闲位。 */
+/* 稀疏设备只存块 0..5 和最后四个数据块。两张位图各有四个跨块的空闲位。 */
 static struct {
 	struct block_device dev;
-	u8 metadata[5][MXFS_BLOCK_SIZE];
+	u8 metadata[6][MXFS_BLOCK_SIZE];
 	u8 data[4][MXFS_BLOCK_SIZE];
 	u64 trace[2 * SECTORS];
 	unsigned int reads, writes, flushes, flushed_at;
@@ -29,7 +29,7 @@ static u8 *sector_data(u64 sector)
 	u64 block = sector / SECTORS;
 	unsigned int offset = sector % SECTORS * BLK_SECTOR_SIZE;
 
-	if (block < 5)
+	if (block < 6)
 		return disk.metadata[block] + offset;
 	if (block >= FIRST && block <= BITS)
 		return disk.data[block - FIRST] + offset;
@@ -88,6 +88,14 @@ static void make_super(const u64 fields[7])
 	}
 }
 
+static void write_root_inode(u64 table_block)
+{
+	struct mxfs_inode root;
+
+	mxfs_inode_init(&root, MXFS_ROOT_MODE);
+	mxfs_inode_encode(disk.metadata[table_block], &root);
+}
+
 static void format_disk(void)
 {
 	make_super((const u64[]){ BITS + 1, BITS + 1, 1, 3, 5, 2054, 1 });
@@ -97,6 +105,7 @@ static void format_disk(void)
 		disk.metadata[i][MXFS_BLOCK_SIZE - 1] = 0x1f;
 		disk.metadata[i + 1][0] = 0xfe;
 	}
+	write_root_inode(5);
 }
 
 static bool wrote(u64 data, u64 bitmap)
@@ -145,6 +154,9 @@ static void test_bad_images(void)
 		reject_init(-EINVAL, "reject clear reserved or padding bits in either bitmap");
 	}
 	format_disk();
+	memset(disk.metadata[5], 0, MXFS_INODE_SIZE);
+	reject_init(-EINVAL, "reject uninitialized root inode from pre-v6.5 images");
+	format_disk();
 	struct test_held_page *held = test_hold_all_but(2);
 	reject_init(-ENOMEM, "unwind partial initialization under memory pressure");
 	test_release_held(held);
@@ -159,6 +171,7 @@ static void test_minimum(void)
 	memset(disk.metadata[1], 0xff, MXFS_BLOCK_SIZE);
 	memset(disk.metadata[2], 0xff, MXFS_BLOCK_SIZE);
 	disk.metadata[1][0] = 0xef;
+	write_root_inode(3);
 	int err = mxfs_init(&disk.dev, &fs);
 	check(!err && space_is(fs, 1, 0) && mxfs_alloc_inode(fs, &number) == -ENOSPC && !number &&
 	      !mxfs_alloc_block(fs, &number) && number == 4 && space_is(fs, 0, 0) &&
@@ -213,7 +226,7 @@ static void test_allocation(void)
 	      !mxfs_alloc_block(fs, &block) && block == FIRST &&
 	      !mxfs_alloc_inode(fs, &ino) && ino == FIRST + 1 && space_is(fs, 0, 0),
 	      "scan past a full suffix and reuse the only hole before the cursor");
-	check(disk.reads == 5 * SECTORS, "load both full bitmaps once");
+	check(disk.reads == 6 * SECTORS, "load superblock, both bitmaps and root inode once");
 	mxfs_destroy(fs);
 }
 
