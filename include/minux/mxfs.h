@@ -53,7 +53,7 @@ void mxfs_inode_decode(const u8 *src, struct mxfs_inode *inode);
 int mxfs_inode_validate(const struct mxfs_inode *inode, const struct mxfs_layout *layout);
 
 /*
- * 持久化 inode 对象管理（可睡眠，使用实例级 inode_lock 串行化整块 RMW）：
+ * 持久化 inode 对象管理（可睡眠，由实例级单把 Mutex 统一串行化位图与整块 RMW）：
  * - create：分配编号、写入初始元数据及空 Extent Tree 并 Flush；out 可为 NULL。
  * - read：校验编号与位图分配状态，解码并校验目标 256 B 槽位；未分配返回 -ENOENT。
  * - write：整块读取后仅覆盖目标 256 B 槽位并 Flush；禁止改变已有 inode 的文件类型。

@@ -17,18 +17,15 @@ struct mxfs_bitmap {
 };
 
 /*
- * 加锁顺序：inode_lock -> lock（空间分配器锁）。
- * space.c 只获取 lock；inode.c 先持 inode_lock 保护整块 RMW 与 inode_scratch，
- * 需要查询或修改位图与错误状态时再获取 lock，禁止反向加锁或递归获取。
+ * 实例级单把可睡眠 Mutex 统一串行化位图分配、inode 整块 RMW、共用 scratch 与错误状态。
+ * 公开接口负责加解锁；已持锁路径调用 *_locked 内部接口，避免递归加锁与跨层竞争。
  */
 struct mxfs {
 	struct block_device *dev;
 	struct mxfs_layout layout;
-	struct mutex inode_lock;
 	struct mutex lock;
 	struct mxfs_bitmap maps[MXFS_NR_BITMAPS];
 	u8 *scratch;
-	u8 *inode_scratch;
 	bool failed;
 };
 
@@ -85,9 +82,11 @@ static inline bool mxfs_zero_bytes(const u8 *buf, size_t len)
 	return true;
 }
 
-bool mxfs_is_failed(struct mxfs *fs);
-void mxfs_mark_failed(struct mxfs *fs);
-int mxfs_inode_allocated(struct mxfs *fs, u64 ino);
+int mxfs_alloc_block_locked(struct mxfs *fs, u64 *block_no);
+int mxfs_free_block_locked(struct mxfs *fs, u64 block_no);
+int mxfs_alloc_inode_locked(struct mxfs *fs, u64 *ino);
+int mxfs_free_inode_locked(struct mxfs *fs, u64 ino);
+int mxfs_inode_allocated_locked(const struct mxfs *fs, u64 ino);
 int mxfs_validate_root_inode(struct block_device *dev, const struct mxfs_layout *layout,
 			     u8 *block_buf, bool log_err);
 

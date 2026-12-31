@@ -757,6 +757,23 @@ static void churn_worker(void *arg)
 
 		if (mxfs_inode_delete(ctx->fs, ino))
 			goto fail;
+
+		/* 同时穿插底层位图公开接口调用，验证单把 fs->lock 下与对象操作无死锁与竞争。 */
+		u64 raw_ino = 0;
+		if (mxfs_alloc_inode(ctx->fs, &raw_ino) ||
+		    raw_ino <= MXFS_ROOT_INO || raw_ino > TEST_INODES)
+			goto fail;
+		flags = arch_local_irq_save();
+		if (ctx->active[raw_ino])
+			ctx->failed = true;
+		ctx->active[raw_ino] = true;
+		arch_local_irq_restore(flags);
+		schedule();
+		flags = arch_local_irq_save();
+		ctx->active[raw_ino] = false;
+		arch_local_irq_restore(flags);
+		if (mxfs_free_inode(ctx->fs, raw_ino))
+			goto fail;
 	}
 	return;
 fail:

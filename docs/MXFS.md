@@ -212,10 +212,10 @@ flowchart TD
 
 [启动流程](../init/main.c)在发现设备后调用 `mxfs_probe`：先读取块 0 校验超级块布局，再只读读取 `inode_table_start` 首块校验根 inode（拒绝全零旧镜像与损坏的根元数据），探测失败不影响 ramfs 启动。
 
-调用者独占可写块设备后，通过 `mxfs_init(dev, &fs)` 建立实例，加载两张位图并校验盘上根 inode。实例包含两把可睡眠 [Mutex](SCHED.md#可睡眠互斥锁)，严格遵循固定加锁顺序 **`inode_lock -> lock`（空间分配器锁）**：
+调用者独占可写块设备后，通过 `mxfs_init(dev, &fs)` 建立实例，加载两张位图并校验盘上根 inode。实例使用**单把可睡眠 [Mutex](SCHED.md#可睡眠互斥锁)（`fs->lock`）**统一串行化所有元数据操作：
 
-- `space.c` 只获取 `lock`，保护位图页、空闲计数、Next Fit 游标、`scratch` 缓冲与错误状态 `failed`。
-- `inode.c` 先获取 `inode_lock`，串行化 4096 B inode 表块的 Read-Modify-Write 与 `inode_scratch` 缓冲（避免同一块内 16 个 inode 并发更新相互覆盖，也避免在内核栈上分配 4 KiB 缓冲），在需要分配/释放编号或查询位图状态时再短暂获取 `lock`。持锁进行磁盘 I/O 期间不持有自旋锁、不长时间关中断。
+- 位图分配与回收、空闲统计查询、4096 B inode 表块 Read-Modify-Write、共用 `scratch` 缓冲（避免在内核栈上分配 4 KiB 缓冲）以及错误冻结状态 `failed` 均受同一把 `fs->lock` 保护。
+- 空间管理层拆分为公开加锁接口（如 `mxfs_alloc_inode` / `mxfs_free_inode`）与内部持锁接口（`mxfs_alloc_inode_locked` / `mxfs_free_inode_locked` 等）。`inode.c` 全程持 `fs->lock` 调用 `*_locked` 版本，既避免递归获取非递归 Mutex，又消除了直接调用底层位图接口与正在进行的 inode 对象操作之间的竞争窗口。持锁进行磁盘 I/O 期间不持有自旋锁、不长时间关中断。
 
 | 接口 | 行为 |
 |---|---|

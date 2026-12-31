@@ -28,7 +28,6 @@ void mxfs_destroy(struct mxfs *fs)
 		return;
 	destroy_bitmap(&fs->maps[MXFS_RES_BLOCK]);
 	destroy_bitmap(&fs->maps[MXFS_RES_INODE]);
-	kfree(fs->inode_scratch);
 	kfree(fs->scratch);
 	kfree(fs);
 }
@@ -89,11 +88,9 @@ int mxfs_init(struct block_device *dev, struct mxfs **out)
 		return -ENOMEM;
 	fs->dev = dev;
 	fs->layout = layout;
-	mutex_init(&fs->inode_lock);
 	mutex_init(&fs->lock);
 	fs->scratch = kmalloc(MXFS_BLOCK_SIZE);
-	fs->inode_scratch = kmalloc(MXFS_BLOCK_SIZE);
-	if (!fs->scratch || !fs->inode_scratch) {
+	if (!fs->scratch) {
 		err = -ENOMEM;
 		goto fail;
 	}
@@ -105,46 +102,13 @@ int mxfs_init(struct block_device *dev, struct mxfs **out)
 			  MXFS_ROOT_INO, layout.inode_count);
 	if (err)
 		goto fail;
-	err = mxfs_validate_root_inode(dev, &layout, fs->inode_scratch, false);
+	err = mxfs_validate_root_inode(dev, &layout, fs->scratch, false);
 	if (err)
 		goto fail;
 	*out = fs;
 	return 0;
 fail:
 	mxfs_destroy(fs);
-	return err;
-}
-
-bool mxfs_is_failed(struct mxfs *fs)
-{
-	bool failed;
-
-	mutex_lock(&fs->lock);
-	failed = fs->failed;
-	mutex_unlock(&fs->lock);
-	return failed;
-}
-
-void mxfs_mark_failed(struct mxfs *fs)
-{
-	mutex_lock(&fs->lock);
-	fs->failed = true;
-	mutex_unlock(&fs->lock);
-}
-
-int mxfs_inode_allocated(struct mxfs *fs, u64 ino)
-{
-	const struct mxfs_bitmap *map = &fs->maps[MXFS_RES_INODE];
-	int err = 0;
-
-	mutex_lock(&fs->lock);
-	if (fs->failed)
-		err = -EIO;
-	else if (ino < MXFS_ROOT_INO || ino > map->end)
-		err = -EINVAL;
-	else if (!occupied(map, ino - 1))
-		err = -ENOENT;
-	mutex_unlock(&fs->lock);
 	return err;
 }
 
@@ -192,10 +156,76 @@ fail:
 	return err;
 }
 
+static int allocate_locked(struct mxfs *fs, enum mxfs_resource kind, u64 *number)
+{
+	struct mxfs_bitmap *map = &fs->maps[kind];
+	u64 bit;
+	int err;
+
+	*number = 0;
+	if (fs->failed)
+		return -EIO;
+	if (!map->free)
+		return -ENOSPC;
+	bit = map->next;
+	while (occupied(map, bit)) {
+		bit = next_bit(map, bit);
+		if (bit == map->next) {
+			/* 空闲计数与位图矛盾。 */
+			fs->failed = true;
+			return -EIO;
+		}
+	}
+	err = commit_bit(fs, kind, bit, true);
+	if (!err)
+		*number = kind == MXFS_RES_INODE ? bit + 1 : bit;
+	return err;
+}
+
+static int release_locked(struct mxfs *fs, enum mxfs_resource kind, u64 bit)
+{
+	struct mxfs_bitmap *map = &fs->maps[kind];
+
+	if (fs->failed)
+		return -EIO;
+	if (bit < map->first || bit >= map->end || !occupied(map, bit))
+		return -EINVAL;
+	return commit_bit(fs, kind, bit, false);
+}
+
+int mxfs_alloc_block_locked(struct mxfs *fs, u64 *block_no)
+{
+	return allocate_locked(fs, MXFS_RES_BLOCK, block_no);
+}
+
+int mxfs_free_block_locked(struct mxfs *fs, u64 block_no)
+{
+	return release_locked(fs, MXFS_RES_BLOCK, block_no);
+}
+
+int mxfs_alloc_inode_locked(struct mxfs *fs, u64 *ino)
+{
+	return allocate_locked(fs, MXFS_RES_INODE, ino);
+}
+
+int mxfs_free_inode_locked(struct mxfs *fs, u64 ino)
+{
+	return ino ? release_locked(fs, MXFS_RES_INODE, ino - 1) : -EINVAL;
+}
+
+int mxfs_inode_allocated_locked(const struct mxfs *fs, u64 ino)
+{
+	const struct mxfs_bitmap *map = &fs->maps[MXFS_RES_INODE];
+
+	if (fs->failed)
+		return -EIO;
+	if (ino < MXFS_ROOT_INO || ino > map->end)
+		return -EINVAL;
+	return occupied(map, ino - 1) ? 0 : -ENOENT;
+}
+
 static int allocate(struct mxfs *fs, enum mxfs_resource kind, u64 *number)
 {
-	struct mxfs_bitmap *map;
-	u64 bit;
 	int err;
 
 	if (!number)
@@ -203,49 +233,20 @@ static int allocate(struct mxfs *fs, enum mxfs_resource kind, u64 *number)
 	*number = 0;
 	if (!fs)
 		return -EINVAL;
-	map = &fs->maps[kind];
 	mutex_lock(&fs->lock);
-	if (fs->failed) {
-		err = -EIO;
-		goto out;
-	}
-	if (!map->free) {
-		err = -ENOSPC;
-		goto out;
-	}
-	bit = map->next;
-	while (occupied(map, bit)) {
-		bit = next_bit(map, bit);
-		if (bit == map->next) {
-			/* 空闲计数与位图矛盾。 */
-			fs->failed = true;
-			err = -EIO;
-			goto out;
-		}
-	}
-	err = commit_bit(fs, kind, bit, true);
-	if (!err)
-		*number = kind == MXFS_RES_INODE ? bit + 1 : bit;
-out:
+	err = allocate_locked(fs, kind, number);
 	mutex_unlock(&fs->lock);
 	return err;
 }
 
 static int release(struct mxfs *fs, enum mxfs_resource kind, u64 bit)
 {
-	struct mxfs_bitmap *map;
 	int err;
 
 	if (!fs)
 		return -EINVAL;
-	map = &fs->maps[kind];
 	mutex_lock(&fs->lock);
-	if (fs->failed)
-		err = -EIO;
-	else if (bit < map->first || bit >= map->end || !occupied(map, bit))
-		err = -EINVAL;
-	else
-		err = commit_bit(fs, kind, bit, false);
+	err = release_locked(fs, kind, bit);
 	mutex_unlock(&fs->lock);
 	return err;
 }
