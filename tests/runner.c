@@ -147,6 +147,7 @@ static void run_runtime_tests(void)
 		return;
 	}
 	run_suite("preempt", test_preempt);
+	run_suite("mutex", test_mutex);
 	run_suite("user preempt", test_user_preempt);
 	run_suite("user fault", test_user_fault);
 	run_suite("time", test_time);

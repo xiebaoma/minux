@@ -74,6 +74,10 @@ void x86_run_sched_tests(void)
     test_preempt();
     pr_info("[       OK ] x86 preempt (%u checks)\n", checks - prior_checks);
 
+    prior_checks = checks;
+    test_mutex();
+    pr_info("[       OK ] x86 mutex (%u checks)\n", checks - prior_checks);
+
     task_for_each_pid(0, count_tasks, &live);
     check(live == 1 && task_get_info(0, NULL), "only the boot task remains published");
     u64 free_after = buddy_free_pages();

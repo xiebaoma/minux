@@ -38,7 +38,8 @@ X86_USER_TEST_FILES := $(X86_ROOT_FILES) test/c-probe test/input.txt test/trunca
 X86_USER_TEST_INITRAMFS := $(ARCH_BUILD_DIR)/user-test/initramfs.cpio
 X86_KERNEL := $(ARCH_BUILD_DIR)/minux.elf
 X86_COMMON_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/,mm/memblock.o mm/buddy.o mm/slab.o mm/mm.o mm/uaccess.o mm/ioremap.o \
-    kernel/panic.o kernel/printk.o kernel/hwinfo.o kernel/task.o kernel/sched.o kernel/syscall.o kernel/elf.o kernel/exec.o kernel/signal.o kernel/time.o \
+    kernel/panic.o kernel/printk.o kernel/hwinfo.o kernel/task.o kernel/sched.o kernel/mutex.o \
+    kernel/syscall.o kernel/elf.o kernel/exec.o kernel/signal.o kernel/time.o \
     block/block.o init/main.o init/rootfs.o \
     lib/string.o lib/vsprintf.o drivers/pci/pci.o drivers/net/igc.o drivers/net/igc_net.o) \
     $(patsubst %.c,$(ARCH_BUILD_DIR)/%.o,$(foreach d,$(FS_DIRS),$(wildcard $(d)/*.c)) $(wildcard net/*.c drivers/tty/*.c))
@@ -58,7 +59,7 @@ X86_MEMORY_IMAGE := $(ARCH_BUILD_DIR)/memory-test/boot-fat32.img
 X86_TIMER_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/timer-test/,start.o selftest.o)
 X86_TIMER_TEST_KERNEL := $(ARCH_BUILD_DIR)/timer-test/minux.elf
 X86_TIMER_TEST_IMAGE := $(ARCH_BUILD_DIR)/timer-test/boot-fat32.img
-X86_SCHED_SUITES := $(addprefix $(ARCH_BUILD_DIR)/sched-test/tests/,test_task.o test_sched.o test_time.o test_preempt.o)
+X86_SCHED_SUITES := $(addprefix $(ARCH_BUILD_DIR)/sched-test/tests/,test_task.o test_sched.o test_time.o test_preempt.o test_mutex.o)
 X86_SCHED_TEST_OBJECTS := $(addprefix $(ARCH_BUILD_DIR)/sched-test/,start.o selftest.o) $(X86_SCHED_SUITES)
 X86_SCHED_TEST_KERNEL := $(ARCH_BUILD_DIR)/sched-test/minux.elf
 X86_SCHED_TEST_IMAGE := $(ARCH_BUILD_DIR)/sched-test/boot-fat32.img
