@@ -10,6 +10,8 @@ riscv 为什么要遍历两次FDT
 
 task 按照优先级进行调度
 
+spinlock/mutex 两种锁
+
 ## 文件系统
 
 x86 的磁盘持久化
