@@ -1,4 +1,4 @@
-"""Check the MXFS v1 wire format independently, then boot the release kernel."""
+"""Check MXFS v1, read-only boot and persistent allocation on private images."""
 
 import fcntl
 import hashlib
@@ -58,6 +58,10 @@ class MxfsTest(unittest.TestCase):
             self.assertIn(error, result.stderr)
         return result.stdout
 
+    def boot_command(self, kernel, driver=None):
+        filename = (driver or str(self.disk)).replace(",", ",,")
+        return [arg.replace("@KERNEL@", kernel).replace("@IMAGE@", filename) for arg in QEMU]
+
     def boot(self, expected, *, driver=None):
         def check(console):
             prompt = console.wait_for(PROMPT).end()
@@ -67,11 +71,34 @@ class MxfsTest(unittest.TestCase):
             output, _ = console.command(b"cat /tmp/mxfs", prompt)
             self.assertIn(b"\r\nalive\r\n", output)
 
-        filename = (driver or str(self.disk)).replace(",", ",,")
-        command = [arg.replace("@IMAGE@", filename) for arg in QEMU]
         before = digest(self.disk)
-        run_qemu(command, False, check, shutdown=b"poweroff\n")
+        run_qemu(self.boot_command(KERNEL, driver), False, check, shutdown=b"poweroff\n")
         self.assertEqual(digest(self.disk), before, "kernel modified the raw image")
+
+    def test_space(self):
+        self.blank(16 * BLOCK)
+        self.mkfs()
+        expected = bytearray(self.disk.read_bytes())
+        expected[4 * BLOCK:] = b"\xa5" * (12 * BLOCK)
+        self.disk.write_bytes(expected)
+        command = self.boot_command(TEST_KERNEL)
+
+        # Boot 1 frees block 4 and inode 2. Boot 2 reuses them and skips 5 and 3.
+        for mode, blocks, inodes, zero_end in (
+            ("mxfs-write", 0x2f, 0x05, 6),
+            ("mxfs-readback", 0x7f, 0x0f, 7),
+        ):
+            result = subprocess.run(command + ["-append", f"minux.test={mode}"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+            log = result.stdout.decode(errors="replace")
+            self.assertEqual(result.returncode, 0, log)
+            if mode == "mxfs-write":
+                self.assertIn("[       OK ] mxfs space", log)
+            self.assertIn("[       OK ] mxfs persistence", log)
+            expected[BLOCK] = blocks
+            expected[2 * BLOCK] = inodes | 0xf0
+            expected[4 * BLOCK:zero_end * BLOCK] = bytes((zero_end - 4) * BLOCK)
+            self.assertEqual(self.disk.read_bytes(), bytes(expected), mode)
 
     def test_format(self):
         # Minimum disk, 64 MiB, exact and partial bitmap blocks, second inode bitmap.
@@ -172,5 +199,5 @@ class MxfsTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    MKFS, *QEMU = sys.argv[1:]
+    MKFS, KERNEL, TEST_KERNEL, *QEMU = sys.argv[1:]
     unittest.main(argv=sys.argv[:1], verbosity=2)

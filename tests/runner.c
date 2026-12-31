@@ -51,6 +51,7 @@ static bool test_net_irq;
 static bool test_user_network;
 static bool test_shell;
 static bool test_block_reboot;
+static void (*mxfs_test)(void);
 
 static void parse_bootargs(void)
 {
@@ -66,6 +67,10 @@ static void parse_bootargs(void)
 		test_user_network = true;
 	else if (strcmp(mode, "block-readback") == 0)
 		test_block_reboot = true;
+	else if (strcmp(mode, "mxfs-write") == 0)
+		mxfs_test = test_mxfs_write;
+	else if (strcmp(mode, "mxfs-readback") == 0)
+		mxfs_test = test_mxfs_readback;
 }
 
 void test_puts(const char *s)
@@ -197,6 +202,14 @@ __noreturn void run_selftests(void)
 {
 	parse_bootargs();
 	kernel_init_tasks();
+	if (mxfs_test) {
+		kernel_init_rootfs();
+		kernel_init_irqs();
+		if (mxfs_test == test_mxfs_write)
+			run_suite("mxfs space", test_mxfs_space);
+		run_suite("mxfs persistence", mxfs_test);
+		machine_power_off();
+	}
 	if (test_block_reboot) {
 		kernel_init_rootfs();
 		run_suite("block readback", test_block_readback);
