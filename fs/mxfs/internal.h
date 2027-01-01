@@ -82,6 +82,33 @@ static inline bool mxfs_zero_bytes(const u8 *buf, size_t len)
 	return true;
 }
 
+/* 单次文件操作持有表块副本和已校验的叶子，均不跨请求保留。 */
+struct mxfs_slot {
+	u8 *buf;
+	u64 block;
+	unsigned int offset;
+};
+
+struct mxfs_tree {
+	struct mxfs_inode inode;
+	struct mxfs_extent_node *leaves[MXFS_EXTENT_ROOT_MAX];
+};
+
+int mxfs_flush_locked(struct mxfs *fs);
+int mxfs_write_locked(struct mxfs *fs, u64 block, const void *buf, bool sync);
+int mxfs_load_inode_locked(struct mxfs *fs, u64 ino, struct mxfs_slot *slot,
+			   struct mxfs_inode *inode);
+int mxfs_store_inode_locked(struct mxfs *fs, const struct mxfs_slot *slot,
+			    const struct mxfs_inode *inode);
+
+int mxfs_tree_load_locked(struct mxfs *fs, struct mxfs_tree *tree);
+void mxfs_tree_release(struct mxfs_tree *tree);
+u64 mxfs_tree_lookup(const struct mxfs_tree *tree, u32 logical);
+int mxfs_tree_insert_locked(struct mxfs *fs, struct mxfs_tree *tree, u32 logical,
+			    u64 physical, unsigned int *dirty);
+int mxfs_tree_sync_locked(struct mxfs *fs, const struct mxfs_tree *tree, unsigned int dirty);
+
+bool mxfs_blocks_allocated_locked(const struct mxfs *fs, u64 start, u32 length);
 int mxfs_alloc_block_locked(struct mxfs *fs, u64 *block_no);
 int mxfs_free_block_locked(struct mxfs *fs, u64 block_no);
 int mxfs_alloc_inode_locked(struct mxfs *fs, u64 *ino);

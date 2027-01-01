@@ -12,6 +12,8 @@ struct mxfs_space {
 };
 
 #define MXFS_SECTORS_PER_BLOCK 8U
+/* Extent 的右开终点也必须能用 u32 表示。 */
+#define MXFS_MAX_FILE_SIZE (0xffffffffULL * MXFS_BLOCK_SIZE)
 
 /* 每次传输一个完整块。写入不隐式刷新，出错时可能已有部分扇区传输。 */
 int mxfs_read_block(struct block_device *dev, u64 block, void *dst);
@@ -65,5 +67,12 @@ int mxfs_inode_create(struct mxfs *fs, u32 mode, u64 *ino, struct mxfs_inode *ou
 int mxfs_inode_read(struct mxfs *fs, u64 ino, struct mxfs_inode *out);
 int mxfs_inode_write(struct mxfs *fs, u64 ino, const struct mxfs_inode *inode);
 int mxfs_inode_delete(struct mxfs *fs, u64 ino);
+
+/*
+ * 普通文件按字节读写，buf 为内核缓冲区。可睡眠，读空洞补零，写入按需分配。
+ * 返回已读或已持久化的字节数，未取得进展时返回负 errno，EOF 和零长度返回 0。
+ */
+ssize_t mxfs_file_read(struct mxfs *fs, u64 ino, u64 offset, void *buf, size_t count);
+ssize_t mxfs_file_write(struct mxfs *fs, u64 ino, u64 offset, const void *buf, size_t count);
 
 #endif

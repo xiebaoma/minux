@@ -1,4 +1,4 @@
-"""Check MXFS v1, read-only boot and persistent allocation on private images."""
+"""Check MXFS v1, read-only boot and file persistence on private images."""
 
 import fcntl
 import hashlib
@@ -212,6 +212,89 @@ class MxfsTest(unittest.TestCase):
             parsed = unpack_inode(slot(reused))
             self.assertEqual((parsed["mode"], parsed["nlink"], parsed["size"], parsed["extent_hdr"]),
                              (S_IFREG | 0o644, 1, 0, (EXTENT_MAGIC, 0, 0, 0, 0)))
+
+    def test_files(self):
+        self.blank(1152 * BLOCK)
+        self.mkfs()
+        command = self.boot_command(TEST_KERNEL)
+        for mode in ("mxfs-file-write", "mxfs-file-readback"):
+            result = subprocess.run(command + ["-append", f"minux.test={mode}"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+            log = result.stdout.decode(errors="replace")
+            self.assertEqual(result.returncode, 0, log)
+            self.assertNotIn("[  FAILED  ]", log, log)
+            self.assertIn("[       OK ] mxfs persistence", log)
+            if mode == "mxfs-file-write":
+                self.assertIn("[       OK ] mxfs file", log)
+                image = self.disk.read_bytes()
+                self.check_files(image)
+            else:
+                self.assertEqual(digest(self.disk), hashlib.sha256(image).digest(),
+                                 "readback boot modified the image")
+
+    def check_files(self, image):
+        # Construct logical bytes independently of the kernel's insertion order.
+        dense = bytearray((i * 37 + 11) % 256 for i in range(2 * BLOCK + 31))
+        dense[:2] = b"MX"
+        dense[BLOCK - 4:BLOCK + 5] = b"boundary!"
+        dense.extend(b"tail")
+        sparse = bytearray(256 * BLOCK) + b"sparse"
+        for i in range(1, 16, 2):
+            sparse[i * BLOCK + 13] = ord("v")
+        fragmented = bytearray(599 * BLOCK + 4)
+        for i in range(300):
+            fragmented[(2 * i + 1) * BLOCK + 3] = 1 + i % 251
+
+        used = set(range(21))
+
+        def claim(block):
+            self.assertTrue(21 <= block < 1152 and block not in used, block)
+            used.add(block)
+            return image[block * BLOCK:(block + 1) * BLOCK]
+
+        for ino, expected, blocks, depth, entries in (
+            (2, dense, 3, 0, 1), (3, sparse, 10, 1, 1), (4, fragmented, 302, 1, 2),
+        ):
+            start = 3 * BLOCK + (ino - 1) * INODE_SIZE
+            inode = unpack_inode(image[start:start + INODE_SIZE])
+            self.assertEqual((inode["mode"], inode["size"], inode["blocks"]),
+                             (S_IFREG | 0o644, len(expected), blocks))
+            self.assertEqual(inode["extent_hdr"], (EXTENT_MAGIC, entries, depth, 0, 0))
+            self.assertEqual(inode["extents"][entries:], [(0, 0, 0)] * (7 - entries))
+            for ts in ("atime", "mtime", "ctime", "btime"):
+                self.assertEqual(inode[ts], (0, 0, 0))
+            records = inode["extents"][:entries]
+            before = len(used)
+            if depth:
+                leaves = []
+                for key, reserved, child in records:
+                    self.assertEqual(reserved, 0)
+                    leaf = claim(child)
+                    magic, count, level, flags, pad = EXTENT_HDR.unpack_from(leaf)
+                    self.assertTrue(0 < count <= 255)
+                    self.assertEqual((magic, level, flags, pad), (EXTENT_MAGIC, 0, 0, 0))
+                    end = 16 + count * 16
+                    items = list(EXTENT_REC.iter_unpack(leaf[16:end]))
+                    self.assertEqual(items[0][0], key)
+                    self.assertEqual(leaf[end:], bytes(BLOCK - end))
+                    leaves.extend(items)
+                records = leaves
+            actual = bytearray((len(expected) + BLOCK - 1) // BLOCK * BLOCK)
+            prev_end = 0
+            for logical, length, physical in records:
+                self.assertGreaterEqual(logical, prev_end)
+                self.assertGreater(length, 0)
+                prev_end = logical + length
+                self.assertLessEqual(prev_end * BLOCK, len(actual))
+                for i in range(length):
+                    off = (logical + i) * BLOCK
+                    actual[off:off + BLOCK] = claim(physical + i)
+            self.assertEqual(len(used) - before, blocks)
+            self.assertEqual(actual, expected.ljust(len(actual), b"\0"))
+        self.assertEqual(used, set(range(21 + 315)))
+        self.assertEqual(image[BLOCK:2 * BLOCK], bitmap(BLOCK, 1152, 21 + 315))
+        self.assertEqual(image[2 * BLOCK:3 * BLOCK], bitmap(BLOCK, 288, 4))
+        self.assertEqual(image[3 * BLOCK:3 * BLOCK + INODE_SIZE], pack_root_inode())
 
     def test_format(self):
         # Minimum disk, 64 MiB, exact and partial bitmap blocks, second inode bitmap.

@@ -118,14 +118,14 @@ NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf) -monitor none -serial stdio
 test:
 	@MAKE="$(MAKE)" $(TEST_STAGE) "architecture checks" python3 tests/test_build_arch.py
-	@$(TEST_STAGE) "MXFS format, boot and space allocation" $(MAKE) test-mxfs
+	@$(TEST_STAGE) "MXFS format, boot, allocation, inode and file I/O" $(MAKE) test-mxfs
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/block-test.img
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-run.img
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
 	$(SERIAL_CHECK) --disk block-run.img --origin $(TEST_BUILD)/block-test.img --image $(TEST_BUILD)/block-run.img 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/block-run.img) $(QEMU_TEST_FLAGS)
 	$(NETWORK_CHECK)
 
-# 只读探测使用正式内核，空间分配仅在自测内核的专用启动模式下运行。
+# 只读探测使用正式内核，可写测试仅在自测内核的专用启动模式下运行。
 ifeq ($(TEST),1)
 test-mxfs:
 	@$(MAKE) TEST=0 test-mxfs

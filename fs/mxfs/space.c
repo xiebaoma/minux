@@ -128,19 +128,16 @@ static int commit_bit(struct mxfs *fs, enum mxfs_resource kind, u64 bit, bool al
 
 	if (allocate && kind == MXFS_RES_BLOCK) {
 		memset(fs->scratch, 0, MXFS_BLOCK_SIZE);
-		err = mxfs_write_block(fs->dev, bit, fs->scratch);
+		err = mxfs_write_locked(fs, bit, fs->scratch, false);
 		if (err)
-			goto fail;
+			return err;
 	}
 	memcpy(fs->scratch, page, MXFS_BLOCK_SIZE);
 	/* 调用者已确认分配时原位为 0、释放时原位为 1。 */
 	fs->scratch[byte] ^= 1U << (bit % 8);
-	err = mxfs_write_block(fs->dev, map->start + index, fs->scratch);
+	err = mxfs_write_locked(fs, map->start + index, fs->scratch, true);
 	if (err)
-		goto fail;
-	err = mxfs_flush(fs->dev);
-	if (err)
-		goto fail;
+		return err;
 
 	page[byte] = fs->scratch[byte];
 	if (allocate) {
@@ -150,10 +147,6 @@ static int commit_bit(struct mxfs *fs, enum mxfs_resource kind, u64 bit, bool al
 		map->free++;
 	}
 	return 0;
-fail:
-	/* 部分扇区可能已经落盘，不能再依据内存副本分配或回收。 */
-	fs->failed = true;
-	return err;
 }
 
 static int allocate_locked(struct mxfs *fs, enum mxfs_resource kind, u64 *number)
@@ -211,6 +204,15 @@ int mxfs_alloc_inode_locked(struct mxfs *fs, u64 *ino)
 int mxfs_free_inode_locked(struct mxfs *fs, u64 ino)
 {
 	return ino ? release_locked(fs, MXFS_RES_INODE, ino - 1) : -EINVAL;
+}
+
+/* 调用者已经校验数据区边界，位图常驻内存。 */
+bool mxfs_blocks_allocated_locked(const struct mxfs *fs, u64 start, u32 length)
+{
+	for (u32 i = 0; i < length; i++)
+		if (!occupied(&fs->maps[MXFS_RES_BLOCK], start + i))
+			return false;
+	return true;
 }
 
 int mxfs_inode_allocated_locked(const struct mxfs *fs, u64 ino)
