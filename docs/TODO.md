@@ -18,11 +18,21 @@ x86 的磁盘持久化
 
 VFS dentry 渐进式哈希扩容
 
-mxfs flush() 超时时间 2 秒，是不是有点少
-
 virtio 的队列最多一个请求，能不能有多个
 
+### mxfs
+
+mxfs flush() 超时时间 2 秒，是不是有点少
+
 整个 mxfs 实例一个 mutex ，肯定是不行的
+
+extent block 二分后会造成一半空间的浪费
+
+mxfs inode 缓存
+
+mxfs 每次读写都需要加载 extent tree
+
+mxfs 数据块，inode，bitmap，索引块 依次 flush 导致的数据不一致问题 
 
 ## 内存
 
