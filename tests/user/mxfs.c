@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -85,6 +86,92 @@ static void enumerate(int count)
 	REQUIRE(getdents64(fd, raw, sizeof(raw)) == 0 && !close(fd));
 }
 
+static void lifecycle(void)
+{
+	struct stat st, original;
+	char buf[16];
+
+	REQUIRE(!mkdir("a", 0750) && mkdir("a", 0755) == -1 && errno == EEXIST);
+	int dir = open("a", O_DIRECTORY);
+
+	REQUIRE(dir >= 0 && !mkdirat(dir, "b", 0700));
+	REQUIRE(!fstat(dir, &st) && st.st_nlink == 3 && st.st_mode == (S_IFDIR | 0750));
+	REQUIRE(unlink("a") == -1 && errno == EISDIR);
+	REQUIRE(rmdir("/disk") == -1 && errno == EBUSY);
+	int old = openat(dir, "b/data", O_CREAT | O_RDWR, 0644);
+
+	REQUIRE(old >= 0 && write(old, "abcdef", 6) == 6 && !fstat(old, &original));
+	REQUIRE(rmdir("a/b/data") == -1 && errno == ENOTDIR);
+	REQUIRE(unlink("a/b/data/") == -1 && errno == ENOTDIR);
+	REQUIRE(open("a/b/data", O_RDONLY | O_TRUNC) == -1 && errno == EINVAL);
+	REQUIRE(open("a/b/data", O_CREAT | O_EXCL | O_WRONLY | O_TRUNC, 0644) == -1 &&
+		errno == EEXIST && !fstat(old, &st) && st.st_size == 6);
+	for (int i = 0; i < 2; i++) {
+		int fresh = open("a/b/data", O_WRONLY | O_TRUNC);
+
+		REQUIRE(fresh >= 0 && !lseek(fresh, 0, SEEK_CUR) && !close(fresh));
+		REQUIRE(!fstat(old, &st) && st.st_ino == original.st_ino && !st.st_size &&
+			lseek(old, 0, SEEK_CUR) == 6);
+	}
+	REQUIRE(write(old, "x", 1) == 1 && !lseek(old, 0, SEEK_SET));
+	REQUIRE(read(old, buf, sizeof(buf)) == 7 && !memcmp(buf, "\0\0\0\0\0\0x", 7));
+	int other = open("a/b/data", O_RDONLY);
+
+	REQUIRE(other >= 0 && dup2(old, 15) == 15 && !unlinkat(dir, "b/data", 0));
+	REQUIRE(!fstat(old, &st) && !st.st_nlink && !close(old));
+	REQUIRE(stat("a/b/data", &st) == -1 && errno == ENOENT);
+	int fresh = open("a/b/data", O_CREAT | O_EXCL | O_RDWR, 0644);
+
+	REQUIRE(fresh >= 0 && !fstat(fresh, &st) && st.st_ino != original.st_ino);
+	REQUIRE(write(fresh, "keep", 4) == 4 && !close(fresh));
+	REQUIRE(write(15, "y", 1) == 1 && read(other, buf, sizeof(buf)) == 8 &&
+		!memcmp(buf + 6, "xy", 2) && !close(other));
+	int gate[2];
+
+	REQUIRE(!pipe(gate));
+	pid_t pid = fork();
+	REQUIRE(pid >= 0);
+	if (!pid) {
+		REQUIRE(!close(gate[1]) && read(gate[0], buf, 1) == 1);
+		REQUIRE(write(15, "z", 1) == 1 && !fstat(15, &st) && st.st_size == 9);
+		_exit(0); /* 子进程退出归还旧文件的最后一个引用。 */
+	}
+	int status;
+
+	REQUIRE(!close(15) && !close(gate[0]) && write(gate[1], "!", 1) == 1 && !close(gate[1]));
+	REQUIRE(waitpid(pid, &status, 0) == pid && !status && !close(dir));
+	/* 无父进程的最后一个用户任务退出后，只剩 idle。 */
+	int orphan = open("exit", O_CREAT | O_WRONLY, 0644);
+	REQUIRE(orphan >= 0 && write(orphan, "exit", 4) == 4 && !unlink("exit"));
+}
+
+static void shutdown_with_open_file(void)
+{
+	char buf[32];
+	struct stat parent, st;
+
+	REQUIRE(rmdir("a/b") == -1 && errno == ENOTEMPTY); /* 冷缓存 */
+	REQUIRE(!stat("a", &parent) && parent.st_nlink == 3);
+	int dir = open("a/b", O_DIRECTORY);
+	int fd = openat(dir, "data", O_RDWR);
+
+	REQUIRE(dir >= 0 && fd >= 0 && read(fd, buf, sizeof(buf)) == 4 && !memcmp(buf, "keep", 4));
+	REQUIRE(!fchdir(dir) && !unlink("data") && !rmdir("/disk/a/b") && !rmdir("/disk/a"));
+	REQUIRE(!getcwd(buf, sizeof(buf)) && errno == ENOENT);
+	REQUIRE(openat(dir, "x", O_CREAT | O_RDWR, 0644) == -1 && errno == ENOENT);
+	REQUIRE(mkdir("x", 0755) == -1 && errno == ENOENT);
+	REQUIRE(!chdir("..") && !stat(".", &st) && st.st_ino == parent.st_ino && !st.st_nlink);
+	REQUIRE(!chdir("..") && getcwd(buf, sizeof(buf)) && !strcmp(buf, "/disk"));
+	REQUIRE(!close(dir) && !stat(".", &st) && st.st_nlink == 2);
+	/* 单独由 cwd 保活。离开时连续释放两层，不能依赖打开的文件。 */
+	REQUIRE(!mkdir("new", 0755) && !mkdir("new/sub", 0700) && !chdir("new/sub"));
+	REQUIRE(!rmdir("/disk/new/sub") && !rmdir("/disk/new") && !chdir("../.."));
+	REQUIRE(getcwd(buf, sizeof(buf)) && !strcmp(buf, "/disk"));
+	REQUIRE(!fstat(fd, &st) && !st.st_nlink && write(fd, "!", 1) == 1);
+	reboot(RB_POWER_OFF); /* 关机需要收回文件及其仍然引用的两级父目录。 */
+	_exit(1);
+}
+
 int main(int argc, char **argv)
 {
 	struct stat root, dir;
@@ -94,6 +181,12 @@ int main(int argc, char **argv)
 	REQUIRE(argc == 2 && !stat("/", &root) && !chdir("/disk") && !stat(".", &dir));
 	REQUIRE(root.st_dev != dir.st_dev && dir.st_ino == 1);
 	REQUIRE(open("missing", O_RDONLY) < 0 && errno == ENOENT);
+	if (!strcmp(argv[1], "lifecycle")) {
+		lifecycle();
+		return 0;
+	}
+	if (!strcmp(argv[1], "shutdown"))
+		shutdown_with_open_file();
 	if (!strcmp(argv[1], "write")) {
 		REQUIRE(!dir.st_size);
 		for (int i = 0; i < NFILES; i++) {

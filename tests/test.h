@@ -60,6 +60,8 @@ void test_mxfs_readback(void);
 void test_mxfs_inode_write(void);
 void test_mxfs_inode_readback(void);
 void test_mxfs_file(void);
+void test_mxfs_lifecycle(void);
+void test_mxfs_shutdown(void);
 void test_mxfs_vfs_write(void);
 void test_mxfs_vfs_readback(void);
 void test_mxfs_file_write(void);

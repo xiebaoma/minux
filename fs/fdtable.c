@@ -56,9 +56,11 @@ void fdtable_inherit(struct fdtable *child, const struct fdtable *parent)
 void fdtable_release(struct fdtable *table)
 {
 	for (int fd = 0; fd < FD_MAX; fd++) {
-		if (table->slots[fd]) {
-			file_put(table->slots[fd]);
+		struct file *file = table->slots[fd];
+
+		if (file) {
 			table->slots[fd] = NULL;
+			file_put(file);
 		}
 	}
 }
@@ -595,10 +597,10 @@ long sys_newfstatat(int dirfd, uintptr_t pathname, uintptr_t statbuf, int flags)
 		if (err)
 			return err;
 	}
-	vfs_stat_path(&resolved, &st);
+	err = vfs_stat_path(&resolved, &st);
 	if (path[0])
 		vfs_path_put(&resolved);
-	return copy_to_user_exact(statbuf, &st, sizeof(st));
+	return err ? err : copy_to_user_exact(statbuf, &st, sizeof(st));
 }
 
 long sys_read(int fd, uintptr_t buf, size_t count)

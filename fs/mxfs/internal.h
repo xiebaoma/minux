@@ -24,7 +24,7 @@ struct mxfs {
 	struct block_device *dev;
 	struct mxfs_layout layout;
 	struct mutex lock;
-	struct mxfs_inode *nodes;	/* 仅用于挂载销毁，不参与查找。 */
+	struct list_head nodes;	/* 运行时对象，最终回收或卸载时摘除。 */
 	struct mxfs_bitmap maps[MXFS_NR_BITMAPS];
 	u8 *scratch;
 	bool failed;
@@ -116,8 +116,12 @@ struct mxfs_entry {
 	bool created;
 };
 
+/* mode 为 0 时仅查找，普通文件可命中已有项，目录必须新建。 */
 int mxfs_dir_open_locked(struct mxfs *fs, u64 dir, const char *name, size_t len,
-			 bool create, struct mxfs_entry *out);
+			 u32 mode, struct mxfs_entry *out);
+int mxfs_dir_remove_locked(struct mxfs *fs, u64 dir, const char *name, size_t len,
+			   u64 ino, bool is_dir);
+int mxfs_truncate_locked(struct mxfs *fs, u64 ino, bool evict);
 int mxfs_dir_iterate_locked(struct mxfs *fs, u64 dir, u64 parent, struct dir_context *ctx);
 int mxfs_dir_root(struct mxfs *fs, struct mxfs_disk_inode *root);
 

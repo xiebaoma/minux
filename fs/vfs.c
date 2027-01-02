@@ -8,6 +8,7 @@
 #include <minux/page.h>
 #include <minux/slab.h>
 #include <minux/string.h>
+#include <minux/task.h>
 #include "dcache.h"
 #include "file_io.h"
 
@@ -29,23 +30,110 @@ static void path_get_locked(const struct path *path)
 	}
 }
 
+/* 单核上关中断维护计数，包括等待实例锁的时间。关机须先排空可抢占的
+ * 磁盘操作，之后遍历任务表期间不能从回收路径重新打开中断。 */
+static unsigned int active_ops;
+static bool shutting_down;
+
+void vfs_shutdown_begin(void)
+{
+	shutting_down = true;
+	while (active_ops)
+		schedule();
+}
+
+static unsigned long op_begin(struct mutex *lock)
+{
+	unsigned long irq = arch_local_irq_save();
+
+	active_ops++;
+	if (!shutting_down)
+		arch_local_irq_enable();
+	mutex_lock(lock);
+	return irq;
+}
+
+static void op_end(struct mutex *lock, unsigned long irq)
+{
+	arch_local_irq_save();
+	mutex_unlock(lock);
+	active_ops--;
+	arch_local_irq_restore(irq);
+}
+
+static bool mount_failed(const struct vfsmount *mnt)
+{
+	return mnt && mnt->failed && *mnt->failed;
+}
+
+/* 回调期间由实例锁保护名字，允许单核上的其他任务运行。 */
+static void unlock_for_disk_io(void)
+{
+	spin_unlock_irqrestore(&fs_lock, 0);
+	if (!shutting_down)
+		arch_local_irq_enable();
+}
+
+/* fs_lock 内接管的 dentry 已无其他引用，复用其 sibling 链，无需分配。
+ * unlink/rmdir 直接沿用实例锁，最后一次 close 或离开 cwd 时才单独取锁。 */
+static int evict_disk_locked(struct vfsmount *mnt, struct list_head *dead, bool held)
+{
+	struct dentry *d, *next;
+	int err;
+
+	if (held) {
+		unlock_for_disk_io();
+	} else {
+		spin_unlock_irqrestore(&fs_lock, 0);
+		op_begin(mnt->op_lock);
+	}
+	list_for_each_entry_safe(d, next, dead, sibling) {
+		list_del(&d->sibling);
+		d->inode->evict(d->inode);
+		dentry_free_unattached(d);
+	}
+	err = mount_failed(mnt) ? -EIO : 0;
+	if (!held)
+		op_end(mnt->op_lock, 0);
+	spin_lock_irqsave(&fs_lock);
+	return err;
+}
+
+/* 路径的挂载引用一直保留到全部回收结束。 */
+static int drop_path_locked(struct path *path, bool held)
+{
+	if (!path || !path->dentry)
+		return 0;
+	struct vfsmount *mnt = path->mnt;
+	struct inode *node = path->dentry->inode;
+	struct dentry *dentry = path->dentry;
+	int err = 0;
+
+	*path = (struct path){ 0 };
+	BUG_ON(!mnt->users);
+	/* 内存文件系统仍由路径的 inode 引用保护 dentry_put。 */
+	if (!mnt->op_lock)
+		dentry_put_locked(dentry);
+	if (node) {
+		BUG_ON(!node->open_refs);
+		node->open_refs--;
+	}
+	if (mnt->op_lock) {
+		LIST_HEAD(dead);
+
+		dentry_put_collect_locked(dentry, &dead);
+		if (!list_empty(&dead))
+			err = evict_disk_locked(mnt, &dead, held);
+	} else {
+		inode_maybe_evict_locked(node);
+	}
+	mnt->users--;
+	return err;
+}
+
 static void path_put_locked(struct path *path)
 {
-	if (!path)
-		return;
-	if (path->dentry) {
-		struct inode *node = path->dentry->inode;
-
-		BUG_ON(!path->mnt->users);
-		path->mnt->users--;
-		dentry_put_locked(path->dentry);
-		if (node) {
-			BUG_ON(!node->open_refs);
-			node->open_refs--;
-			inode_maybe_evict_locked(node);
-		}
-	}
-	*path = (struct path){ 0 };
+	drop_path_locked(path, false);
 }
 
 static struct vfsmount *alloc_vfsmount(struct inode *root, void (*release)(struct inode *))
@@ -85,11 +173,11 @@ int vfs_mount_root(struct inode *root, void (*release)(struct inode *), struct p
 
 int vfs_mount(const struct path *mountpoint, struct inode *root, void (*release)(struct inode *))
 {
-	return vfs_mount_with_lock(mountpoint, root, release, NULL);
+	return vfs_mount_with_lock(mountpoint, root, release, NULL, NULL);
 }
 
 int vfs_mount_with_lock(const struct path *mountpoint, struct inode *root,
-			void (*release)(struct inode *), struct mutex *lock)
+			void (*release)(struct inode *), struct mutex *lock, const bool *failed)
 {
 	struct vfsmount *mnt, *sub;
 	unsigned long irq;
@@ -114,6 +202,7 @@ int vfs_mount_with_lock(const struct path *mountpoint, struct inode *root,
 		}
 	}
 	mnt->op_lock = lock;
+	mnt->failed = failed;
 	mnt->parent = mountpoint->mnt;
 	mnt->mountpoint = dentry_get_locked(mountpoint->dentry);
 	mountpoint->dentry->mounted++;
@@ -263,79 +352,87 @@ static void step_up(struct path *cur, const struct path *root)
 	}
 }
 
-/* 普通任务的磁盘回调允许时钟抢占，退出时恢复系统调用入口的中断状态。
- * 启动期私有实例的初始化不经过这里。 */
-static unsigned long op_begin(struct mutex *lock)
+/* 单核下关中断交接两把锁。解锁不调度，返回的 child 在调用者拿稳引用前
+ * 不会被其他任务摘除。等待实例锁时保留的路径到这里才归还。 */
+static void disk_end_locked(struct path path)
 {
-	unsigned long irq = arch_local_irq_save();
+	struct mutex *lock = path.mnt->op_lock;
 
-	arch_local_irq_enable();
-	mutex_lock(lock);
-	return irq;
+	drop_path_locked(&path, true);
+	spin_unlock_irqrestore(&fs_lock, 0);
+	op_end(lock, 0);
+	spin_lock_irqsave(&fs_lock);
 }
 
-static void op_end(struct mutex *lock, unsigned long irq)
+/* 等待实例锁前固定路径。返回时同时持有两把锁，fs_lock 仍由上层恢复中断。 */
+static int disk_begin_locked(struct path path)
 {
-	mutex_unlock(lock);
-	arch_local_irq_restore(irq);
-}
-
-/* 可睡眠挂载的目录项在本版只增加，不删除、改名或失效。
- * 等锁时保留父路径；重查缓存到挂入新项全过程持有同一实例锁。 */
-static int lookup_disk_locked(struct path parent, const char *name, size_t len,
-			      bool create, struct dentry **out, bool *created,
-			      unsigned long irq)
-{
-	struct mutex *lock = parent.mnt->op_lock;
-	struct inode *dir = parent.dentry->inode, *inode;
-	struct dentry *child = dentry_find_cached(parent.dentry, name, len);
-	unsigned long saved, flags;
+	struct vfsmount *mnt = path.mnt;
 	int err = 0;
 
+	path_get_locked(&path);
+	spin_unlock_irqrestore(&fs_lock, 0);
+	op_begin(mnt->op_lock);
+	spin_lock_irqsave(&fs_lock);
+	if (mount_failed(mnt))
+		err = -EIO;
+	else if (!path.dentry->hashed || path.dentry->mounted || !path.dentry->inode->nlink)
+		err = -ENOENT;
+	if (err)
+		disk_end_locked(path);
+	return err;
+}
+
+/* 由实例锁串行化缓存重查、磁盘查找/创建与发布。返回的 child 由 fs_lock 保护。 */
+static int resolve_disk_locked(struct path parent, const char *name, size_t len,
+			       unsigned int mode, struct dentry **out, bool *created)
+{
+	struct inode *dir = parent.dentry->inode, *inode;
+	struct dentry *child = dentry_find_cached(parent.dentry, name, len);
+	int err;
+
 	if (child) {
+		if (S_ISDIR(mode))
+			return -EEXIST;
 		*out = child;
 		return 0;
 	}
-	path_get_locked(&parent);
-	spin_unlock_irqrestore(&fs_lock, irq);
-	saved = op_begin(lock);
-	flags = spin_lock_irqsave(&fs_lock);
-	if (!parent.dentry->hashed || parent.dentry->mounted || !dir->nlink)
-		err = -ENOENT;
-	child = dentry_find_cached(parent.dentry, name, len);
-	spin_unlock_irqrestore(&fs_lock, flags);
-	if (err || child)
-		goto done;
-
 	child = dentry_alloc(name, len);
-	if (!child) {
-		err = -ENOMEM;
-		goto done;
-	}
-	if (create && dir->create)
+	if (!child)
+		return -ENOMEM;
+	unlock_for_disk_io();
+	if (S_ISDIR(mode))
+		err = dir->mkdir(dir, name, len, mode & 07777U, &inode);
+	else if (S_ISREG(mode) && dir->create)
 		err = dir->create(dir, name, len, &inode, created);
 	else
 		err = dir->lookup(dir, name, len, &inode);
+	spin_lock_irqsave(&fs_lock);
 	if (err) {
 		dentry_free_unattached(child);
-		goto done;
+		return err;
 	}
-	flags = spin_lock_irqsave(&fs_lock);
+	if (S_ISDIR(mode))
+		dir->nlink++;
 	dentry_attach_locked(parent.dentry, child, inode);
-	spin_unlock_irqrestore(&fs_lock, flags);
-done:
-	op_end(lock, saved);
-	/* op_end 已恢复调用者的中断状态，返回时仍按 walk_locked 约定持锁。 */
-	spin_lock_irqsave(&fs_lock);
-	if (!err)
-		*out = child;
-	path_put_locked(&parent);
+	*out = child;
+	return 0;
+}
+
+static int lookup_disk_locked(struct path parent, const char *name, size_t len,
+			      bool create, struct dentry **out, bool *created)
+{
+	int err = disk_begin_locked(parent);
+
+	if (err)
+		return err;
+	err = resolve_disk_locked(parent, name, len, create ? S_IFREG : 0, out, created);
+	disk_end_locked(parent);
 	return err;
 }
 
 static int walk_locked(const struct path *start, const struct path *root,
-		       const char *path, int flags, struct path *out, bool *created,
-		       unsigned long irq)
+		       const char *path, int flags, struct path *out, bool *created)
 {
 	struct path cur;
 	const char *p = path;
@@ -383,7 +480,7 @@ static int walk_locked(const struct path *start, const struct path *root,
 		bool create = !*p && (flags & O_CREAT);
 
 		if (cur.mnt->op_lock)
-			err = lookup_disk_locked(cur, name, len, create, &child, &made, irq);
+			err = lookup_disk_locked(cur, name, len, create, &child, &made);
 		else
 			err = dentry_lookup_locked(cur.dentry, name, len, &child);
 		if (!cur.mnt->op_lock && err == -ENOENT && create) {
@@ -414,6 +511,8 @@ static int walk_locked(const struct path *start, const struct path *root,
 		cur.dentry = child;
 		follow_mounts(&cur);
 	}
+	if (mount_failed(cur.mnt))
+		return -EIO;
 	if (cur.dentry->inode->revalidate && !cur.dentry->inode->revalidate(cur.dentry->inode))
 		return -ENOENT;
 	if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
@@ -426,7 +525,7 @@ int path_walk(const struct path *start, const struct path *root, const char *pat
 	      struct path *out)
 {
 	unsigned long irq = spin_lock_irqsave(&fs_lock);
-	int err = walk_locked(start, root, path, flags, out, NULL, irq);
+	int err = walk_locked(start, root, path, flags, out, NULL);
 
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return err;
@@ -436,7 +535,7 @@ int vfs_walk_get(const struct path *start, const struct path *root, const char *
 		 int flags, struct path *out)
 {
 	unsigned long irq = spin_lock_irqsave(&fs_lock);
-	int err = walk_locked(start, root, name, flags, out, NULL, irq);
+	int err = walk_locked(start, root, name, flags, out, NULL);
 
 	if (!err)
 		path_get_locked(out);
@@ -519,7 +618,7 @@ int vfs_path_name(const struct path *path, const struct path *root, char *buf, s
 }
 
 static int lookup_compat_locked(struct inode *root, const char *path, int flags,
-				struct inode **out, unsigned long irq)
+				struct inode **out)
 {
 	struct path tmp_root, resolved;
 	int err;
@@ -531,7 +630,7 @@ static int lookup_compat_locked(struct inode *root, const char *path, int flags,
 	if (*path != '/')
 		return -EINVAL;
 	if (vfs_root.mnt && root == vfs_root.dentry->inode) {
-		err = walk_locked(&vfs_root, &vfs_root, path, flags, &resolved, NULL, irq);
+		err = walk_locked(&vfs_root, &vfs_root, path, flags, &resolved, NULL);
 		if (!err)
 			*out = resolved.dentry->inode;
 		return err;
@@ -539,7 +638,7 @@ static int lookup_compat_locked(struct inode *root, const char *path, int flags,
 	err = vfs_mount_root(root, NULL, &tmp_root);
 	if (err)
 		return err;
-	err = walk_locked(&tmp_root, &tmp_root, path, flags, &resolved, NULL, irq);
+	err = walk_locked(&tmp_root, &tmp_root, path, flags, &resolved, NULL);
 	if (!err) {
 		/* 兼容接口返回借用指针，临时挂载的动态项会随卸载回收。 */
 		if (resolved.dentry->inode->revalidate)
@@ -554,7 +653,7 @@ static int lookup_compat_locked(struct inode *root, const char *path, int flags,
 int vfs_lookup(struct inode *root, const char *path, struct inode **out)
 {
 	unsigned long irq = spin_lock_irqsave(&fs_lock);
-	int err = lookup_compat_locked(root, path, 0, out, irq);
+	int err = lookup_compat_locked(root, path, 0, out);
 
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return err;
@@ -574,8 +673,7 @@ static int check_open_flags(int flags, bool allow_dir)
 }
 
 static int open_locked(const struct path *start, const struct path *root,
-		       const char *path, int flags, bool allow_dir, struct file *out,
-		       unsigned long irq)
+		       const char *path, int flags, bool allow_dir, struct file *out)
 {
 	struct path resolved;
 	struct inode *node;
@@ -586,7 +684,7 @@ static int open_locked(const struct path *start, const struct path *root,
 
 	if (err)
 		return err;
-	err = walk_locked(start, root, path, flags & (O_CREAT | O_EXCL), &resolved, &created, irq);
+	err = walk_locked(start, root, path, flags & (O_CREAT | O_EXCL), &resolved, &created);
 	if (err)
 		return err;
 	node = resolved.dentry->inode;
@@ -614,7 +712,17 @@ static int open_locked(const struct path *start, const struct path *root,
 		return -EROFS;
 	}
 	if (truncate && node->truncate) {
-		err = node->truncate(node);
+		if (resolved.mnt->op_lock) {
+			err = disk_begin_locked(resolved);
+			if (err)
+				return err;
+			unlock_for_disk_io();
+			err = node->truncate(node);
+			spin_lock_irqsave(&fs_lock);
+			disk_end_locked(resolved);
+		} else {
+			err = node->truncate(node);
+		}
 		if (err)
 			return err;
 	}
@@ -643,7 +751,7 @@ int vfs_open_path(const struct path *start, const struct path *root, const char 
 	if (!out)
 		return -EINVAL;
 	irq = spin_lock_irqsave(&fs_lock);
-	err = open_locked(start, root, path, flags, true, out, irq);
+	err = open_locked(start, root, path, flags, true, out);
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return err;
 }
@@ -660,12 +768,12 @@ void vfs_close(struct file *file)
 	file->snapshot = NULL;
 	node = file->inode;
 	file->inode = NULL;
-	path_put_locked(&file->path);
 	if (node) {
 		BUG_ON(!node->open_refs);
 		node->open_refs--;
 		inode_maybe_evict_locked(node);
 	}
+	path_put_locked(&file->path);
 	spin_unlock_irqrestore(&fs_lock, irq);
 }
 
@@ -685,7 +793,7 @@ struct parent_walk {
 };
 
 static int walk_parent_locked(const struct path *start, const struct path *root,
-			      const char *path, struct parent_walk *out)
+			      const char *path, struct parent_walk *out, bool allow_disk)
 {
 	struct path cur;
 	const char *p = path;
@@ -748,10 +856,13 @@ static int walk_parent_locked(const struct path *start, const struct path *root,
 			step_up(&cur, root);
 			continue;
 		}
-		/* 本版可睡眠挂载不支持子目录变更，不能在此带锁回调。 */
-		if (cur.mnt->op_lock)
-			return -EROFS;
-		err = dentry_lookup_locked(cur.dentry, name, len, &child);
+		if (cur.mnt->op_lock) {
+			if (!allow_disk)
+				return -EROFS;
+			err = lookup_disk_locked(cur, name, len, false, &child, NULL);
+		} else {
+			err = dentry_lookup_locked(cur.dentry, name, len, &child);
+		}
 		if (err)
 			return err;
 		cur.dentry = child;
@@ -773,15 +884,24 @@ static int mkdir_locked(const struct path *start, const struct path *root,
 	struct parent_walk pw;
 	struct dentry *child;
 	struct inode *dir, *inode;
-	int err = walk_parent_locked(start, root, path, &pw);
+	int err = walk_parent_locked(start, root, path, &pw, true);
 
 	if (err)
 		return err;
 	if (pw.type != LAST_NORM)
 		return -EEXIST;
-	if (pw.dir.mnt->op_lock)
-		return -EROFS;
 	dir = pw.dir.dentry->inode;
+	mode &= 07777U;
+	if (pw.dir.mnt->op_lock) {
+		if (!dir->mkdir)
+			return -EROFS;
+		err = disk_begin_locked(pw.dir);
+		if (err)
+			return err;
+		err = resolve_disk_locked(pw.dir, pw.name, pw.len, S_IFDIR | mode, &child, NULL);
+		disk_end_locked(pw.dir);
+		return err;
+	}
 	err = dentry_lookup_locked(pw.dir.dentry, pw.name, pw.len, &child);
 	if (!err)
 		return -EEXIST;
@@ -794,7 +914,7 @@ static int mkdir_locked(const struct path *start, const struct path *root,
 	child = dentry_alloc(pw.name, pw.len);
 	if (!child)
 		return -ENOMEM;
-	err = dir->mkdir(dir, pw.name, pw.len, mode & 07777U, &inode);
+	err = dir->mkdir(dir, pw.name, pw.len, mode, &inode);
 	if (err) {
 		dentry_free_unattached(child);
 		return err;
@@ -823,7 +943,7 @@ static int unlink_locked(const struct path *start, const struct path *root,
 
 	if (flags & ~AT_REMOVEDIR)
 		return -EINVAL;
-	err = walk_parent_locked(start, root, path, &pw);
+	err = walk_parent_locked(start, root, path, &pw, true);
 	if (err)
 		return err;
 	if (pw.type == LAST_ROOT)
@@ -833,39 +953,64 @@ static int unlink_locked(const struct path *start, const struct path *root,
 	if (pw.type == LAST_DOTDOT)
 		return (flags & AT_REMOVEDIR) ? -ENOTEMPTY : -EISDIR;
 
-	if (pw.dir.mnt->op_lock)
-		return -EROFS;
 	dir = pw.dir.dentry->inode;
-	err = dentry_lookup_locked(pw.dir.dentry, pw.name, pw.len, &child);
-	if (err)
-		return err;
-	victim = child->inode;
-	if (flags & AT_REMOVEDIR) {
-		if (!victim->lookup)
-			return -ENOTDIR;
-		if (child->mounted || child == pw.dir.mnt->root)
-			return -EBUSY;
-		if (!dir->rmdir)
-			return -EROFS;
-		if (!list_empty(&child->children))
-			return -ENOTEMPTY;
-		err = dir->rmdir(dir, pw.name, pw.len, victim);
+	bool disk = pw.dir.mnt->op_lock != NULL;
+	struct path target = { 0 };
+
+	if (disk) {
+		/* 取得实例锁后才选择目标，同一把锁一直持有到摘除名字。 */
+		err = disk_begin_locked(pw.dir);
+		if (err)
+			return err;
+		err = resolve_disk_locked(pw.dir, pw.name, pw.len, 0, &child, NULL);
 	} else {
-		if (victim->lookup)
-			return -EISDIR;
-		if (pw.trailing_slash)
-			return -ENOTDIR;
-		if (child->mounted)
-			return -EBUSY;
-		if (!dir->unlink)
-			return -EROFS;
-		err = dir->unlink(dir, pw.name, pw.len, victim);
+		err = dentry_lookup_locked(pw.dir.dentry, pw.name, pw.len, &child);
 	}
 	if (err)
-		return err;
+		goto out;
+	victim = child->inode;
+	bool rmdir = flags & AT_REMOVEDIR;
+
+	if (!rmdir && victim->lookup)
+		err = -EISDIR;
+	else if (!victim->lookup && (rmdir || pw.trailing_slash))
+		err = -ENOTDIR;
+	else if (child->mounted || child == pw.dir.mnt->root)
+		err = -EBUSY;
+	else if (!(rmdir ? dir->rmdir : dir->unlink))
+		err = -EROFS;
+	else if (rmdir && !disk && !list_empty(&child->children))
+		err = -ENOTEMPTY;
+	if (err)
+		goto out;
+
+	if (disk) {
+		target = (struct path){ pw.dir.mnt, child };
+		path_get_locked(&target);
+		unlock_for_disk_io();
+	}
+	err = (rmdir ? dir->rmdir : dir->unlink)(dir, pw.name, pw.len, victim);
+	if (disk)
+		spin_lock_irqsave(&fs_lock);
+	if (err)
+		goto out;
+	if (disk) {
+		victim->nlink -= rmdir ? 2 : 1;
+		if (rmdir)
+			dir->nlink--;
+	}
 	dentry_unhash_locked(child);
-	inode_maybe_evict_locked(victim);
-	return 0;
+	if (!disk)
+		inode_maybe_evict_locked(victim);
+out:
+	if (disk) {
+		int release = drop_path_locked(&target, true);
+
+		disk_end_locked(pw.dir);
+		if (!err)
+			err = release;
+	}
+	return err;
 }
 
 int vfs_unlink_path(const struct path *start, const struct path *root,
@@ -892,10 +1037,10 @@ static int rename_locked(const struct path *old_start, const char *old_path,
 		return -EINVAL;
 
 	//解析两个父目录，两个父目录必须要在同一个挂载
-	err = walk_parent_locked(old_start, root, old_path, &old_pw);
+	err = walk_parent_locked(old_start, root, old_path, &old_pw, false);
 	if (err)
 		return err;
-	err = walk_parent_locked(new_start, root, new_path, &new_pw);
+	err = walk_parent_locked(new_start, root, new_path, &new_pw, false);
 	if (err)
 		return err;
 	if (old_pw.dir.mnt != new_pw.dir.mnt)
@@ -1082,13 +1227,13 @@ int vfs_open_flags(struct inode *root, const char *path, int flags, struct file 
 		return -EINVAL;
 	irq = spin_lock_irqsave(&fs_lock);
 	if (vfs_root.mnt && root == vfs_root.dentry->inode) {
-		err = open_locked(&vfs_root, &vfs_root, path, flags, false, out, irq);
+		err = open_locked(&vfs_root, &vfs_root, path, flags, false, out);
 		goto out;
 	}
 	err = vfs_mount_root(root, NULL, &tmp_root);
 	if (err)
 		goto out;
-	err = open_locked(&tmp_root, &tmp_root, path, flags, false, out, irq);
+	err = open_locked(&tmp_root, &tmp_root, path, flags, false, out);
 	if (!err)
 		path_put_locked(&out->path);
 	umount_tree_locked(tmp_root.mnt);
@@ -1215,12 +1360,15 @@ static void stat_inode_locked(unsigned long dev, const struct inode *node, struc
 		node->getattr(node, out);
 }
 
-void vfs_stat_path(const struct path *path, struct minux_stat *out)
+int vfs_stat_path(const struct path *path, struct minux_stat *out)
 {
 	unsigned long irq = spin_lock_irqsave(&fs_lock);
+	int err = mount_failed(path->mnt) ? -EIO : 0;
 
-	stat_inode_locked(path->mnt ? path->mnt->dev : 0, path->dentry->inode, out);
+	if (!err)
+		stat_inode_locked(path->mnt ? path->mnt->dev : 0, path->dentry->inode, out);
 	spin_unlock_irqrestore(&fs_lock, irq);
+	return err;
 }
 
 int vfs_stat_file(struct file *file, struct minux_stat *out)
@@ -1230,6 +1378,10 @@ int vfs_stat_file(struct file *file, struct minux_stat *out)
 	if (file->inode) {
 		unsigned long irq = spin_lock_irqsave(&fs_lock);
 
+		if (mount_failed(file->path.mnt)) {
+			spin_unlock_irqrestore(&fs_lock, irq);
+			return -EIO;
+		}
 		stat_inode_locked(file->path.mnt ? file->path.mnt->dev : 0, file->inode, out);
 		if (file->snapshot)
 			out->st_size = file->snapshot->size;

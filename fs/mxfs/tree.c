@@ -285,3 +285,80 @@ int mxfs_tree_sync_locked(struct mxfs *fs, const struct mxfs_tree *tree, unsigne
 	}
 	return 0;
 }
+
+/* 旧根也含有映射，必须保留到最后一个叶子归还。只遍历实际分配的区间。 */
+static int free_tree_blocks(struct mxfs *fs, const struct mxfs_tree *tree)
+{
+	const struct mxfs_extent_root *root = &tree->inode.extent_root;
+	u16 leaves = root->header.depth ? root->header.entries : 0;
+
+	for (u16 i = 0; i < (leaves ? leaves : 1); i++) {
+		const struct mxfs_extent_node *leaf = tree->leaves[i];
+		const struct mxfs_extent *ex = leaf ? leaf->extents : root->extents;
+		u16 count = leaf ? leaf->header.entries : root->header.entries;
+
+		for (u16 j = 0; j < count; j++, ex++) {
+			for (u32 k = 0; k < ex->length; k++) {
+				int err = mxfs_free_block_locked(fs, ex->physical_start + k);
+
+				if (err)
+					return err;
+			}
+		}
+	}
+	for (u16 i = 0; i < leaves; i++) {
+		int err = mxfs_free_block_locked(fs, root->indexes[i].child_block);
+
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/* 先持久化空树，再归还位图。删除时还要清除 inode 槽，最后归还编号。 */
+int mxfs_truncate_locked(struct mxfs *fs, u64 ino, bool evict)
+{
+	struct mxfs_tree old = { 0 };
+	struct mxfs_disk_inode empty;
+	struct mxfs_slot slot;
+	int err;
+
+	if (ino <= MXFS_ROOT_INO)
+		return -EINVAL;
+	slot.buf = kmalloc(MXFS_BLOCK_SIZE);
+	if (!slot.buf)
+		return -ENOMEM;
+	err = mxfs_load_inode_locked(fs, ino, &slot, &old.inode);
+	if (err)
+		goto out;
+	if (evict && old.inode.nlink) {
+		err = -EBUSY;
+		goto out;
+	}
+	if (!evict && (old.inode.mode & MXFS_MODE_TYPE) != MXFS_MODE_REG) {
+		err = -EISDIR;
+		goto out;
+	}
+	err = mxfs_tree_load_locked(fs, &old);
+	if (err)
+		goto out;
+	if (old.inode.size || old.inode.blocks) {
+		empty = old.inode;
+		empty.size = empty.blocks = 0;
+		mxfs_extent_root_init(&empty.extent_root);
+		err = mxfs_store_inode_locked(fs, &slot, &empty);
+		if (err)
+			goto out;
+		err = free_tree_blocks(fs, &old);
+		if (err) {
+			fs->failed = true;
+			goto out;
+		}
+	}
+	if (evict)
+		err = mxfs_clear_inode_locked(fs, ino, &slot);
+out:
+	mxfs_tree_release(&old);
+	kfree(slot.buf);
+	return err;
+}

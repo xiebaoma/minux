@@ -94,6 +94,7 @@ struct dentry {
 /* 一个文件系统实例在名字空间中的一次挂载。 */
 struct vfsmount {
 	struct mutex *op_lock;		/* 借用实例锁，NULL 表示回调不睡眠。 */
+	const bool *failed;		/* 实例冻结后禁止使用缓存中的旧名字。 */
 	unsigned int users;		/* 路径、打开文件及等待实例锁的任务。 */
 	unsigned long dev;		/* 挂载实例的设备标识，用于区分不同挂载的 ino。 */
 	struct dentry *root;		/* 该文件系统的根目录项。 */
@@ -145,11 +146,13 @@ int vfs_mount_root(struct inode *root, void (*release)(struct inode *), struct p
 /* 把 root 挂到 mountpoint 上，所有权约定同 vfs_mount_root。 */
 int vfs_mount(const struct path *mountpoint, struct inode *root, void (*release)(struct inode *));
 int vfs_mount_with_lock(const struct path *mountpoint, struct inode *root,
-			void (*release)(struct inode *), struct mutex *lock);
+			void (*release)(struct inode *), struct mutex *lock, const bool *failed);
 /* 从挂载根或普通目录中摘除已缓存的动态子树。 */
 void vfs_invalidate_child(const struct path *dir, const char *name, size_t len);
 /* 卸载 mnt 及其下所有挂载，释放目录项并调用各自的 release。 */
 void vfs_umount_tree(struct vfsmount *mnt);
+/* 单核关中断调用，返回后不再调度。 */
+void vfs_shutdown_begin(void);
 void vfs_set_root(const struct path *root);
 void vfs_fs_init_root(struct fs_struct *fs);
 void vfs_fs_clone(struct fs_struct *dst, const struct fs_struct *src);
@@ -184,7 +187,7 @@ int vfs_rename_path(const struct path *old_start, const char *old_path,
 		    const struct path *root, unsigned int flags);
 /* 从 ctx->pos 开始枚举已打开的目录，挂载点子项统一报告为 DT_DIR。 */
 int vfs_iterate(struct file *file, struct dir_context *ctx);
-void vfs_stat_path(const struct path *path, struct minux_stat *out);
+int vfs_stat_path(const struct path *path, struct minux_stat *out);
 int vfs_stat_file(struct file *file, struct minux_stat *out);
 void vfs_publish_size(struct inode *node, size_t size);
 size_t vfs_inode_size(const struct inode *node);

@@ -1,5 +1,6 @@
 #include <minux/errno.h>
 #include <minux/irq.h>
+#include <minux/fs.h>
 #include <minux/mm.h>
 #include <minux/mman.h>
 #include <minux/printk.h>
@@ -19,6 +20,7 @@ long sys_getpid(void)
 static void prepare_shutdown(const char *message)
 {
 	arch_local_irq_save();
+	vfs_shutdown_begin();
 	task_shutdown_files();
 	tty_flush_output();
 	pr_emerg("Minux: %s\n", message);

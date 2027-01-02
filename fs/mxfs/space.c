@@ -94,6 +94,7 @@ int mxfs_init(struct block_device *dev, struct mxfs **out)
 		goto fail;
 	fs->layout = layout;
 	mutex_init(&fs->lock);
+	INIT_LIST_HEAD(&fs->nodes);
 	fs->scratch = kmalloc(MXFS_BLOCK_SIZE);
 	if (!fs->scratch) {
 		err = -ENOMEM;

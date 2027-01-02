@@ -1,5 +1,6 @@
 #include <minux/errno.h>
 #include <minux/fs.h>
+#include <minux/limits.h>
 #include <minux/slab.h>
 #include "internal.h"
 
@@ -79,7 +80,7 @@ static int read_dir_block(struct mxfs_request *req, u32 logical, u64 *block)
 }
 
 static int find_name(struct mxfs_request *req, const char *name, size_t len,
-		     struct dir_slot *slot, struct mxfs_entry *out)
+		     struct dir_slot *slot, struct mxfs_slot *child, struct mxfs_entry *out)
 {
 	struct mxfs *fs = req->fs;
 	u8 type = 0;
@@ -105,6 +106,7 @@ static int find_name(struct mxfs_request *req, const char *name, size_t len,
 			} else if (p[MXFS_DE_NAME_LEN] == len && !memcmp(p + MXFS_DE_NAME, name, len)) {
 				if (out->ino)
 					return -EIO;
+				*slot = (struct dir_slot){ block, off, rec };
 				out->ino = ino;
 				type = p[MXFS_DE_TYPE];
 			}
@@ -113,18 +115,19 @@ static int find_name(struct mxfs_request *req, const char *name, size_t len,
 	}
 	if (!out->ino)
 		return 0;
-	struct mxfs_slot child = { .buf = fs->scratch };
-	int err = mxfs_load_inode_locked(fs, out->ino, &child, &out->inode);
+	int err = mxfs_load_inode_locked(fs, out->ino, child, &out->inode);
 
 	if (err)
 		return metadata_error(err);
-	if (!out->inode.nlink || out->inode.size > MXFS_MAX_FILE_SIZE ||
+	if ((type == DT_DIR ? out->inode.nlink < 2 : out->inode.nlink != 1) ||
+	    out->inode.size > MXFS_MAX_FILE_SIZE ||
 	    ((out->inode.mode & MXFS_MODE_TYPE) == MXFS_MODE_DIR) != (type == DT_DIR))
 		return -EIO;
 	return 0;
 }
 
-static void insert_record(u8 *p, unsigned int space, u64 ino, const char *name, size_t len)
+static void insert_record(u8 *p, unsigned int space, u64 ino, u8 type,
+			  const char *name, size_t len)
 {
 	unsigned int rec = record_size(len);
 
@@ -136,18 +139,21 @@ static void insert_record(u8 *p, unsigned int space, u64 ino, const char *name, 
 	mxfs_put_le64(p + MXFS_DE_INO, ino);
 	mxfs_put_le16(p + MXFS_DE_REC_LEN, rec);
 	p[MXFS_DE_NAME_LEN] = len;
-	p[MXFS_DE_TYPE] = DT_REG;
+	p[MXFS_DE_TYPE] = type;
 	memcpy(p + MXFS_DE_NAME, name, len);
 }
 
-static int add_file(struct mxfs_request *req, const char *name, size_t len,
-		    const struct dir_slot *slot, struct mxfs_entry *out)
+static int add_entry(struct mxfs_request *req, const char *name, size_t len, u32 mode,
+		     const struct dir_slot *slot, struct mxfs_entry *out)
 {
 	struct mxfs *fs = req->fs;
 	struct mxfs_slot child = { .buf = fs->scratch };
+	bool is_dir = (mode & MXFS_MODE_TYPE) == MXFS_MODE_DIR;
 	u8 *data;
 	int err;
 
+	if (is_dir && req->tree.inode.nlink == UINT_MAX)
+		return -EMLINK;
 	if (!slot->block && out->dir_size == MXFS_MAX_FILE_SIZE)
 		return -EFBIG;
 	data = kmalloc(MXFS_BLOCK_SIZE);
@@ -166,16 +172,21 @@ static int add_file(struct mxfs_request *req, const char *name, size_t len,
 		}
 	}
 	/* 新文件先落盘，目录项最后建立引用。扩容使用独立的目录块缓冲区。 */
-	err = mxfs_inode_create_locked(fs, MXFS_MODE_REG | 0644, &out->ino, &out->inode, &child);
+	err = mxfs_inode_create_locked(fs, mode, &out->ino, &out->inode, &child);
 	if (err)
 		goto done;
-	insert_record(data + slot->offset, slot->space, out->ino, name, len);
+	/* 复用空槽时 mkdir 也要更新父 inode，不能覆盖同一表块里的新槽。 */
+	if (child.block == req->slot.block)
+		memcpy(req->slot.buf, child.buf, MXFS_BLOCK_SIZE);
+	if (is_dir)
+		req->tree.inode.nlink++;
+	insert_record(data + slot->offset, slot->space, out->ino, is_dir ? DT_DIR : DT_REG,
+		      name, len);
 	if (slot->block) {
 		err = mxfs_write_locked(fs, slot->block, data, true);
+		if (!err && is_dir)
+			err = mxfs_store_inode_locked(fs, &req->slot, &req->tree.inode);
 	} else {
-		/* 父子可能共享同一表块，必须在子 inode 落盘后取得最新副本。 */
-		if (child.block == req->slot.block)
-			memcpy(req->slot.buf, child.buf, MXFS_BLOCK_SIZE);
 		err = mxfs_write_chunk_locked(req, 0, out->dir_size, data,
 					      MXFS_BLOCK_SIZE, true);
 	}
@@ -197,29 +208,34 @@ done:
 }
 
 int mxfs_dir_open_locked(struct mxfs *fs, u64 dir, const char *name, size_t len,
-			 bool create, struct mxfs_entry *out)
+			 u32 mode, struct mxfs_entry *out)
 {
 	struct mxfs_request req = { .fs = fs };
+	struct mxfs_slot child = { .buf = fs->scratch };
 	struct dir_slot slot = { .space = MXFS_BLOCK_SIZE };
 	int err;
 
 	if (!valid_name(name, len))
 		return -EINVAL;
 	*out = (struct mxfs_entry){ 0 };
-	req.slot.buf = create ? kmalloc(MXFS_BLOCK_SIZE) : fs->scratch;
+	req.slot.buf = mode ? kmalloc(MXFS_BLOCK_SIZE) : fs->scratch;
 	if (!req.slot.buf)
 		return -ENOMEM;
 	err = mxfs_dir_load_locked(&req, dir);
+	if (!err && !req.tree.inode.nlink)
+		err = -ENOENT;
 	if (!err) {
 		out->dir_size = req.tree.inode.size;
-		err = find_name(&req, name, len, &slot, out);
-		if (!err && !out->ino && !create)
+		err = find_name(&req, name, len, &slot, &child, out);
+		if (!err && out->ino && (mode & MXFS_MODE_TYPE) == MXFS_MODE_DIR)
+			err = -EEXIST;
+		if (!err && !out->ino && !mode)
 			err = -ENOENT;
 		if (!err && !out->ino)
-			err = add_file(&req, name, len, &slot, out);
+			err = add_entry(&req, name, len, mode, &slot, out);
 	}
 	mxfs_tree_release(&req.tree);
-	if (create)
+	if (mode)
 		kfree(req.slot.buf);
 	return err;
 }
@@ -227,7 +243,9 @@ int mxfs_dir_open_locked(struct mxfs *fs, u64 dir, const char *name, size_t len,
 static int emit_entries(struct mxfs_request *req, struct dir_context *ctx)
 {
 	struct mxfs *fs = req->fs;
-	u64 offset = ctx->pos - 2;
+	/* rmdir 传 NULL，仍校验所有记录，包括后续块。 */
+	u64 offset = ctx ? ctx->pos - 2 : 0;
+	bool nonempty = false;
 
 	if (offset > req->tree.inode.size)
 		return -EINVAL;
@@ -248,7 +266,9 @@ static int emit_entries(struct mxfs_request *req, struct dir_context *ctx)
 			u64 ino = mxfs_get_le64(p + MXFS_DE_INO);
 			size_t next = base + off + rec + 2;
 
-			if (base + off < offset) {
+			if (!ctx) {
+				nonempty |= ino != 0;
+			} else if (base + off < offset) {
 				if (next > ctx->pos)
 					return -EINVAL;
 			} else {
@@ -260,7 +280,7 @@ static int emit_entries(struct mxfs_request *req, struct dir_context *ctx)
 			off += rec;
 		}
 	}
-	return 0;
+	return nonempty ? -ENOTEMPTY : 0;
 }
 
 int mxfs_dir_iterate_locked(struct mxfs *fs, u64 dir, u64 parent, struct dir_context *ctx)
@@ -298,5 +318,88 @@ int mxfs_dir_root(struct mxfs *fs, struct mxfs_disk_inode *root)
 	if (!err)
 		*root = req.tree.inode;
 	mxfs_tree_release(&req.tree);
+	return err;
+}
+
+static int check_empty(struct mxfs *fs, u64 ino)
+{
+	struct mxfs_request req = { .fs = fs, .slot.buf = fs->scratch };
+	int err = mxfs_dir_load_locked(&req, ino);
+
+	if (!err)
+		err = emit_entries(&req, NULL);
+	mxfs_tree_release(&req.tree);
+	return err;
+}
+
+int mxfs_dir_remove_locked(struct mxfs *fs, u64 dir, const char *name, size_t len,
+			   u64 ino, bool is_dir)
+{
+	struct mxfs_request req = { .fs = fs };
+	struct mxfs_disk_inode *parent = &req.tree.inode;
+	struct mxfs_entry target = { 0 };
+	struct dir_slot slot = { 0 };
+	struct mxfs_slot child;
+	int err = -ENOMEM;
+
+	if (ino <= MXFS_ROOT_INO || ino == dir || !valid_name(name, len))
+		return -EINVAL;
+	req.slot.buf = kmalloc(MXFS_BLOCK_SIZE);
+	child.buf = kmalloc(MXFS_BLOCK_SIZE);
+	if (!req.slot.buf || !child.buf)
+		goto out;
+	err = mxfs_dir_load_locked(&req, dir);
+	if (err)
+		goto out;
+	err = find_name(&req, name, len, &slot, &child, &target);
+	if (err)
+		goto out;
+	if (!parent->nlink || target.ino != ino) {
+		err = -ENOENT;
+		goto out;
+	}
+	if (((target.inode.mode & MXFS_MODE_TYPE) == MXFS_MODE_DIR) != is_dir) {
+		err = -EIO;
+		goto out;
+	}
+	if (is_dir) {
+		err = check_empty(fs, ino);
+		if (err)
+			goto out;
+		if (target.inode.nlink != 2 || parent->nlink <= 2) {
+			err = -EIO;
+			goto out;
+		}
+		parent->nlink--;
+	}
+	/* 父子表块已保留。重新读回名字所在块，原地留下等长空槽。 */
+	err = mxfs_read_block(fs->dev, slot.block, fs->scratch);
+	if (err)
+		goto out;
+	u8 *p = fs->scratch + slot.offset;
+
+	if (p[MXFS_DE_TYPE] != (is_dir ? DT_DIR : DT_REG) ||
+	    mxfs_get_le64(p + MXFS_DE_INO) != ino ||
+	    mxfs_get_le16(p + MXFS_DE_REC_LEN) != slot.space ||
+	    p[MXFS_DE_NAME_LEN] != len || memcmp(p + MXFS_DE_NAME, name, len)) {
+		err = -EIO;
+		goto out;
+	}
+	memset(p, 0, slot.space);
+	mxfs_put_le16(p + MXFS_DE_REC_LEN, slot.space);
+	err = mxfs_write_locked(fs, slot.block, fs->scratch, true);
+	if (err)
+		goto out;
+	target.inode.nlink -= is_dir ? 2 : 1;
+	err = mxfs_store_inode_locked(fs, &child, &target.inode);
+	if (!err && is_dir) {
+		if (child.block == req.slot.block)
+			memcpy(req.slot.buf, child.buf, MXFS_BLOCK_SIZE);
+		err = mxfs_store_inode_locked(fs, &req.slot, parent);
+	}
+out:
+	mxfs_tree_release(&req.tree);
+	kfree(child.buf);
+	kfree(req.slot.buf);
 	return err;
 }

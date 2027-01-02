@@ -2,12 +2,13 @@
 #include <minux/errno.h>
 #include <minux/fs.h>
 #include <minux/slab.h>
+#include <minux/printk.h>
 #include "internal.h"
 
 struct mxfs_inode {
 	struct inode vfs_inode;
 	struct mxfs *fs;
-	struct mxfs_inode *next;
+	struct list_head link;
 	u64 parent;
 };
 
@@ -38,35 +39,41 @@ static int iterate(const struct inode *dir, struct dir_context *ctx)
 	return mxfs_dir_iterate_locked(node->fs, dir->ino, node->parent, ctx);
 }
 
-static int lookup(const struct inode *dir, const char *name, size_t len, struct inode **out);
-static int create(struct inode *dir, const char *name, size_t len, struct inode **out,
-		  bool *created);
-
-static struct inode *init_node(struct mxfs *fs, struct mxfs_inode *node, u64 parent,
-			       u64 ino, const struct mxfs_disk_inode *disk)
+static int truncate_file(struct inode *inode)
 {
-	struct inode *inode = &node->vfs_inode;
+	int err = mxfs_truncate_locked(mxfs_node(inode)->fs, inode->ino, false);
 
-	node->fs = fs;
-	node->parent = parent;
-	node->next = fs->nodes;
-	fs->nodes = node;
-	inode->ino = ino;
-	inode->mode = disk->mode;
-	inode->size = disk->size;
-	inode->nlink = disk->nlink;
-	if (S_ISDIR(disk->mode)) {
-		inode->lookup = lookup;
-		inode->create = create;
-		inode->iterate = iterate;
-	} else {
-		inode->read = read_file;
-		inode->write = write_file;
-	}
-	return inode;
+	if (!err)
+		vfs_publish_size(inode, 0);
+	return err;
 }
 
-static int resolve(const struct inode *dir, const char *name, size_t len, bool may_create,
+/* 最后一个 dentry 已由 VFS 独占接管。即使磁盘冻结也必须归还内存。 */
+static void evict(struct inode *inode)
+{
+	struct mxfs_inode *node = mxfs_node(inode);
+	struct mxfs *fs = node->fs;
+	int err = mxfs_truncate_locked(fs, inode->ino, true);
+
+	if (err) {
+		fs->failed = true;
+		pr_err("mxfs: cannot reclaim inode %lu (%d), filesystem frozen\n",
+		       (unsigned long)inode->ino, err);
+	}
+	list_del(&node->link);
+	kfree(node);
+}
+
+static int remove_entry(struct inode *dir, const char *name, size_t len, struct inode *target)
+{
+	return mxfs_dir_remove_locked(mxfs_node(dir)->fs, dir->ino, name, len,
+				      target->ino, S_ISDIR(target->mode));
+}
+
+static struct inode *init_node(struct mxfs *fs, struct mxfs_inode *node, u64 parent,
+			       u64 ino, const struct mxfs_disk_inode *disk);
+
+static int resolve(const struct inode *dir, const char *name, size_t len, u32 mode,
 		   struct mxfs_entry *entry, struct inode **out)
 {
 	struct mxfs *fs = mxfs_node(dir)->fs;
@@ -75,7 +82,7 @@ static int resolve(const struct inode *dir, const char *name, size_t len, bool m
 
 	if (!node)
 		return -ENOMEM;
-	err = mxfs_dir_open_locked(fs, dir->ino, name, len, may_create, entry);
+	err = mxfs_dir_open_locked(fs, dir->ino, name, len, mode, entry);
 	if (err) {
 		kfree(node);
 		return err;
@@ -88,14 +95,14 @@ static int lookup(const struct inode *dir, const char *name, size_t len, struct 
 {
 	struct mxfs_entry entry;
 
-	return resolve(dir, name, len, false, &entry, out);
+	return resolve(dir, name, len, 0, &entry, out);
 }
 
 static int create(struct inode *dir, const char *name, size_t len, struct inode **out,
 		  bool *created)
 {
 	struct mxfs_entry entry;
-	int err = resolve(dir, name, len, true, &entry, out);
+	int err = resolve(dir, name, len, MXFS_MODE_REG | 0644, &entry, out);
 
 	if (!err) {
 		*created = entry.created;
@@ -105,15 +112,53 @@ static int create(struct inode *dir, const char *name, size_t len, struct inode 
 	return err;
 }
 
+static int make_dir(struct inode *dir, const char *name, size_t len, unsigned int mode,
+		    struct inode **out)
+{
+	struct mxfs_entry entry;
+	int err = resolve(dir, name, len, MXFS_MODE_DIR | mode, &entry, out);
+
+	if (!err && entry.dir_size != dir->size)
+		vfs_publish_size(dir, entry.dir_size);
+	return err;
+}
+
+static struct inode *init_node(struct mxfs *fs, struct mxfs_inode *node, u64 parent,
+			       u64 ino, const struct mxfs_disk_inode *disk)
+{
+	struct inode *inode = &node->vfs_inode;
+
+	node->fs = fs;
+	node->parent = parent;
+	list_add(&node->link, &fs->nodes);
+	inode->ino = ino;
+	inode->mode = disk->mode;
+	inode->size = disk->size;
+	inode->nlink = disk->nlink;
+	inode->evict = evict;
+	if (S_ISDIR(disk->mode)) {
+		inode->lookup = lookup;
+		inode->create = create;
+		inode->mkdir = make_dir;
+		inode->unlink = remove_entry;
+		inode->rmdir = remove_entry;
+		inode->iterate = iterate;
+	} else {
+		inode->read = read_file;
+		inode->write = write_file;
+		inode->truncate = truncate_file;
+	}
+	return inode;
+}
+
 /* dentry 已全部摘除，挂载没有使用者；只释放内存，不删除盘上的对象。 */
 static void release_mount(struct inode *root)
 {
 	struct mxfs *fs = mxfs_node(root)->fs;
+	struct mxfs_inode *node, *next;
 
-	while (fs->nodes) {
-		struct mxfs_inode *node = fs->nodes;
-
-		fs->nodes = node->next;
+	list_for_each_entry_safe(node, next, &fs->nodes, link) {
+		list_del(&node->link);
 		kfree(node);
 	}
 	mxfs_destroy(fs);
@@ -138,7 +183,7 @@ int mxfs_mount(struct block_device *dev, const struct path *mountpoint)
 		goto fail;
 	}
 	root = init_node(fs, node, MXFS_ROOT_INO, MXFS_ROOT_INO, &disk);
-	err = vfs_mount_with_lock(mountpoint, root, release_mount, &fs->lock);
+	err = vfs_mount_with_lock(mountpoint, root, release_mount, &fs->lock, &fs->failed);
 	if (err)
 		release_mount(root);
 	return err;

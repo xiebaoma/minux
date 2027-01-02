@@ -300,6 +300,76 @@ class MxfsTest(unittest.TestCase):
         self.assertEqual(image[2 * BLOCK:3 * BLOCK], bitmap(BLOCK, 288, 4))
         self.assertEqual(image[3 * BLOCK:3 * BLOCK + INODE_SIZE], pack_root_inode())
 
+    def test_lifecycle(self):
+        self.blank(256 * BLOCK)
+        self.mkfs()
+        for phase in ("lifecycle", "shutdown"):
+            cmd = self.boot_command(TEST_KERNEL) + ["-append", f"minux.test=mxfs-{phase}"]
+            run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45)
+            log = run.stdout.decode(errors="replace")
+            self.assertEqual(run.returncode, 0, log)
+            self.assertNotIn("[  FAILED  ]", log, log)
+            self.assertIn("Minux: power off" if phase == "shutdown" else
+                          "[       OK ] mxfs persistence", log)
+            self.check_lifecycle(self.disk.read_bytes(), phase == "shutdown")
+        self.boot(layout_log(256, 64, 2, 3, 7), mounted=True)
+
+    def check_lifecycle(self, image, removed):
+        # Follow names, independent of Next Fit allocation order. All live nodes here fit one block.
+        used, live = set(range(7)), set()
+
+        def contents(ino, mode, links):
+            self.assertTrue(1 <= ino <= 64 and ino not in live)
+            live.add(ino)
+            pos = 3 * BLOCK + (ino - 1) * INODE_SIZE
+            node = unpack_inode(image[pos:pos + INODE_SIZE])
+            self.assertEqual((node["mode"], node["nlink"], node["blocks"]), (mode, links, 1))
+            self.assertEqual(node["extent_hdr"], (EXTENT_MAGIC, 1, 0, 0, 0))
+            logical, length, block = node["extents"][0]
+            self.assertEqual((logical, length), (0, 1))
+            self.assertTrue(7 <= block < 256 and block not in used)
+            used.add(block)
+            self.assertEqual(node["size"], BLOCK if mode & S_IFDIR else 4)
+            return image[block * BLOCK:(block + 1) * BLOCK]
+
+        def entries(data):
+            names = {}
+            pos = 0
+            while pos < BLOCK:
+                ino, rec, length, kind = struct.unpack_from("<QHBB", data, pos)
+                self.assertTrue(16 <= rec <= BLOCK - pos and rec % 8 == 0 and length <= rec - 12)
+                if ino:
+                    name = data[pos + 12:pos + 12 + length]
+                    self.assertNotIn(name, names)
+                    names[name] = (ino, kind)
+                else:
+                    self.assertEqual((length, kind), (0, 0))
+                self.assertFalse(any(data[pos + 12 + length:pos + rec]))
+                pos += rec
+            return names
+
+        root = entries(contents(1, ROOT_MODE, 2 if removed else 3))
+        if removed:
+            self.assertEqual(root, {})  # Retain the empty root block for reuse.
+        else:
+            for name, mode, links in ((b"a", 0o750, 3), (b"b", 0o700, 2)):
+                self.assertEqual(list(root), [name])
+                ino, kind = root[name]
+                self.assertEqual(kind, 4)
+                root = entries(contents(ino, S_IFDIR | mode, links))
+            self.assertEqual(list(root), [b"data"])
+            ino, kind = root[b"data"]
+            self.assertEqual(kind, 8)
+            self.assertEqual(contents(ino, S_IFREG | 0o644, 1), b"keep".ljust(BLOCK, b"\0"))
+        for ino in set(range(1, 65)) - live:
+            pos = 3 * BLOCK + (ino - 1) * INODE_SIZE
+            self.assertFalse(any(image[pos:pos + INODE_SIZE]), ino)
+        for index, count, bits in ((1, 256, used), (2, 64, {i - 1 for i in live})):
+            expected = bytearray(bitmap(BLOCK, count, 0))
+            for bit in bits:
+                expected[bit // 8] |= 1 << (bit % 8)
+            self.assertEqual(image[index * BLOCK:(index + 1) * BLOCK], expected)
+
     def test_namespace(self):
         self.blank(512 * BLOCK)
         self.mkfs()
@@ -397,9 +467,19 @@ class MxfsTest(unittest.TestCase):
                 (b"ls /disk", b"hello.txt"),
                 (b"cd /disk", None),
                 (b"pwd", b"\r\n/disk\r\n"),
-                (b"echo denied > ./hello.txt", b"cannot open"),
+                (b"echo hi > ./hello.txt", None),
                 (b"echo next >> hello.txt", None),
-                (b"cat ./hello.txt", b"\r\nhello-mxfs\r\nnext\r\n"),
+                (b"cat ./hello.txt", b"\r\nhi\r\nnext\r\n"),
+                (b"mkdir -p tree/sub", None),
+                (b"echo file > tree/sub/x", None),
+                (b"echo denied > tree/sub", b"cannot open"),
+                (b"rm tree/sub/x", None),
+                (b"rmdir tree/sub", None),
+                (b"echo check > tree/sub", None),
+                (b"cat tree/sub", b"\r\ncheck\r\n"),
+                (b"rm -r tree", None),
+                (b"echo gone > tree", None),
+                (b"cat tree", b"\r\ngone\r\n"),
                 (b"cd ..", None),
                 (b"pwd", b"\r\n/\r\n"),
             ):

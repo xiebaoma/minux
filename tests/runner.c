@@ -67,6 +67,10 @@ static void parse_bootargs(void)
 		test_user_network = true;
 	else if (strcmp(mode, "block-readback") == 0)
 		test_block_reboot = true;
+	else if (strcmp(mode, "mxfs-lifecycle") == 0)
+		mxfs_test = test_mxfs_lifecycle;
+	else if (strcmp(mode, "mxfs-shutdown") == 0)
+		mxfs_test = test_mxfs_shutdown;
 	else if (strcmp(mode, "mxfs-vfs-write") == 0)
 		mxfs_test = test_mxfs_vfs_write;
 	else if (strcmp(mode, "mxfs-vfs-readback") == 0)

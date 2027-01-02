@@ -119,7 +119,7 @@ struct dentry *dentry_get_locked(struct dentry *dentry)
 	return dentry;
 }
 
-void dentry_put_locked(struct dentry *dentry)
+void dentry_put_collect_locked(struct dentry *dentry, struct list_head *dead)
 {
 	while (dentry) {
 		struct dentry *parent;
@@ -134,7 +134,14 @@ void dentry_put_locked(struct dentry *dentry)
 			dentry->inode->open_refs--;
 			inode_maybe_evict_locked(dentry->inode);
 		}
-		dentry_free_unattached(dentry);
+		/* 可睡眠挂载无硬链接，每个 inode 由唯一的 dentry 保活。
+		 * 最后一个子项也可能同时交还一串已摘除的父目录。 */
+		if (dead) {
+			BUG_ON(dentry->inode->nlink || dentry->inode->open_refs);
+			list_add_tail(&dentry->sibling, dead);
+		} else {
+			dentry_free_unattached(dentry);
+		}
 		dentry = parent;
 	}
 }

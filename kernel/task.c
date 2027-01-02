@@ -169,11 +169,12 @@ void task_reap_dead(struct task_struct *task)
 
 void task_exit_current(int status)
 {
-	struct task_struct *current;
+	struct task_struct *current = task_current();
 
-	arch_local_irq_save();
-	current = task_current();
 	BUG_ON(current == &boot_task || current->state != TASK_RUNNING);
+	/* 最后一个文件或 cwd 可能触发磁盘回收，不能交给切换后的 idle。 */
+	task_release_files(current);
+	arch_local_irq_save();
 	current->exit_status = status;
 	current->state = TASK_DEAD;
 	schedule();

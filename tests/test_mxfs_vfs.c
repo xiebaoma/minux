@@ -55,3 +55,14 @@ void test_mxfs_vfs_readback(void)
 {
 	run_vfs("readback");
 }
+
+void test_mxfs_lifecycle(void)
+{
+	run_vfs("lifecycle");
+}
+
+void test_mxfs_shutdown(void)
+{
+	run_vfs("shutdown");
+	check(false, "userspace should have powered off with an unlinked file open");
+}
