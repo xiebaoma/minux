@@ -10,6 +10,7 @@
 #include <minux/syscall.h>
 #include <minux/task.h>
 #include <minux/uaccess.h>
+#include "file_io.h"
 
 _Static_assert(offsetof(struct minux_dirent64, d_name) == 19, "minux_dirent64 ABI layout");
 #ifdef __x86_64__
@@ -124,7 +125,7 @@ int vfs_path_at(int dirfd, const char *path, int flags, struct path *out)
 	err = resolve_task_base(dirfd, path, &start, &root);
 	if (err)
 		return err;
-	return path_walk(&start, &root, path, flags, out);
+	return vfs_walk_get(&start, &root, path, flags, out);
 }
 
 int user_path_at(int dirfd, uintptr_t u_path, int flags, struct path *out)
@@ -166,9 +167,13 @@ long sys_fcntl(int fd, unsigned int cmd, unsigned int arg)
 	case F_GETFL:
 		return file->access | file->flags;
 	case F_SETFL:
+		if (!file->stream)
+			mutex_lock(&file->pos_lock);
 		irq = arch_local_irq_save();
 		file->flags = (file->flags & ~FILE_STATUS_FLAGS) | (arg & FILE_STATUS_FLAGS);
 		arch_local_irq_restore(irq);
+		if (!file->stream)
+			mutex_unlock(&file->pos_lock);
 		return 0;
 	default:
 		return -EINVAL;
@@ -267,9 +272,11 @@ long sys_chdir(uintptr_t pathname)
 	if (err)
 		return err;
 	if (!path.dentry->inode->lookup)
-		return -ENOTDIR;
-	vfs_fs_set_pwd(&task_current()->fs, &path);
-	return 0;
+		err = -ENOTDIR;
+	else
+		vfs_fs_set_pwd(&task_current()->fs, &path);
+	vfs_path_put(&path);
+	return err;
 }
 
 long sys_fchdir(int fd)
@@ -405,7 +412,6 @@ static bool filldir64(struct dir_context *ctx, const char *name, size_t len,
 long sys_getdents64(int fd, uintptr_t dirent, size_t count)
 {
 	struct file *file = fd_get_file(fd);
-	unsigned long irq;
 	int err;
 
 	if (!file)
@@ -415,7 +421,7 @@ long sys_getdents64(int fd, uintptr_t dirent, size_t count)
 	if (count > LONG_MAX)
 		return -EINVAL;
 
-	irq = spin_lock_irqsave(&file->pos_lock);
+	mutex_lock(&file->pos_lock);
 	struct getdents_state st = {
 		.ctx = { .pos = file->pos, .actor = filldir64 },
 		.u_buf = dirent,
@@ -423,7 +429,7 @@ long sys_getdents64(int fd, uintptr_t dirent, size_t count)
 	};
 	err = vfs_iterate(file, &st.ctx);
 	file->pos = st.ctx.pos;
-	spin_unlock_irqrestore(&file->pos_lock, irq);
+	mutex_unlock(&file->pos_lock);
 
 	if (st.written)
 		return (long)st.written;
@@ -435,7 +441,7 @@ long sys_getdents64(int fd, uintptr_t dirent, size_t count)
 static ssize_t read_to_user(struct file *file, uintptr_t addr, void *buf, size_t count)
 {
 	//数据分块读入内核栈上的 512 字节临时缓冲区
-	ssize_t n = vfs_read_at(file, file->pos, buf, count);
+	ssize_t n = vfs_read_chunk(file, file->pos, buf, count);
 	size_t copied;
 
 	if (n <= 0)
@@ -453,7 +459,7 @@ static ssize_t write_from_user(struct file *file, uintptr_t addr, void *buf, siz
 
 	if (!copied)
 		return -EFAULT;
-	return vfs_file_write(file, &file->pos, buf, copied);
+	return vfs_write_chunk(file, &file->pos, buf, copied);
 }
 
 static long file_io(int fd, uintptr_t addr, size_t count, bool write)
@@ -478,7 +484,8 @@ static long file_io(int fd, uintptr_t addr, size_t count, bool write)
 		return file->stream->read(file, addr, count);
 	}
 	/* fork 后一次系统调用的所有分块共同推进同一个偏移。 */
-	irq = spin_lock_irqsave(&file->pos_lock);
+	mutex_lock(&file->pos_lock);
+	irq = vfs_io_begin(file);
 	while (done < count) {
 		size_t chunk = count - done;
 
@@ -494,14 +501,14 @@ static long file_io(int fd, uintptr_t addr, size_t count, bool write)
 		if ((size_t)n < chunk)
 			break;
 	}
-	spin_unlock_irqrestore(&file->pos_lock, irq);
+	vfs_io_end(file, irq);
+	mutex_unlock(&file->pos_lock);
 	return done ? (long)done : n;
 }
 
 long sys_lseek(int fd, ssize_t offset, unsigned int whence)
 {
 	struct file *file = fd_get_file(fd);
-	unsigned long irq;
 	ssize_t base;
 	long res;
 
@@ -510,7 +517,7 @@ long sys_lseek(int fd, ssize_t offset, unsigned int whence)
 	if (file->stream || !file->inode)
 		return -ESPIPE;
 
-	irq = spin_lock_irqsave(&file->pos_lock);
+	mutex_lock(&file->pos_lock);
 	switch (whence) {
 	case SEEK_SET:
 		base = 0;
@@ -542,7 +549,7 @@ long sys_lseek(int fd, ssize_t offset, unsigned int whence)
 	}
 	file->pos = (size_t)res;
 out:
-	spin_unlock_irqrestore(&file->pos_lock, irq);
+	mutex_unlock(&file->pos_lock);
 	return res;
 }
 
@@ -589,6 +596,8 @@ long sys_newfstatat(int dirfd, uintptr_t pathname, uintptr_t statbuf, int flags)
 			return err;
 	}
 	vfs_stat_path(&resolved, &st);
+	if (path[0])
+		vfs_path_put(&resolved);
 	return copy_to_user_exact(statbuf, &st, sizeof(st));
 }
 

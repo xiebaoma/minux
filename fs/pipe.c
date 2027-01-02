@@ -208,6 +208,8 @@ long sys_pipe2(uintptr_t pipefd, int flags)
 				.access = O_RDONLY, .flags = flags };
 	*writer = (struct file){ .stream = &pipe_ops, .private_data = p, .refs = 1,
 				.access = O_WRONLY, .flags = flags };
+	mutex_init(&reader->pos_lock);
+	mutex_init(&writer->pos_lock);
 	err = copy_to_user_exact(pipefd, fds, sizeof(fds));
 	if (err)
 		goto fail;

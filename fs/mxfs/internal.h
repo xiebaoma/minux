@@ -24,6 +24,7 @@ struct mxfs {
 	struct block_device *dev;
 	struct mxfs_layout layout;
 	struct mutex lock;
+	struct mxfs_inode *nodes;	/* 仅用于挂载销毁，不参与查找。 */
 	struct mxfs_bitmap maps[MXFS_NR_BITMAPS];
 	u8 *scratch;
 	bool failed;
@@ -90,16 +91,42 @@ struct mxfs_slot {
 };
 
 struct mxfs_tree {
-	struct mxfs_inode inode;
+	struct mxfs_disk_inode inode;
 	struct mxfs_extent_node *leaves[MXFS_EXTENT_ROOT_MAX];
 };
+
+struct mxfs_request {
+	struct mxfs *fs;
+	struct mxfs_slot slot;
+	struct mxfs_tree tree;
+};
+
+int mxfs_inode_create_locked(struct mxfs *fs, u32 mode, u64 *ino,
+			     struct mxfs_disk_inode *out, struct mxfs_slot *slot);
+int mxfs_clear_inode_locked(struct mxfs *fs, u64 ino, struct mxfs_slot *slot);
+ssize_t mxfs_file_io_locked(struct mxfs *fs, u64 ino, u64 offset, void *dst, const void *src,
+			    size_t count);
+int mxfs_write_chunk_locked(struct mxfs_request *req, u64 block, u64 offset,
+			    const u8 *src, size_t n, bool commit);
+struct dir_context;
+struct mxfs_entry {
+	u64 ino;
+	struct mxfs_disk_inode inode;
+	u64 dir_size;
+	bool created;
+};
+
+int mxfs_dir_open_locked(struct mxfs *fs, u64 dir, const char *name, size_t len,
+			 bool create, struct mxfs_entry *out);
+int mxfs_dir_iterate_locked(struct mxfs *fs, u64 dir, u64 parent, struct dir_context *ctx);
+int mxfs_dir_root(struct mxfs *fs, struct mxfs_disk_inode *root);
 
 int mxfs_flush_locked(struct mxfs *fs);
 int mxfs_write_locked(struct mxfs *fs, u64 block, const void *buf, bool sync);
 int mxfs_load_inode_locked(struct mxfs *fs, u64 ino, struct mxfs_slot *slot,
-			   struct mxfs_inode *inode);
+			   struct mxfs_disk_inode *inode);
 int mxfs_store_inode_locked(struct mxfs *fs, const struct mxfs_slot *slot,
-			    const struct mxfs_inode *inode);
+			    const struct mxfs_disk_inode *inode);
 
 int mxfs_tree_load_locked(struct mxfs *fs, struct mxfs_tree *tree);
 void mxfs_tree_release(struct mxfs_tree *tree);

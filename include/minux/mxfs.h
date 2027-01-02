@@ -5,6 +5,7 @@
 
 struct block_device;
 struct mxfs;
+struct path;
 
 struct mxfs_space {
 	u64 free_blocks;
@@ -23,6 +24,8 @@ int mxfs_flush(struct block_device *dev);
 /* 仅在校验成功后发布布局。探测额外检查盘上根 inode，不写盘、不挂载。 */
 int mxfs_read_super(struct block_device *dev, struct mxfs_layout *layout);
 int mxfs_probe(struct block_device *dev);
+/* 只在启动或私有测试树上挂载，成功后由挂载接管实例。 */
+int mxfs_mount(struct block_device *dev, const struct path *mountpoint);
 
 /* 调用者独占可写设备。销毁前须等待所有使用者退出，destroy(NULL) 安全。 */
 int mxfs_init(struct block_device *dev, struct mxfs **out);
@@ -49,10 +52,10 @@ int mxfs_extent_node_validate(const struct mxfs_extent_node *node,
 			      const struct mxfs_layout *layout);
 
 /* 256 B 磁盘 inode 的默认初始化、显式小端编解码及元数据合法性校验。 */
-int mxfs_inode_init(struct mxfs_inode *inode, u32 mode);
-void mxfs_inode_encode(u8 *dst, const struct mxfs_inode *inode);
-void mxfs_inode_decode(const u8 *src, struct mxfs_inode *inode);
-int mxfs_inode_validate(const struct mxfs_inode *inode, const struct mxfs_layout *layout);
+int mxfs_inode_init(struct mxfs_disk_inode *inode, u32 mode);
+void mxfs_inode_encode(u8 *dst, const struct mxfs_disk_inode *inode);
+void mxfs_inode_decode(const u8 *src, struct mxfs_disk_inode *inode);
+int mxfs_inode_validate(const struct mxfs_disk_inode *inode, const struct mxfs_layout *layout);
 
 /*
  * 持久化 inode 对象管理（可睡眠，由实例级单把 Mutex 统一串行化位图与整块 RMW）：
@@ -63,9 +66,9 @@ int mxfs_inode_validate(const struct mxfs_inode *inode, const struct mxfs_layout
  *   extent_root 映射前必须先通过 mxfs_alloc_block() 完成对应数据块/索引块分配。
  * - delete：禁止释放根 inode 或仍有数据块/索引映射的 inode（-EBUSY），清零落盘后归还位图。
  */
-int mxfs_inode_create(struct mxfs *fs, u32 mode, u64 *ino, struct mxfs_inode *out);
-int mxfs_inode_read(struct mxfs *fs, u64 ino, struct mxfs_inode *out);
-int mxfs_inode_write(struct mxfs *fs, u64 ino, const struct mxfs_inode *inode);
+int mxfs_inode_create(struct mxfs *fs, u32 mode, u64 *ino, struct mxfs_disk_inode *out);
+int mxfs_inode_read(struct mxfs *fs, u64 ino, struct mxfs_disk_inode *out);
+int mxfs_inode_write(struct mxfs *fs, u64 ino, const struct mxfs_disk_inode *inode);
 int mxfs_inode_delete(struct mxfs *fs, u64 ino);
 
 /*

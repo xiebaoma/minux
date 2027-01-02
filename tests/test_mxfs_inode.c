@@ -127,7 +127,7 @@ static void set_bitmap_range(u8 *block, unsigned int count, unsigned int used)
 
 static void format_idisk(void)
 {
-	struct mxfs_inode root;
+	struct mxfs_disk_inode root;
 
 	memset(&idisk, 0, sizeof(idisk));
 	idisk.dev.sectors = TEST_BLOCKS * SECTORS;
@@ -173,7 +173,7 @@ static bool slot_is_zero(const u8 *slot)
 static void test_format_and_codecs(void)
 {
 	struct mxfs_layout layout, bad_layout;
-	struct mxfs_inode src, dst;
+	struct mxfs_disk_inode src, dst;
 	u8 raw[MXFS_INODE_SIZE];
 	unsigned int off = 999;
 	u64 blk = 999;
@@ -327,7 +327,7 @@ static void test_format_and_codecs(void)
 
 static void test_lifecycle_and_rmw(void)
 {
-	struct mxfs_inode info, updated;
+	struct mxfs_disk_inode info, updated;
 	struct mxfs *fs;
 	u8 (*snap3)[MXFS_BLOCK_SIZE] = kmalloc(MXFS_BLOCK_SIZE);
 	u8 (*snap4)[MXFS_BLOCK_SIZE] = kmalloc(MXFS_BLOCK_SIZE);
@@ -351,7 +351,7 @@ static void test_lifecycle_and_rmw(void)
 	bool created_all = true;
 	for (u64 expected = 2; expected <= TEST_INODES; expected++) {
 		u32 mode = (expected % 4 == 0) ? (S_IFDIR | 0750) : (S_IFREG | 0644);
-		struct mxfs_inode created;
+		struct mxfs_disk_inode created;
 
 		if (mxfs_inode_create(fs, mode, &ino, &created) || ino != expected ||
 		    created.mode != mode || created.nlink != (S_ISDIR(mode) ? 2U : 1U) ||
@@ -416,9 +416,9 @@ out_free:
 	kfree(snap3);
 }
 
-static void expect_corrupt(struct mxfs *fs, const struct mxfs_inode *corrupt, const char *what)
+static void expect_corrupt(struct mxfs *fs, const struct mxfs_disk_inode *corrupt, const char *what)
 {
-	struct mxfs_inode out, sentinel;
+	struct mxfs_disk_inode out, sentinel;
 
 	memset(&sentinel, 0x7e, sizeof(sentinel));
 	out = sentinel;
@@ -429,7 +429,7 @@ static void expect_corrupt(struct mxfs *fs, const struct mxfs_inode *corrupt, co
 
 static void test_validation_and_errors(void)
 {
-	struct mxfs_inode good, bad;
+	struct mxfs_disk_inode good, bad;
 	struct mxfs *fs;
 	u64 ino = 77;
 
@@ -476,7 +476,7 @@ static void test_validation_and_errors(void)
 	bad.mode = S_IFDIR | 0755;
 	check(mxfs_inode_write(fs, 2, &bad) == -EINVAL, "forbid changing existing inode file type");
 
-	struct mxfs_inode root_bad;
+	struct mxfs_disk_inode root_bad;
 	check(!mxfs_inode_read(fs, MXFS_ROOT_INO, &root_bad), "read root inode");
 	root_bad.nlink = 1;
 	check(mxfs_inode_write(fs, MXFS_ROOT_INO, &root_bad) == -EINVAL,
@@ -598,7 +598,7 @@ static void test_validation_and_errors(void)
 
 static void assert_frozen(struct mxfs *fs)
 {
-	struct mxfs_inode tmp;
+	struct mxfs_disk_inode tmp;
 	struct mxfs_space sp;
 	unsigned int writes = idisk.writes;
 	u64 ino = 99;
@@ -615,7 +615,7 @@ static void assert_frozen(struct mxfs *fs)
 
 static void test_fault_injection(void)
 {
-	struct mxfs_inode info;
+	struct mxfs_disk_inode info;
 	struct mxfs *fs;
 	u64 ino = 99;
 
@@ -696,7 +696,7 @@ static void same_block_worker(void *arg)
 	for (unsigned int round = 1; round <= 20; round++) {
 		for (unsigned int slot = 0; slot < 4; slot++) {
 			u64 ino = 2 + wid * 4 + slot;
-			struct mxfs_inode cur;
+			struct mxfs_disk_inode cur;
 
 			if (mxfs_inode_read(ctx->fs, ino, &cur))
 				goto fail;
@@ -728,7 +728,7 @@ static void churn_worker(void *arg)
 
 	for (unsigned int i = 0; i < 20; i++) {
 		u32 mode = (i & 1) ? (S_IFDIR | 0755) : (S_IFREG | 0640);
-		struct mxfs_inode node, verify;
+		struct mxfs_disk_inode node, verify;
 		struct mxfs_space sp;
 		u64 ino = 0;
 
@@ -808,7 +808,7 @@ static void same_block_prep(void *arg)
 	bool prep_ok = true;
 
 	for (u64 expected = 2; expected <= 13; expected++) {
-		struct mxfs_inode init;
+		struct mxfs_disk_inode init;
 		u64 ino = 0;
 
 		if (mxfs_inode_create(ctx->fs, S_IFREG | 0644, &ino, &init) || ino != expected) {
@@ -828,13 +828,13 @@ static void same_block_verify(void *arg)
 {
 	struct same_block_ctx *ctx = arg;
 	bool intact = !ctx->failed;
-	struct mxfs_inode root_after;
+	struct mxfs_disk_inode root_after;
 
 	if (mxfs_inode_read(ctx->fs, MXFS_ROOT_INO, &root_after) ||
 	    root_after.mode != (S_IFDIR | 0755) || root_after.nlink != 2)
 		intact = false;
 	for (u64 ino = 2; ino <= 13; ino++) {
-		struct mxfs_inode cur;
+		struct mxfs_disk_inode cur;
 
 		if (mxfs_inode_read(ctx->fs, ino, &cur) ||
 		    cur.uid != (ino - 2) / 4 + 1 || cur.generation != 20 ||
@@ -896,7 +896,7 @@ void test_mxfs_inode(void)
 static void inode_persistence(void *arg)
 {
 	bool readback = *(bool *)arg;
-	struct mxfs_inode node;
+	struct mxfs_disk_inode node;
 	struct mxfs *fs;
 
 	if (!boot_disk || boot_disk->sectors != 80 * SECTORS || mxfs_init(boot_disk, &fs)) {

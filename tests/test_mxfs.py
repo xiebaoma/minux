@@ -1,4 +1,4 @@
-"""Check MXFS v1, read-only boot and file persistence on private images."""
+"""Check MXFS v1, non-destructive boot and file persistence on private images."""
 
 import fcntl
 import hashlib
@@ -99,11 +99,15 @@ class MxfsTest(unittest.TestCase):
         filename = (driver or str(self.disk)).replace(",", ",,")
         return [arg.replace("@KERNEL@", kernel).replace("@IMAGE@", filename) for arg in QEMU]
 
-    def boot(self, expected, *, driver=None):
+    def boot(self, expected, *, driver=None, mounted=False):
         def check(console):
             prompt = console.wait_for(PROMPT).end()
             lines = console.output.decode(errors="replace").splitlines()
             self.assertEqual([line for line in lines if line.startswith("mxfs: ")], expected)
+            if mounted:
+                self.assertIn("vfs: mounted MXFS on /disk (read-write)", lines)
+            else:
+                self.assertIn("/disk is volatile ramfs", console.output.decode(errors="replace"))
             _, prompt = console.command(b"echo alive > /tmp/mxfs", prompt)
             output, _ = console.command(b"cat /tmp/mxfs", prompt)
             self.assertIn(b"\r\nalive\r\n", output)
@@ -296,6 +300,122 @@ class MxfsTest(unittest.TestCase):
         self.assertEqual(image[2 * BLOCK:3 * BLOCK], bitmap(BLOCK, 288, 4))
         self.assertEqual(image[3 * BLOCK:3 * BLOCK + INODE_SIZE], pack_root_inode())
 
+    def test_namespace(self):
+        self.blank(512 * BLOCK)
+        self.mkfs()
+        before = None
+        for phase, count in (("write", 84), ("readback", 85)):
+            cmd = self.boot_command(TEST_KERNEL) + ["-append", f"minux.test=mxfs-vfs-{phase}"]
+            run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            log = run.stdout.decode(errors="replace")
+            self.assertEqual(run.returncode, 0, log)
+            self.assertNotIn("[  FAILED  ]", log, log)
+            self.assertIn("[       OK ] mxfs persistence", log)
+            files = self.check_namespace(self.disk.read_bytes(), count)
+            if before:
+                self.assertEqual(files[:-1], before)
+            before = files
+
+    def check_namespace(self, image, count):
+        # Parse every record independently, including padding, both bitmaps and adjacent inodes.
+        used = set(range(11))
+        self.assertEqual(image[2 * BLOCK:3 * BLOCK], bitmap(BLOCK, 128, count + 1))
+
+        def content(ino, mode):
+            start = 3 * BLOCK + (ino - 1) * INODE_SIZE
+            node = unpack_inode(image[start:start + INODE_SIZE])
+            self.assertEqual((node["mode"], node["nlink"]), (mode, 2 if ino == 1 else 1))
+            magic, n, depth, flags, reserved = node["extent_hdr"]
+            self.assertEqual((magic, depth, flags, reserved), (EXTENT_MAGIC, 0, 0, 0))
+            data = bytearray()
+            for logical, length, physical in node["extents"][:n]:
+                self.assertEqual(logical * BLOCK, len(data))
+                self.assertGreater(length, 0)
+                for block in range(physical, physical + length):
+                    self.assertLess(block, 512)
+                    self.assertNotIn(block, used)
+                    used.add(block)
+                    data += image[block * BLOCK:(block + 1) * BLOCK]
+            self.assertEqual(len(data), node["blocks"] * BLOCK)
+            size = node["size"]
+            self.assertEqual(node["blocks"], (size + BLOCK - 1) // BLOCK)
+            self.assertEqual(data[size:], bytes(len(data) - size))
+            return bytes(data[:size])
+
+        root = content(1, ROOT_MODE)
+        self.assertEqual(len(root), 3 * BLOCK)
+        entries = []
+        for base in range(0, len(root), BLOCK):
+            pos = base
+            while pos < base + BLOCK:
+                ino, rec, length, kind = struct.unpack_from("<QHBB", root, pos)
+                self.assertGreaterEqual(rec, 16)
+                self.assertEqual(rec % 8, 0)
+                self.assertLessEqual(pos + rec, base + BLOCK)
+                if ino:
+                    self.assertEqual((rec, length, kind), (112, 100, 8))
+                    entries.append((ino, root[pos + 12:pos + 12 + length]))
+                else:
+                    self.assertEqual((pos + rec, length, kind), (base + BLOCK, 0, 0))
+                self.assertFalse(any(root[pos + 12 + length:pos + rec]))
+                pos += rec
+        self.assertEqual(entries, [(i + 2, f"{i:02}".encode() + b"x" * 98) for i in range(count)])
+        files = [content(ino, S_IFREG | 0o644) for ino, _ in entries]
+        self.assertEqual(files[0], b"heLLo")
+        for data in files[1:3]:
+            self.assertIn(data, (b"P" * 1536 + b"C" * 1536, b"C" * 1536 + b"P" * 1536))
+        self.assertEqual(files[3:84], [b""] * 81)
+        if count == 85:
+            self.assertEqual(files[84], b"new")
+        self.assertEqual(used, set(range(17 + (count == 85))))
+        self.assertEqual(image[BLOCK:2 * BLOCK], bitmap(BLOCK, 512, len(used)))
+        return files
+
+    def test_no_disk(self):
+        def check(console):
+            prompt = console.wait_for(PROMPT).end()
+            self.assertIn(b"no disk; /disk is volatile ramfs", console.output)
+            _, prompt = console.command(b"echo temporary > /disk/a", prompt)
+            output, _ = console.command(b"cat /disk/a", prompt)
+            self.assertIn(b"\r\ntemporary\r\n", output)
+
+        command = self.boot_command(KERNEL)
+        start = command.index("-drive")
+        self.assertEqual(command[start + 2:start + 4], ["-device", "virtio-blk-device,drive=vd0"])
+        run_qemu(command[:start] + command[start + 4:], False, check, shutdown=b"poweroff\n")
+
+    def test_shell_mount(self):
+        self.blank(256 * BLOCK)
+        self.mkfs()
+
+        def check(console):
+            prompt = console.wait_for(PROMPT).end()
+            self.assertIn(b"vfs: mounted MXFS on /disk (read-write)", console.output)
+            for command, expected in (
+                (b"echo hello-mxfs > /disk/hello.txt", None),
+                (b"cat /disk/hello.txt", b"\r\nhello-mxfs\r\n"),
+                (b"ls /disk", b"hello.txt"),
+                (b"cd /disk", None),
+                (b"pwd", b"\r\n/disk\r\n"),
+                (b"echo denied > ./hello.txt", b"cannot open"),
+                (b"echo next >> hello.txt", None),
+                (b"cat ./hello.txt", b"\r\nhello-mxfs\r\nnext\r\n"),
+                (b"cd ..", None),
+                (b"pwd", b"\r\n/\r\n"),
+            ):
+                output, prompt = console.command(command, prompt)
+                if expected:
+                    self.assertIn(expected, output)
+
+        run_qemu(self.boot_command(KERNEL), False, check, shutdown=b"poweroff\n")
+        # A corrupt record must prevent writable mounting even with a valid superblock.
+        raw = bytearray(self.disk.read_bytes())
+        root = unpack_inode(raw[3 * BLOCK:3 * BLOCK + INODE_SIZE])
+        directory = root["extents"][0][2] * BLOCK
+        struct.pack_into("<H", raw, directory + 8, 0)
+        self.disk.write_bytes(raw)
+        self.boot(layout_log(256, 64, 2, 3, 7))
+
     def test_format(self):
         # Minimum disk, 64 MiB, exact and partial bitmap blocks, second inode bitmap.
         for blocks, inodes, ib, table, data in (
@@ -317,7 +437,7 @@ class MxfsTest(unittest.TestCase):
                     self.assertEqual(image.read((table - ib) * BLOCK), bitmap((table - ib) * BLOCK, inodes, 1))
                     expected_table = pack_root_inode() + bytes((data - table) * BLOCK - INODE_SIZE)
                     self.assertEqual(image.read((data - table) * BLOCK), expected_table)
-                self.boot(layout_log(blocks, inodes, ib, table, data))
+                self.boot(layout_log(blocks, inodes, ib, table, data), mounted=True)
 
     def test_overwrite_protection(self):
         self.mkfs("--force", error=str(self.disk))
@@ -350,13 +470,13 @@ class MxfsTest(unittest.TestCase):
         subprocess.run([sys.executable, "tools/mkblankdisk.py", "--size-mib", "64", self.disk], check=True)
         self.mkfs()
         expected = layout_log(16384, 4096, 2, 3, 259)
-        self.boot(expected)
+        self.boot(expected, mounted=True)
         before = digest(self.disk)
         # Preserve GNU Make's jobserver pipes when running under make -j.
         subprocess.run([os.environ.get("MAKE", "make"), "-s", "-W", "init/main.c",
                         f"DISK={self.disk}", "all"], check=True, close_fds=False)
         self.assertEqual(digest(self.disk), before)
-        self.boot(expected)
+        self.boot(expected, mounted=True)
 
     def test_probe(self):
         self.blank(16 * BLOCK)

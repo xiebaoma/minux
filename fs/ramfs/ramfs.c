@@ -302,7 +302,8 @@ static ssize_t ramfs_write(struct inode *inode, size_t offset, const void *buf, 
 	return count;
 }
 
-static int ramfs_create(struct inode *parent, const char *name, size_t len, struct inode **out);
+static int ramfs_create(struct inode *parent, const char *name, size_t len,
+			struct inode **out, bool *created);
 static int ramfs_mkdir(struct inode *parent, const char *name, size_t len,
 		       unsigned int mode, struct inode **out);
 static int ramfs_unlink(struct inode *parent, const char *name, size_t len, struct inode *target);
@@ -359,10 +360,12 @@ static int add_child(struct ramfs_node *dir, const char *name, size_t len,
 	return 0;
 }
 
-static int ramfs_create(struct inode *parent, const char *name, size_t len, struct inode **out)
+static int ramfs_create(struct inode *parent, const char *name, size_t len,
+			struct inode **out, bool *created)
 {
 	struct ramfs_node *dir = container_of(parent, struct ramfs_node, inode);
 
+	*created = true;
 	return add_child(dir, name, len, S_IFREG | 0644, out);
 }
 

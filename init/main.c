@@ -60,11 +60,29 @@ void kernel_init_rootfs(void)
 	int err;
 
 	boot_disk = platform_probe_boot_disk();
-	if (boot_disk)
-		mxfs_probe(boot_disk);
 	err = rootfs_init();
 	if (err)
 		panic("cannot initialize root filesystem: %d", err);
+	if (!boot_disk) {
+#if defined(__riscv) && !defined(CONFIG_SELFTEST)
+		pr_info("vfs: no disk; /disk is volatile ramfs\n");
+#endif
+		return;
+	}
+	err = mxfs_probe(boot_disk);
+#ifndef CONFIG_SELFTEST
+	/* 自测的第二个 ramfs 和按编号操作的旧用例需独占各自的挂载点与设备。 */
+	struct path mountpoint;
+
+	if (!err)
+		err = path_walk(&vfs_root, &vfs_root, "/disk", 0, &mountpoint);
+	if (!err)
+		err = mxfs_mount(boot_disk, &mountpoint);
+	if (err)
+		pr_warn("vfs: MXFS not mounted (%d); /disk is volatile ramfs\n", err);
+	else
+		pr_info("vfs: mounted MXFS on /disk (read-write)\n");
+#endif
 }
 
 void kernel_init_irqs(void)

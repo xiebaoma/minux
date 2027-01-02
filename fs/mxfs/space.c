@@ -29,6 +29,7 @@ void mxfs_destroy(struct mxfs *fs)
 	destroy_bitmap(&fs->maps[MXFS_RES_BLOCK]);
 	destroy_bitmap(&fs->maps[MXFS_RES_INODE]);
 	kfree(fs->scratch);
+	__atomic_store_n(&fs->dev->claimed, 0, __ATOMIC_RELEASE);
 	kfree(fs);
 }
 
@@ -80,13 +81,17 @@ int mxfs_init(struct block_device *dev, struct mxfs **out)
 		return -EROFS;
 	if (!dev->flush)
 		return -ENOTSUP;
-	err = mxfs_read_super(dev, &layout);
-	if (err)
-		return err;
 	fs = kzalloc(sizeof(*fs));
 	if (!fs)
 		return -ENOMEM;
+	if (__atomic_exchange_n(&dev->claimed, 1, __ATOMIC_ACQUIRE)) {
+		kfree(fs);
+		return -EBUSY;
+	}
 	fs->dev = dev;
+	err = mxfs_read_super(dev, &layout);
+	if (err)
+		goto fail;
 	fs->layout = layout;
 	mutex_init(&fs->lock);
 	fs->scratch = kmalloc(MXFS_BLOCK_SIZE);

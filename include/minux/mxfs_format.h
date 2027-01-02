@@ -41,6 +41,18 @@ typedef int64_t s64;
 #define MXFS_EXTENT_NODE_MAX    ((MXFS_BLOCK_SIZE - MXFS_EXTENT_HEADER_SIZE) / MXFS_EXTENT_ENTRY_SIZE)
 #define MXFS_EXTENT_MAX_DEPTH   1U
 
+/* 目录块由一系列不跨块的小端变长记录组成，ino 为零表示空闲。 */
+#define MXFS_NAME_MAX 255U
+#define MXFS_DIR_ALIGN 8U
+#define MXFS_DIR_MIN 16U
+enum {
+	MXFS_DE_INO = 0,
+	MXFS_DE_REC_LEN = 8,
+	MXFS_DE_NAME_LEN = 10,
+	MXFS_DE_TYPE = 11,
+	MXFS_DE_NAME = 12,
+};
+
 /* Block 0 内的字节偏移。前四项为小端 u32，其后为小端 u64。 */
 enum {
 	MXFS_SB_MAGIC              = 0,
@@ -155,7 +167,7 @@ struct mxfs_extent_node {
 	};
 };
 
-struct mxfs_inode {
+struct mxfs_disk_inode {
 	u32 mode;
 	u32 nlink;
 	u32 uid;
@@ -188,24 +200,24 @@ _Static_assert(sizeof(struct mxfs_extent_root) == MXFS_EXTENT_ROOT_BYTES,
 	       "extent root must be 128 bytes");
 _Static_assert(sizeof(struct mxfs_extent_node) == MXFS_BLOCK_SIZE,
 	       "extent node must fill one 4 KiB block");
-_Static_assert(sizeof(struct mxfs_inode) == MXFS_INODE_SIZE, "inode must be 256 bytes");
+_Static_assert(sizeof(struct mxfs_disk_inode) == MXFS_INODE_SIZE, "inode must be 256 bytes");
 _Static_assert(MXFS_INO_EXTENT_ROOT + MXFS_EXTENT_ROOT_BYTES == MXFS_INODE_SIZE,
 	       "inode layout must end at 256 bytes");
-_Static_assert(__builtin_offsetof(struct mxfs_inode, mode) == MXFS_INO_MODE &&
-	       __builtin_offsetof(struct mxfs_inode, nlink) == MXFS_INO_NLINK &&
-	       __builtin_offsetof(struct mxfs_inode, uid) == MXFS_INO_UID &&
-	       __builtin_offsetof(struct mxfs_inode, gid) == MXFS_INO_GID &&
-	       __builtin_offsetof(struct mxfs_inode, size) == MXFS_INO_SIZE &&
-	       __builtin_offsetof(struct mxfs_inode, blocks) == MXFS_INO_BLOCKS &&
-	       __builtin_offsetof(struct mxfs_inode, atime) == MXFS_INO_ATIME &&
-	       __builtin_offsetof(struct mxfs_inode, mtime) == MXFS_INO_MTIME &&
-	       __builtin_offsetof(struct mxfs_inode, ctime) == MXFS_INO_CTIME &&
-	       __builtin_offsetof(struct mxfs_inode, btime) == MXFS_INO_BTIME &&
-	       __builtin_offsetof(struct mxfs_inode, flags) == MXFS_INO_FLAGS &&
-	       __builtin_offsetof(struct mxfs_inode, generation) == MXFS_INO_GENERATION &&
-	       __builtin_offsetof(struct mxfs_inode, reserved) == MXFS_INO_RESERVED &&
-	       __builtin_offsetof(struct mxfs_inode, extent_root) == MXFS_INO_EXTENT_ROOT,
-	       "logical mxfs_inode offsets must match on-disk byte offsets");
+_Static_assert(__builtin_offsetof(struct mxfs_disk_inode, mode) == MXFS_INO_MODE &&
+	       __builtin_offsetof(struct mxfs_disk_inode, nlink) == MXFS_INO_NLINK &&
+	       __builtin_offsetof(struct mxfs_disk_inode, uid) == MXFS_INO_UID &&
+	       __builtin_offsetof(struct mxfs_disk_inode, gid) == MXFS_INO_GID &&
+	       __builtin_offsetof(struct mxfs_disk_inode, size) == MXFS_INO_SIZE &&
+	       __builtin_offsetof(struct mxfs_disk_inode, blocks) == MXFS_INO_BLOCKS &&
+	       __builtin_offsetof(struct mxfs_disk_inode, atime) == MXFS_INO_ATIME &&
+	       __builtin_offsetof(struct mxfs_disk_inode, mtime) == MXFS_INO_MTIME &&
+	       __builtin_offsetof(struct mxfs_disk_inode, ctime) == MXFS_INO_CTIME &&
+	       __builtin_offsetof(struct mxfs_disk_inode, btime) == MXFS_INO_BTIME &&
+	       __builtin_offsetof(struct mxfs_disk_inode, flags) == MXFS_INO_FLAGS &&
+	       __builtin_offsetof(struct mxfs_disk_inode, generation) == MXFS_INO_GENERATION &&
+	       __builtin_offsetof(struct mxfs_disk_inode, reserved) == MXFS_INO_RESERVED &&
+	       __builtin_offsetof(struct mxfs_disk_inode, extent_root) == MXFS_INO_EXTENT_ROOT,
+	       "logical mxfs_disk_inode offsets must match on-disk byte offsets");
 
 /* 仅供内存使用。所有起始位置都是从盘首算起的绝对块号。 */
 struct mxfs_layout {

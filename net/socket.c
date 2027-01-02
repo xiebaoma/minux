@@ -227,6 +227,7 @@ long sys_socket(int domain, int type, int protocol)
 	sock->ino = __atomic_add_fetch(&next_socket_ino, 1, __ATOMIC_RELAXED);
 	*file = (struct file){ .stream = &dgram_file_ops, .private_data = sock, .refs = 1,
 			      .access = O_RDWR, .flags = type & SOCK_NONBLOCK };
+	mutex_init(&file->pos_lock);
 	fd = fd_install(file);
 	if (fd < 0)
 		file_put(file);

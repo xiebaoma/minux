@@ -36,7 +36,7 @@ static bool valid_timestamp(const struct mxfs_timestamp *ts)
 	return ts->nsec < MXFS_NSEC_MAX && !ts->reserved;
 }
 
-int mxfs_inode_init(struct mxfs_inode *inode, u32 mode)
+int mxfs_inode_init(struct mxfs_disk_inode *inode, u32 mode)
 {
 	if (!inode || !valid_mode(mode))
 		return -EINVAL;
@@ -47,7 +47,7 @@ int mxfs_inode_init(struct mxfs_inode *inode, u32 mode)
 	return 0;
 }
 
-void mxfs_inode_encode(u8 *dst, const struct mxfs_inode *inode)
+void mxfs_inode_encode(u8 *dst, const struct mxfs_disk_inode *inode)
 {
 	memset(dst, 0, MXFS_INODE_SIZE);
 	mxfs_put_le32(dst + MXFS_INO_MODE, inode->mode);
@@ -66,7 +66,7 @@ void mxfs_inode_encode(u8 *dst, const struct mxfs_inode *inode)
 	mxfs_extent_root_encode(dst + MXFS_INO_EXTENT_ROOT, &inode->extent_root);
 }
 
-void mxfs_inode_decode(const u8 *src, struct mxfs_inode *inode)
+void mxfs_inode_decode(const u8 *src, struct mxfs_disk_inode *inode)
 {
 	memset(inode, 0, sizeof(*inode));
 	inode->mode = mxfs_get_le32(src + MXFS_INO_MODE);
@@ -85,7 +85,7 @@ void mxfs_inode_decode(const u8 *src, struct mxfs_inode *inode)
 	mxfs_extent_root_decode(src + MXFS_INO_EXTENT_ROOT, &inode->extent_root);
 }
 
-int mxfs_inode_validate(const struct mxfs_inode *inode, const struct mxfs_layout *layout)
+int mxfs_inode_validate(const struct mxfs_disk_inode *inode, const struct mxfs_layout *layout)
 {
 	u64 data_blocks;
 	int err;
@@ -120,7 +120,7 @@ int mxfs_inode_validate(const struct mxfs_inode *inode, const struct mxfs_layout
 int mxfs_validate_root_inode(struct block_device *dev, const struct mxfs_layout *layout,
 			     u8 *block_buf, bool log_err)
 {
-	struct mxfs_inode root;
+	struct mxfs_disk_inode root;
 	int err = mxfs_read_block(dev, layout->inode_table_start, block_buf);
 
 	if (err) {
@@ -144,11 +144,41 @@ int mxfs_validate_root_inode(struct block_device *dev, const struct mxfs_layout 
 	return 0;
 }
 
-int mxfs_inode_create(struct mxfs *fs, u32 mode, u64 *ino, struct mxfs_inode *out)
+int mxfs_inode_create_locked(struct mxfs *fs, u32 mode, u64 *ino,
+			     struct mxfs_disk_inode *out, struct mxfs_slot *slot)
 {
-	struct mxfs_inode init;
-	unsigned int offset;
-	u64 allocated = 0, block_no;
+	struct mxfs_disk_inode init;
+	u64 allocated;
+	int err = mxfs_inode_init(&init, mode);
+
+	if (err)
+		return err;
+	err = mxfs_alloc_inode_locked(fs, &allocated);
+	if (err)
+		return err;
+	if (!mxfs_inode_loc(&fs->layout, allocated, &slot->block, &slot->offset)) {
+		fs->failed = true;
+		return -EIO;
+	}
+	err = mxfs_read_block(fs->dev, slot->block, slot->buf);
+	if (err) {
+		/* 尚未写表块，只有 inode 位图需要回滚。 */
+		int rollback = mxfs_free_inode_locked(fs, allocated);
+
+		return rollback ? rollback : err;
+	}
+	err = mxfs_store_inode_locked(fs, slot, &init);
+	if (!err) {
+		*ino = allocated;
+		if (out)
+			*out = init;
+	}
+	return err;
+}
+
+int mxfs_inode_create(struct mxfs *fs, u32 mode, u64 *ino, struct mxfs_disk_inode *out)
+{
+	struct mxfs_slot slot;
 	int err;
 
 	if (!ino)
@@ -156,42 +186,18 @@ int mxfs_inode_create(struct mxfs *fs, u32 mode, u64 *ino, struct mxfs_inode *ou
 	*ino = 0;
 	if (!fs)
 		return -EINVAL;
-	err = mxfs_inode_init(&init, mode);
-	if (err)
-		return err;
-
 	mutex_lock(&fs->lock);
-	err = mxfs_alloc_inode_locked(fs, &allocated);
-	if (err)
-		goto out;
-	if (!mxfs_inode_loc(&fs->layout, allocated, &block_no, &offset)) {
-		fs->failed = true;
-		err = -EIO;
-		goto out;
-	}
-	err = mxfs_read_block(fs->dev, block_no, fs->scratch);
-	if (err) {
-		/* 尚未向该 inode 块写入任何字节，磁盘状态确定，可以回滚刚分配的位图位。 */
-		(void)mxfs_free_inode_locked(fs, allocated);
-		goto out;
-	}
-	mxfs_inode_encode(fs->scratch + offset, &init);
-	err = mxfs_write_locked(fs, block_no, fs->scratch, true);
-	if (!err) {
-		*ino = allocated;
-		if (out)
-			*out = init;
-	}
-out:
+	slot.buf = fs->scratch;
+	err = mxfs_inode_create_locked(fs, mode, ino, out, &slot);
 	mutex_unlock(&fs->lock);
 	return err;
 }
 
 /* 持锁期间保留整个表块，提交时无需再读盘，也不会覆盖相邻的 15 个槽位。 */
 int mxfs_load_inode_locked(struct mxfs *fs, u64 ino, struct mxfs_slot *slot,
-			   struct mxfs_inode *inode)
+			   struct mxfs_disk_inode *inode)
 {
-	struct mxfs_inode decoded;
+	struct mxfs_disk_inode decoded;
 	int err;
 
 	if (!mxfs_inode_loc(&fs->layout, ino, &slot->block, &slot->offset))
@@ -214,13 +220,13 @@ int mxfs_load_inode_locked(struct mxfs *fs, u64 ino, struct mxfs_slot *slot,
 }
 
 int mxfs_store_inode_locked(struct mxfs *fs, const struct mxfs_slot *slot,
-			    const struct mxfs_inode *inode)
+			    const struct mxfs_disk_inode *inode)
 {
 	mxfs_inode_encode(slot->buf + slot->offset, inode);
 	return mxfs_write_locked(fs, slot->block, slot->buf, true);
 }
 
-int mxfs_inode_read(struct mxfs *fs, u64 ino, struct mxfs_inode *out)
+int mxfs_inode_read(struct mxfs *fs, u64 ino, struct mxfs_disk_inode *out)
 {
 	struct mxfs_slot slot;
 	int err;
@@ -234,9 +240,9 @@ int mxfs_inode_read(struct mxfs *fs, u64 ino, struct mxfs_inode *out)
 	return err;
 }
 
-int mxfs_inode_write(struct mxfs *fs, u64 ino, const struct mxfs_inode *inode)
+int mxfs_inode_write(struct mxfs *fs, u64 ino, const struct mxfs_disk_inode *inode)
 {
-	struct mxfs_inode current;
+	struct mxfs_disk_inode current;
 	struct mxfs_slot slot;
 	int err;
 
@@ -256,9 +262,18 @@ int mxfs_inode_write(struct mxfs *fs, u64 ino, const struct mxfs_inode *inode)
 	return err;
 }
 
+/* 仅限确定无引用、无数据的 inode。调用者持锁并提供该表块的最新副本。 */
+int mxfs_clear_inode_locked(struct mxfs *fs, u64 ino, struct mxfs_slot *slot)
+{
+	memset(slot->buf + slot->offset, 0, MXFS_INODE_SIZE);
+	int err = mxfs_write_locked(fs, slot->block, slot->buf, true);
+
+	return err ? err : mxfs_free_inode_locked(fs, ino);
+}
+
 int mxfs_inode_delete(struct mxfs *fs, u64 ino)
 {
-	struct mxfs_inode current;
+	struct mxfs_disk_inode current;
 	struct mxfs_slot slot;
 	int err;
 
@@ -270,18 +285,11 @@ int mxfs_inode_delete(struct mxfs *fs, u64 ino)
 	err = mxfs_load_inode_locked(fs, ino, &slot, &current);
 	if (err == -ENOENT)
 		err = -EINVAL;
-	if (err)
-		goto out;
-	if (current.blocks || current.extent_root.header.depth ||
-	    current.extent_root.header.entries) {
+	if (!err && (current.blocks || current.extent_root.header.depth ||
+		     current.extent_root.header.entries))
 		err = -EBUSY;
-		goto out;
-	}
-	memset(slot.buf + slot.offset, 0, MXFS_INODE_SIZE);
-	err = mxfs_write_locked(fs, slot.block, slot.buf, true);
 	if (!err)
-		err = mxfs_free_inode_locked(fs, ino);
-out:
+		err = mxfs_clear_inode_locked(fs, ino, &slot);
 	mutex_unlock(&fs->lock);
 	return err;
 }

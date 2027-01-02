@@ -61,7 +61,7 @@ static void dentry_hash_insert(struct dentry *dentry)
 	hash_add(dcache_bucket(dentry->hash), &dentry->hash_node);
 }
 
-static struct dentry *dentry_find_cached(const struct dentry *parent, const char *name, size_t len)
+struct dentry *dentry_find_cached(const struct dentry *parent, const char *name, size_t len)
 {
 	u32 hash = hash_bytes(name, len, (uintptr_t)parent);
 	struct hash_node *node = *dcache_bucket(hash);

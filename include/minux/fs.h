@@ -4,6 +4,7 @@
 #include <minux/dirent.h>
 #include <minux/hash.h>
 #include <minux/list.h>
+#include <minux/mutex.h>
 #include <minux/stat.h>
 #include <minux/types.h>
 #include <minux/spinlock.h>
@@ -52,8 +53,9 @@ struct inode {
 	bool (*revalidate)(const struct inode *node);
 	/* 生成打开文件拥有的数据，关闭文件时由 VFS 释放。 */
 	int (*snapshot)(const struct inode *node, struct file_snapshot **out);
-	/* 创建空的普通文件或子目录。 */
-	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out);
+	/* 可睡眠挂载的 create 同时查找已有名字，created 区分新建和命中。 */
+	int (*create)(struct inode *dir, const char *name, size_t len, struct inode **out,
+		      bool *created);
 	int (*mkdir)(struct inode *dir, const char *name, size_t len,
 		     unsigned int mode, struct inode **out);
 	int (*unlink)(struct inode *dir, const char *name, size_t len, struct inode *target);
@@ -91,6 +93,8 @@ struct dentry {
 
 /* 一个文件系统实例在名字空间中的一次挂载。 */
 struct vfsmount {
+	struct mutex *op_lock;		/* 借用实例锁，NULL 表示回调不睡眠。 */
+	unsigned int users;		/* 路径、打开文件及等待实例锁的任务。 */
 	unsigned long dev;		/* 挂载实例的设备标识，用于区分不同挂载的 ino。 */
 	struct dentry *root;		/* 该文件系统的根目录项。 */
 	struct dentry *mountpoint;	/* 父挂载中的挂载点，根挂载为 NULL。 */
@@ -123,7 +127,7 @@ struct file {
 	unsigned int refs;
 	int access;
 	int flags; /* 共享的文件状态标志，访问模式单独保存在 access。 */
-	struct spinlock pos_lock;
+	struct mutex pos_lock;
 };
 
 /* 当前发布的根；root_inode 是 vfs_root.dentry->inode 的兼容别名。 */
@@ -140,6 +144,8 @@ int rootfs_init(void);
 int vfs_mount_root(struct inode *root, void (*release)(struct inode *), struct path *out);
 /* 把 root 挂到 mountpoint 上，所有权约定同 vfs_mount_root。 */
 int vfs_mount(const struct path *mountpoint, struct inode *root, void (*release)(struct inode *));
+int vfs_mount_with_lock(const struct path *mountpoint, struct inode *root,
+			void (*release)(struct inode *), struct mutex *lock);
 /* 从挂载根或普通目录中摘除已缓存的动态子树。 */
 void vfs_invalidate_child(const struct path *dir, const char *name, size_t len);
 /* 卸载 mnt 及其下所有挂载，释放目录项并调用各自的 release。 */
@@ -158,7 +164,11 @@ int path_walk(const struct path *start, const struct path *root, const char *pat
 	      struct path *out);
 /* 写出 path 相对 root 的绝对路径，返回不含结尾 NUL 的长度；空间不足返回 -ERANGE。 */
 int vfs_path_name(const struct path *path, const struct path *root, char *buf, size_t size);
-/* 按当前任务的 root/pwd 或 dirfd 解析路径；dirfd 非目录返回 -ENOTDIR，无效返回 -EBADF。 */
+/* 系统调用跨临界区持有路径引用，成功后须用 vfs_path_put 归还。 */
+int vfs_walk_get(const struct path *start, const struct path *root, const char *name,
+		 int flags, struct path *out);
+void vfs_path_put(struct path *path);
+/* 以下两个接口成功后均须 vfs_path_put。按任务的 root/pwd 或 dirfd 解析路径；dirfd 非目录返回 -ENOTDIR，无效返回 -EBADF。 */
 int vfs_path_at(int dirfd, const char *path, int flags, struct path *out);
 int user_path_at(int dirfd, uintptr_t u_path, int flags, struct path *out);
 /* 按给定的起点和根打开文件或只读目录（支持 O_DIRECTORY），成功时初始化 *out。 */
@@ -176,6 +186,7 @@ int vfs_rename_path(const struct path *old_start, const char *old_path,
 int vfs_iterate(struct file *file, struct dir_context *ctx);
 void vfs_stat_path(const struct path *path, struct minux_stat *out);
 int vfs_stat_file(struct file *file, struct minux_stat *out);
+void vfs_publish_size(struct inode *node, size_t size);
 size_t vfs_inode_size(const struct inode *node);
 ssize_t vfs_file_write(struct file *file, size_t *pos, const void *buf, size_t count);
 

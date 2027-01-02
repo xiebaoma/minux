@@ -2,7 +2,7 @@
 
 [磁盘格式与使用方法](../../docs/MXFS.md) · [共享格式定义](../../include/minux/mxfs_format.h) · [宿主机格式化工具](../../tools/mkfs.mxfs.c)
 
-v6.6 通过 `mxfs_file_read()` 和 `mxfs_file_write()` 按 inode 编号读写普通文件。接口接收内核缓冲区和字节偏移，支持非对齐覆盖、追加和稀疏写入。普通启动只读探测 MXFS，根文件系统仍为 ramfs。
+v6.7 在 RISC-V 正式内核中将可写 MXFS 挂载至 `/disk`，根文件系统仍为 ramfs。支持按名字查找、创建、枚举和读写普通文件。按 inode 编号访问的公开接口自行加锁，VFS 回调使用内部持锁接口。
 
 | 模块 | 职责 |
 |---|---|
@@ -11,5 +11,7 @@ v6.6 通过 `mxfs_file_read()` 和 `mxfs_file_write()` 按 inode 编号读写普
 | [inode.c](inode.c) | 持久化 inode 编解码、整块读改写和对象生命周期管理 |
 | [extent.c](extent.c) · [tree.c](tree.c) | 节点编解码与校验，逻辑块查找、合并、升级及分裂 |
 | [file.c](file.c) | 字节读写、空洞与扩展、提交顺序和短写处理 |
+| [dir.c](dir.c) | 目录块校验、查找、空槽切分、扩容、创建回滚与枚举 |
+| [vfs.c](vfs.c) | 挂载和实例释放、运行时 inode 与 VFS 回调 |
 
 运行 `make test-mxfs` 可在独立临时镜像上验证格式、并发、故障回滚与冻结以及跨启动的文件内容和位图。[测试覆盖范围](../../docs/MXFS.md#回归验证)

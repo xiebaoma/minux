@@ -1,7 +1,39 @@
 #include <minux/block.h>
 #include <minux/errno.h>
+#include <minux/irq.h>
 #include <minux/limits.h>
 #include <minux/string.h>
+#include <minux/task.h>
+
+/* 单核启动任务只在独占探测和自测阶段访问设备，不能等待 Mutex。
+ * 运行期用设备锁保护同一队列及扇区缓存，轮询期间允许时钟抢占。 */
+static bool boot_context(void)
+{
+	struct task_struct *task = task_current();
+
+	return !task || !task->pid;
+}
+
+static bool lock_device(struct block_device *dev, unsigned long *irq)
+{
+	if (!boot_context()) {
+		mutex_lock(&dev->lock);
+		return true;
+	}
+	*irq = arch_local_irq_save();
+	if (!dev->lock.owner)
+		return true;
+	arch_local_irq_restore(*irq);
+	return false;
+}
+
+static void unlock_device(struct block_device *dev, unsigned long irq)
+{
+	if (boot_context())
+		arch_local_irq_restore(irq);
+	else
+		mutex_unlock(&dev->lock);
+}
 
 static bool valid_range(const struct block_device *dev, u64 sector, size_t count,
 			const void *buf)
@@ -37,10 +69,13 @@ static int read_sectors(struct block_device *dev, u64 sector, size_t count, void
 		return -EINVAL;
 
 	for (size_t i = 0; i < count; i++, buf += BLK_SECTOR_SIZE) {
-		unsigned long flags = spin_lock_irqsave(&dev->lock);
+		unsigned long irq = 0;
+
+		if (!lock_device(dev, &irq))
+			return -EBUSY;
 		int err = cached ? read_cached_sector(dev, sector + i, buf) :
 				   dev->read_sector(dev, sector + i, buf);
-		spin_unlock_irqrestore(&dev->lock, flags);
+		unlock_device(dev, irq);
 		if (err)
 			return err;
 	}
@@ -86,9 +121,12 @@ int blk_write(struct block_device *dev, u64 sector, size_t count, const void *sr
 
 	//每次写入一个扇区
 	for (size_t i = 0; i < count; i++, buf += BLK_SECTOR_SIZE) {
-		unsigned long flags = spin_lock_irqsave(&dev->lock);
+		unsigned long irq = 0;
+
+		if (!lock_device(dev, &irq))
+			return -EBUSY;
 		int err = write_sector_locked(dev, sector + i, buf);
-		spin_unlock_irqrestore(&dev->lock, flags);
+		unlock_device(dev, irq);
 		if (err)
 			return err;
 	}
@@ -102,8 +140,10 @@ int blk_flush(struct block_device *dev)
 	if (!dev->flush)
 		return -ENOTSUP;
 
-	unsigned long flags = spin_lock_irqsave(&dev->lock);
+	unsigned long irq = 0;
+	if (!lock_device(dev, &irq))
+		return -EBUSY;
 	int err = dev->flush(dev);
-	spin_unlock_irqrestore(&dev->lock, flags);
+	unlock_device(dev, irq);
 	return err;
 }

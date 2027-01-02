@@ -7,6 +7,7 @@ struct dentry *dentry_alloc(const char *name, size_t len);
 void dentry_free_unattached(struct dentry *dentry);
 
 /* 以下操作由 VFS 持有 fs_lock 串行化。 */
+struct dentry *dentry_find_cached(const struct dentry *parent, const char *name, size_t len);
 struct dentry *dentry_get_locked(struct dentry *dentry);
 void dentry_put_locked(struct dentry *dentry);
 void dentry_attach_locked(struct dentry *parent, struct dentry *dentry, struct inode *inode);

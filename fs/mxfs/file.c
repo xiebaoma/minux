@@ -3,12 +3,6 @@
 #include <minux/slab.h>
 #include "internal.h"
 
-struct file_request {
-	struct mxfs *fs;
-	struct mxfs_slot slot;
-	struct mxfs_tree tree;
-};
-
 static size_t chunk_size(u64 offset, size_t remaining)
 {
 	size_t room = MXFS_BLOCK_SIZE - offset % MXFS_BLOCK_SIZE;
@@ -16,7 +10,7 @@ static size_t chunk_size(u64 offset, size_t remaining)
 	return remaining < room ? remaining : room;
 }
 
-static ssize_t read_bytes(struct file_request *req, u64 offset, u8 *dst, size_t count)
+static ssize_t read_bytes(struct mxfs_request *req, u64 offset, u8 *dst, size_t count)
 {
 	struct mxfs *fs = req->fs;
 	const struct mxfs_tree *tree = &req->tree;
@@ -83,8 +77,8 @@ static int map_new_block(struct mxfs *fs, struct mxfs_tree *tree, u32 logical,
 }
 
 /* 新映射或扩展必须按数据、外部叶子、inode 的顺序提交。普通覆盖留给调用者合并刷新。 */
-static int write_chunk(struct file_request *req, u64 block, u64 offset,
-		       const u8 *src, size_t n, bool commit)
+int mxfs_write_chunk_locked(struct mxfs_request *req, u64 block, u64 offset,
+			    const u8 *src, size_t n, bool commit)
 {
 	struct mxfs *fs = req->fs;
 	struct mxfs_tree *tree = &req->tree;
@@ -122,7 +116,7 @@ static int write_chunk(struct file_request *req, u64 block, u64 offset,
 	return mxfs_store_inode_locked(fs, &req->slot, &tree->inode);
 }
 
-static ssize_t write_bytes(struct file_request *req, u64 offset, const u8 *src, size_t count)
+static ssize_t write_bytes(struct mxfs_request *req, u64 offset, const u8 *src, size_t count)
 {
 	struct mxfs *fs = req->fs;
 	struct mxfs_tree *tree = &req->tree;
@@ -143,7 +137,7 @@ static ssize_t write_bytes(struct file_request *req, u64 offset, const u8 *src, 
 				break;
 			durable = done;
 		}
-		err = write_chunk(req, block, offset, src + done, n, commit);
+		err = mxfs_write_chunk_locked(req, block, offset, src + done, n, commit);
 		if (err)
 			break;
 		done += n;
@@ -163,11 +157,11 @@ static ssize_t write_bytes(struct file_request *req, u64 offset, const u8 *src, 
 	return durable ? (ssize_t)durable : err;
 }
 
-static ssize_t file_io_locked(struct file_request *req, u64 ino, u64 offset,
+static ssize_t file_io_locked(struct mxfs_request *req, u64 ino, u64 offset,
 			      void *dst, const void *src, size_t count)
 {
 	struct mxfs *fs = req->fs;
-	struct mxfs_inode *inode = &req->tree.inode;
+	struct mxfs_disk_inode *inode = &req->tree.inode;
 	int err;
 
 	if (fs->failed)
@@ -198,19 +192,30 @@ static ssize_t file_io_locked(struct file_request *req, u64 ino, u64 offset,
 	return src ? write_bytes(req, offset, src, count) : read_bytes(req, offset, dst, count);
 }
 
-static ssize_t file_io(struct mxfs *fs, u64 ino, u64 offset, void *dst, const void *src,
-		       size_t count)
+ssize_t mxfs_file_io_locked(struct mxfs *fs, u64 ino, u64 offset, void *dst, const void *src,
+			    size_t count)
 {
-	struct file_request req = { .fs = fs };
+	struct mxfs_request req = { .fs = fs };
 	ssize_t ret;
 
 	if (!fs || !ino || ino > fs->layout.inode_count || (count && !dst && !src))
 		return -EINVAL;
-	mutex_lock(&fs->lock);
 	ret = file_io_locked(&req, ino, offset, dst, src, count);
 	mxfs_tree_release(&req.tree);
 	if (src)
 		kfree(req.slot.buf);
+	return ret;
+}
+
+static ssize_t file_io(struct mxfs *fs, u64 ino, u64 offset, void *dst, const void *src,
+		       size_t count)
+{
+	ssize_t ret;
+
+	if (!fs)
+		return -EINVAL;
+	mutex_lock(&fs->lock);
+	ret = mxfs_file_io_locked(fs, ino, offset, dst, src, count);
 	mutex_unlock(&fs->lock);
 	return ret;
 }

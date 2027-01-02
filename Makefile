@@ -118,14 +118,14 @@ NETWORK_CHECK = $(QUIET_TEST)python3 -B tests/test_qemu_network.py $(if $(filter
 	$(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf) -monitor none -serial stdio
 test:
 	@MAKE="$(MAKE)" $(TEST_STAGE) "architecture checks" python3 tests/test_build_arch.py
-	@$(TEST_STAGE) "MXFS format, boot, allocation, inode and file I/O" $(MAKE) test-mxfs
+	@$(TEST_STAGE) "MXFS format, boot, allocation, file I/O and namespace" $(MAKE) test-mxfs
 	@$(TEST_STAGE) "test image build" $(MAKE) TEST=1 all $(TEST_BUILD)/block-test.img
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-run.img
 	$(QUIET_TEST)cp $(TEST_BUILD)/block-test.img $(TEST_BUILD)/block-err.img
 	$(SERIAL_CHECK) --disk block-run.img --origin $(TEST_BUILD)/block-test.img --image $(TEST_BUILD)/block-run.img 42 $(QEMU) $(call qemu_boot,$(TEST_BUILD)/minux.elf,$(TEST_BUILD)/block-run.img) $(QEMU_TEST_FLAGS)
 	$(NETWORK_CHECK)
 
-# 只读探测使用正式内核，可写测试仅在自测内核的专用启动模式下运行。
+# 正式内核验证自动挂载和 shell，专项自测独占各自的临时镜像。
 ifeq ($(TEST),1)
 test-mxfs:
 	@$(MAKE) TEST=0 test-mxfs
@@ -150,12 +150,12 @@ $(BUILD)/%.elf: $(BUILD)/%.o $(USER_LDSCRIPT)
 # 只打包清单中的文件；先写临时文件，避免失败后复用半个归档。
 ROOTDIR := $(BUILD)/rootfs
 ROOT_FILES := init $(addprefix bin/,$(USER_COMMANDS))
-ROOT_DIRS := bin tmp dev proc
+ROOT_DIRS := bin tmp dev proc disk
 ifeq ($(TEST),1)
 ROOT_FILES += test/truncated test/pipes test/commands test/mmap test/dirs test/signals test/sh
 ROOT_FILES += test/cksum test/libc test/tools test/time test/rusage test/poll test/proc test/ps-race test/udp test/icmp
-ROOT_FILES += test/udp-network
-ROOT_DIRS += disk test
+ROOT_FILES += test/udp-network test/mxfs
+ROOT_DIRS += test
 endif
 
 $(ROOTDIR)/init: $(USER_INIT)
@@ -183,7 +183,7 @@ USER_TEST_LIBC_OBJS := $(BUILD)/tests/user/commands.o $(BUILD)/tests/user/mmap.o
                        $(BUILD)/tests/user/rusage.o \
                        $(BUILD)/tests/user/poll.o $(BUILD)/tests/user/proc.o \
                        $(BUILD)/tests/user/ps_race.o $(BUILD)/tests/user/udp.o $(BUILD)/tests/user/icmp.o \
-                       $(BUILD)/tests/user/udp-network.o
+                       $(BUILD)/tests/user/udp-network.o $(BUILD)/tests/user/mxfs.o
 LIBC_OBJS := $(USER_SYSCALLS) $(addprefix $(USER_LIBDIR)/,$(addsuffix .o,$(LIBC_SOURCES)))
 
 $(USER_OBJS) $(USER_CRT) $(LIBC_OBJS) $(USER_TEST_LIBC_OBJS): CFLAGS := $(USER_CFLAGS)
@@ -209,7 +209,7 @@ $(ROOTDIR)/bin/%: $(USER_CRT) $(BUILD)/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDS
 
 $(ROOTDIR)/test/commands $(ROOTDIR)/test/mmap $(ROOTDIR)/test/dirs $(ROOTDIR)/test/signals \
 $(ROOTDIR)/test/libc $(ROOTDIR)/test/tools $(ROOTDIR)/test/time $(ROOTDIR)/test/rusage $(ROOTDIR)/test/poll \
-$(ROOTDIR)/test/proc $(ROOTDIR)/test/udp $(ROOTDIR)/test/icmp $(ROOTDIR)/test/udp-network: \
+$(ROOTDIR)/test/proc $(ROOTDIR)/test/udp $(ROOTDIR)/test/icmp $(ROOTDIR)/test/udp-network $(ROOTDIR)/test/mxfs: \
 $(ROOTDIR)/test/%: $(USER_CRT) $(BUILD)/tests/user/%.o $(USER_LIBDIR)/libc.a $(USER_LDSCRIPT)
 	@mkdir -p $(dir $@)
 	$(LD) $(USER_LDFLAGS) -o $@ $(filter %.o,$^) $(USER_LIBDIR)/libc.a

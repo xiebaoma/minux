@@ -7,6 +7,9 @@
 #include <minux/slab.h>
 #include <minux/string.h>
 #include <minux/task.h>
+#include <minux/fs.h>
+#include <minux/fcntl.h>
+#include "../fs/mxfs/internal.h"
 #include "test.h"
 
 #define B MXFS_BLOCK_SIZE
@@ -27,11 +30,18 @@ static struct {
 	u64 bad_read, bad_write;
 	unsigned int bad_flush;
 	u64 trace[8];
+	bool pause, in_read, progressed;
 } disk;
 
 static int read_sector(struct block_device *dev, u64 sector, void *dst)
 {
 	(void)dev;
+	if (disk.pause) {
+		disk.pause = false;
+		disk.in_read = true;
+		schedule();
+		disk.in_read = false;
+	}
 	if (sector == disk.bad_read)
 		return -EIO;
 	memcpy(dst, disk.blocks[sector / SECTORS] + sector % SECTORS * BLK_SECTOR_SIZE,
@@ -102,7 +112,7 @@ static bool free_is(struct mxfs *fs, u64 free)
 
 static bool shape(struct mxfs *fs, u64 size, u64 blocks, u16 depth, u16 entries)
 {
-	struct mxfs_inode inode = { 0 };
+	struct mxfs_disk_inode inode = { 0 };
 
 	return !mxfs_inode_read(fs, FILE_INO, &inode) && inode.size == size &&
 	       inode.blocks == blocks && inode.extent_root.header.depth == depth &&
@@ -175,7 +185,7 @@ static void merge_cases(void)
 {
 	for (unsigned int left = 0; left <= 1; left++) {
 		struct mxfs *fs = new_file(2 + left);
-		struct mxfs_inode inode = { 0 };
+		struct mxfs_disk_inode inode = { 0 };
 		u64 block;
 
 		if (left)
@@ -215,7 +225,7 @@ static bool sparse_run(struct mxfs *fs, unsigned int start, unsigned int end)
 static void tree_limits(void)
 {
 	struct mxfs *fs = new_file(1100);
-	struct mxfs_inode inode = { 0 };
+	struct mxfs_disk_inode inode = { 0 };
 	struct mxfs_extent_node *node = kmalloc(sizeof(*node));
 
 	check(node && sparse_run(fs, 0, 7) && shape(fs, AT(12) + 1, 7, 0, 7) &&
@@ -270,7 +280,7 @@ static void tree_limits(void)
 static void split_first_leaf(void)
 {
 	struct mxfs *fs = new_file(400);
-	struct mxfs_inode inode = { 0 };
+	struct mxfs_disk_inode inode = { 0 };
 	bool ok = true;
 
 	/* 连续向树首插入，第二次分裂必须把已有的右叶及其索引一起后移。 */
@@ -294,7 +304,7 @@ static void split_first_leaf(void)
 static void corrupt_mappings(void)
 {
 	struct mxfs *fs = new_file(16);
-	struct mxfs_inode inode = { 0 };
+	struct mxfs_disk_inode inode = { 0 };
 	u8 *slot = disk.blocks[3] + MXFS_INODE_SIZE;
 
 	check(sparse_run(fs, 0, 2) && !mxfs_inode_read(fs, 2, &inode), "prepare two extents");
@@ -367,7 +377,7 @@ static bool frozen(struct mxfs *fs)
 static void faults(void)
 {
 	struct mxfs *fs = new_file(20);
-	struct mxfs_inode inode = { 0 };
+	struct mxfs_disk_inode inode = { 0 };
 
 	check(mxfs_file_write(fs, 2, 0, data, 2 * B) == 2 * B, "prepare data read errors");
 	disk.bad_read = (FIRST + 1) * SECTORS + 3;
@@ -456,6 +466,160 @@ static void random_io(void)
 	mxfs_destroy(fs);
 }
 
+/* 复用文件测试的内存盘；inode 2 已由 new_file 占用。 */
+static void directory_cases(void)
+{
+	struct mxfs_entry e;
+	struct mxfs *fs = new_file(2);
+	u8 *first = disk.blocks[FIRST];
+	char name[255];
+	bool ok = true;
+
+	if (!fs)
+		return;
+	mutex_lock(&fs->lock);
+	check(mxfs_dir_open_locked(fs, 1, "a", 1, false, &e) == -ENOENT &&
+	      mxfs_dir_open_locked(fs, 1, "..", 2, true, &e) == -EINVAL &&
+	      mxfs_dir_open_locked(fs, 1, "a/b", 3, true, &e) == -EINVAL,
+	      "empty directory and invalid names");
+	check(!mxfs_dir_open_locked(fs, 1, "a", 1, true, &e) && e.created &&
+	      e.ino == 3 && !e.inode.size && !e.inode.blocks && e.dir_size == B &&
+	      mxfs_get_le16(first + 8) == 16 && mxfs_get_le16(first + 24) == B - 16 &&
+	      !mxfs_dir_open_locked(fs, 1, "a", 1, true, &e) && !e.created && e.ino == 3,
+	      "first fit splits free record, shared table preserves new inode");
+	unsigned int writes = disk.writes;
+	static const u8 offsets[] = { 8, 8, 8, 9, 10, 11, 12, 12, 7, 24 };
+	static const u8 values[] = { 0, 8, 17, 17, 5, 99, '/', '.', 1, 0 };
+
+	for (size_t i = 0; i < sizeof(offsets); i++) {
+		u8 old = first[offsets[i]];
+
+		first[offsets[i]] = values[i];
+		ok &= mxfs_dir_open_locked(fs, 1, "b", 1, true, &e) == -EIO;
+		first[offsets[i]] = old;
+	}
+	first[MXFS_DE_TYPE] = DT_DIR;
+	ok &= mxfs_dir_open_locked(fs, 1, "a", 1, true, &e) == -EIO;
+	first[MXFS_DE_TYPE] = DT_REG;
+	mxfs_put_le64(first, 4);
+	ok &= mxfs_dir_open_locked(fs, 1, "a", 1, true, &e) == -EIO;
+	mxfs_put_le64(first, 3);
+	check(ok && disk.writes == writes, "corrupt lengths, inode, name or type forbid creation");
+	/* 16 + 14 * 272 + 264 = 4088，最后 8 字节必须并入记录。 */
+	memset(name, 'x', sizeof(name));
+	for (int i = 0; i < 15; i++) {
+		name[0] = 'A' + i;
+		ok &= !mxfs_dir_open_locked(fs, 1, name, i == 14 ? 252 : 255, true, &e) && e.created;
+	}
+	check(ok && mxfs_get_le16(first + B - 272 + 8) == 272 &&
+	      !mxfs_dir_open_locked(fs, 1, "last", 4, true, &e) && e.dir_size == 2 * B &&
+	      !mxfs_dir_open_locked(fs, 1, "last", 4, false, &e) && e.ino == 19,
+	      "absorb short tail and append a second directory block");
+	u8 *root = disk.blocks[3];
+
+	mxfs_put_le64(root + MXFS_INO_SIZE, B + 1);
+	check(mxfs_dir_open_locked(fs, 1, "a", 1, false, &e) == -EIO, "reject partial directory");
+	mxfs_put_le64(root + MXFS_INO_SIZE, 3 * B);
+	check(mxfs_dir_open_locked(fs, 1, "a", 1, false, &e) == -EIO, "reject directory holes");
+	mutex_unlock(&fs->lock);
+	mxfs_destroy(fs);
+}
+
+/* 每个块正好 16 + 15 * 272 字节。人为隔开分配，迫使第八块升级外部索引。 */
+static void fragmented_directory(void)
+{
+	struct mxfs *fs = new_file(15);
+	struct mxfs_entry e;
+	char name[255];
+	bool ok = true;
+	u64 spacer;
+
+	if (!fs)
+		return;
+	mutex_lock(&fs->lock);
+	for (int i = 0; i < 7; i++) {
+		char short_name = 'a' + i;
+
+		ok &= !mxfs_dir_open_locked(fs, 1, &short_name, 1, true, &e) && e.created;
+		memset(name, short_name, sizeof(name));
+		for (int j = 0; j < 15; j++) {
+			name[1] = 'A' + j;
+			ok &= !mxfs_dir_open_locked(fs, 1, name, sizeof(name), true, &e) && e.created;
+		}
+		ok &= !mxfs_alloc_block_locked(fs, &spacer);
+	}
+	u64 free = fs->maps[MXFS_RES_INODE].free;
+	check(ok && e.dir_size == 7 * B && fs->maps[MXFS_RES_BLOCK].free == 1 &&
+	      mxfs_dir_open_locked(fs, 1, "H", 1, true, &e) == -ENOSPC &&
+	      fs->maps[MXFS_RES_INODE].free == free && fs->maps[MXFS_RES_BLOCK].free == 1 &&
+	      mxfs_dir_open_locked(fs, 1, "H", 1, false, &e) == -ENOENT && !fs->failed,
+	      "full directory promotion rolls back both data block and child inode");
+	/* 释放第一个间隔块，尾部仍不连续。 */
+	check(!mxfs_free_block_locked(fs, FIRST + 1) &&
+	      !mxfs_dir_open_locked(fs, 1, "H", 1, true, &e) && e.dir_size == 8 * B &&
+	      !mxfs_dir_open_locked(fs, 1, "H", 1, false, &e) &&
+	      !mxfs_dir_open_locked(fs, 1, "a", 1, false, &e) &&
+	      fs->maps[MXFS_RES_BLOCK].free == 0,
+	      "directory grows an external leaf and reloads old and new entries");
+	mutex_unlock(&fs->lock);
+	mxfs_destroy(fs);
+}
+
+static void directory_faults(void)
+{
+	struct mxfs_entry e;
+
+	for (int i = 0; i < 8; i++) {
+		struct mxfs *fs = new_file(i && i != 6 ? 1 : 0);
+
+		if (!fs)
+			return;
+		mutex_lock(&fs->lock);
+		u64 free = fs->maps[MXFS_RES_INODE].free;
+
+		if (i == 1)
+			disk.bad_read = 3 * SECTORS;
+		if (i == 2) {
+			check(!mxfs_dir_open_locked(fs, 1, "old", 3, true, &e), "prime directory");
+			disk.bad_write = FIRST * SECTORS + 1;
+		}
+		if (i == 3)
+			disk.bad_flush = disk.flushes + 4;
+		if (i == 4)
+			fs->maps[MXFS_RES_INODE].free = 0;
+		if (i == 5)
+			disk.bad_flush = disk.flushes + 5; /* 父 inode */
+		if (i == 6)
+			disk.bad_flush = disk.flushes + 3; /* 回滚清零子 inode */
+		struct test_held_page *held = i == 7 ? test_hold_all_but(2) : NULL;
+		unsigned int before = disk.writes;
+		int err = mxfs_dir_open_locked(fs, 1, "new", 3, true, &e);
+
+		if (i == 7)
+			test_release_held(held);
+
+		if (i == 0 || i == 1)
+			check(err == (i ? -EIO : -ENOSPC) && !fs->failed &&
+			      fs->maps[MXFS_RES_INODE].free == free &&
+			      zeroes(disk.blocks[3] + 2 * MXFS_INODE_SIZE, MXFS_INODE_SIZE),
+			      "directory read failure or ENOSPC preserves inode bitmap and table");
+		else if (i == 7)
+			check(err == -ENOMEM && !fs->failed && disk.writes == before,
+			      "allocate directory and rollback buffers before writing");
+		else if (i == 4)
+			check(err == -ENOSPC && !fs->failed, "directory inode exhaustion");
+		else {
+			unsigned int writes = disk.writes;
+
+			check(err < 0 && fs->failed &&
+			      mxfs_dir_open_locked(fs, 1, "new", 3, true, &e) == -EIO &&
+			      writes == disk.writes, "uncertain directory write freezes without rollback");
+		}
+		mutex_unlock(&fs->lock);
+		mxfs_destroy(fs);
+	}
+}
+
 static void serial(void *arg)
 {
 	(void)arg;
@@ -467,6 +631,9 @@ static void serial(void *arg)
 	corrupt_mappings();
 	rollback();
 	faults();
+	directory_cases();
+	fragmented_directory();
+	directory_faults();
 }
 
 struct concurrent {
@@ -503,8 +670,167 @@ static void prepare_workers(void *arg)
 	ctx->fs = new_file(8);
 }
 
+struct mount_test {
+	struct path mountpoint, root;
+	struct inode *seen[4], *cold[4];
+	unsigned int next, wins;
+	bool ok;
+};
+
+static void mount_memory(void *arg)
+{
+	struct mount_test *test = arg;
+	struct mxfs *fs = new_file(12), *duplicate;
+
+	if (!fs)
+		return;
+	struct mxfs_entry entry;
+
+	mutex_lock(&fs->lock);
+	check(!mxfs_dir_open_locked(fs, 1, "cold", 4, true, &entry) && entry.created,
+	      "prepare uncached name before mount");
+	mutex_unlock(&fs->lock);
+	mxfs_destroy(fs);
+	check(mxfs_mount(&disk.dev, NULL) == -EINVAL && !disk.dev.claimed,
+	      "failed mount releases private instance");
+	int err = mxfs_mount(&disk.dev, &test->mountpoint);
+
+	check(!err && mxfs_init(&disk.dev, &duplicate) == -EBUSY && !duplicate,
+	      "only one writable instance per device");
+	test->ok = !err && !path_walk(&vfs_root, &vfs_root, "/disk", 0, &test->root) &&
+		   test->root.mnt != vfs_root.mnt;
+}
+
+static void race_lookup(void *arg)
+{
+	struct mount_test *test = arg;
+	unsigned int i = __atomic_fetch_add(&test->next, 1, __ATOMIC_RELAXED);
+
+	if (vfs_lookup(root_inode, "/disk/cold", &test->cold[i]))
+		test->ok = false;
+}
+
+static void race_open(void *arg)
+{
+	struct mount_test *test = arg;
+	unsigned int i = __atomic_fetch_add(&test->next, 1, __ATOMIC_RELAXED);
+	struct file file;
+	struct inode *node;
+	char name[] = "/disk/task0";
+
+	if (disk.in_read && !vfs_lookup(root_inode, "/tmp", &node) &&
+	    !vfs_lookup(root_inode, "/proc/uptime", &node))
+		disk.progressed = true;
+	int err = vfs_open_flags(root_inode, "/disk/common", O_RDWR | O_CREAT | O_EXCL, &file);
+
+	if (!err) {
+		__atomic_add_fetch(&test->wins, 1, __ATOMIC_RELAXED);
+		vfs_close(&file);
+	} else if (err != -EEXIST) {
+		test->ok = false;
+		return;
+	}
+	if (vfs_lookup(root_inode, "/disk/common", &test->seen[i]))
+		test->ok = false;
+	name[sizeof(name) - 2] += i;
+	if (vfs_open_flags(root_inode, name, O_CREAT | O_WRONLY | O_TRUNC, &file)) {
+		test->ok = false;
+		return;
+	}
+	if (vfs_write_at(&file, B - 1, "ab", 2) != 2 || vfs_inode_size(file.inode) != B + 1)
+		test->ok = false;
+	vfs_close(&file);
+}
+
+static bool stop_after_dots(struct dir_context *ctx, const char *name, size_t len,
+			    size_t next, u64 ino, unsigned char type)
+{
+	(void)name;
+	(void)len;
+	(void)next;
+	(void)ino;
+	return ctx->pos < 2 && type == DT_DIR;
+}
+
+static void verify_mount(void *arg)
+{
+	struct mount_test *test = arg;
+	struct file a, b, dir;
+	struct minux_stat st;
+	char bytes[2];
+
+	check(test->cold[0] && test->cold[0] == test->cold[1] &&
+	      test->cold[0] == test->cold[2] && test->cold[0] == test->cold[3],
+	      "concurrent cold lookups publish exactly one inode");
+	check(test->ok && test->wins == 1 && test->next == 4 && test->seen[0] &&
+	      test->seen[0] == test->seen[1] && test->seen[0] == test->seen[2] &&
+	      test->seen[0] == test->seen[3], "concurrent exclusive create publishes exactly one inode");
+	check(disk.progressed, "ramfs and procfs progress during a paused MXFS device request");
+	int x = vfs_open_flags(root_inode, "/disk/task0", O_RDWR, &a);
+	int y = vfs_open(root_inode, "/disk/task0", &b);
+
+	check(!x && !y && a.inode == b.inode && a.path.dentry == b.path.dentry &&
+	      vfs_write_at(&a, B, "z", 1) == 1 && vfs_read_at(&b, B - 1, bytes, 2) == 2 &&
+	      !memcmp(bytes, "az", 2) && !vfs_stat_file(&b, &st) && st.st_size == B + 1,
+	      "open files share dentry, size and data");
+	if (!x)
+		vfs_close(&a);
+	if (!y)
+		vfs_close(&b);
+	check(vfs_open_flags(root_inode, "/disk/task0", O_WRONLY | O_TRUNC, &a) == -EROFS &&
+	      vfs_unlink_path(&vfs_root, &vfs_root, "/disk/task0", 0) == -EROFS &&
+	      vfs_mkdir_path(&vfs_root, &vfs_root, "/disk/sub", 0755) == -EROFS &&
+	      vfs_rename_path(&vfs_root, "/disk/task0", &vfs_root, "/disk/new", &vfs_root, 0) == -EROFS,
+	      "unsupported mutations do not enter sleeping callbacks under fs_lock");
+	/* 12 个可用块中，目录占 1 块，4 个 task 文件各占 2 块。 */
+	x = vfs_open_flags(root_inode, "/disk/common", O_RDWR, &a);
+	check(!x && vfs_write_at(&a, 1, data, sizeof(data)) == 3 * B - 1 &&
+	      !vfs_stat_file(&a, &st) && st.st_size == 3 * B &&
+	      vfs_write_at(&a, 3 * B, data, 1) == -ENOSPC && vfs_inode_size(a.inode) == 3 * B,
+	      "ENOSPC publishes only the committed prefix to VFS");
+	if (!x)
+		vfs_close(&a);
+	struct dir_context ctx = { .actor = stop_after_dots };
+	int err = vfs_open_path(&vfs_root, &vfs_root, "/disk", O_DIRECTORY, &dir);
+
+	check(!err && !vfs_iterate(&dir, &ctx) && ctx.pos == 2 && dir.inode->size == B,
+	      "actor refusal leaves first real entry pending");
+	if (!err) {
+		ctx.pos = 3;
+		check(vfs_iterate(&dir, &ctx) == -EINVAL, "reject non-boundary directory cookie");
+		vfs_close(&dir);
+	}
+}
+
+static void mounted_files(void)
+{
+	struct mount_test test = { 0 };
+
+	if (path_walk(&vfs_root, &vfs_root, "/disk", 0, &test.mountpoint)) {
+		check(false, "find memory disk mountpoint");
+		return;
+	}
+	workers(mount_memory, &test, 1);
+	check(test.ok, "mount memory MXFS");
+	if (!test.ok)
+		return;
+	disk.pause = true;
+	workers(race_lookup, &test, 4);
+	test.next = 0;
+	disk.pause = true;
+	workers(race_open, &test, 4);
+	workers(verify_mount, &test, 1);
+	vfs_umount_tree(test.root.mnt);
+	check(!disk.dev.claimed, "quiescent teardown releases device");
+}
+
 void test_mxfs_file(void)
 {
+	/* 常驻 ramfs/procfs 缓存在内存基线之前预热。 */
+	struct inode *node;
+
+	check(!vfs_lookup(root_inode, "/disk", &node) && !vfs_lookup(root_inode, "/tmp", &node) &&
+	      !vfs_lookup(root_inode, "/proc/uptime", &node), "prepare VFS test paths");
 	u64 pages = buddy_free_pages();
 	size_t objects = slab_allocated_objects();
 	struct concurrent ctx = { 0 };
@@ -529,6 +855,7 @@ void test_mxfs_file(void)
 	workers(update_region, &ctx, 3);
 	check(!ctx.failed && ctx.next == 3, "concurrent unaligned RMW preserves neighboring regions");
 	mxfs_destroy(ctx.fs);
+	mounted_files();
 out:
 	for (unsigned int i = 0; i < BLOCKS; i++)
 		kfree(disk.blocks[i]);
@@ -573,7 +900,7 @@ static bool populate(struct mxfs *fs)
 
 static bool verify_file(struct mxfs *fs, u64 ino, size_t size, u64 blocks, u16 indexes)
 {
-	struct mxfs_inode inode;
+	struct mxfs_disk_inode inode;
 
 	if (mxfs_inode_read(fs, ino, &inode) || inode.size != size || inode.blocks != blocks ||
 	    inode.extent_root.header.depth != (indexes != 0) ||

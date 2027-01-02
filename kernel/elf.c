@@ -39,7 +39,7 @@ static int read_exact(const struct file *file, size_t offset, void *buf, size_t 
 static int load_segment(struct mm_struct *mm, const struct file *file,
 			const struct elf64_phdr *ph, uintptr_t limit, uintptr_t *previous_end)
 {
-	size_t size = file->inode->size;
+	size_t size = vfs_inode_size(file->inode);
 	uintptr_t start = ph->vaddr & ~(PAGE_SIZE - 1);
 	uintptr_t end;
 	unsigned int access = 0;
@@ -89,7 +89,7 @@ int elf_load(const struct file *file, struct mm_struct **result, uintptr_t *entr
 {
 	static const u8 ident[] = { 0x7f, 'E', 'L', 'F', 2, 1, 1 };
 	const uintptr_t stack_start = arch_user_limit() - STACK_PAGES * PAGE_SIZE;
-	size_t size = file->inode->size;
+	size_t size = vfs_inode_size(file->inode);
 	struct elf64_ehdr eh;
 	struct mm_struct *mm;
 	uintptr_t previous_end = arch_user_base();

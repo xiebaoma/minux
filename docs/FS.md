@@ -4,7 +4,7 @@
 
 两种架构都从内置 initramfs 启动。`kernel_init_rootfs()` 调用 `platform_probe_boot_disk()`，将探测结果保存在 `boot_disk`。随后 `rootfs_init()` 将 newc 归档展开为 ramfs，用 `vfs_mount_root()` 建立根挂载，注册 `/dev/console`，挂载 `/proc` 并发布根路径。RISC-V 的 `/init` 带着 `PATH=/bin` 启动 `/bin/sh`。[内核启动](../init/main.c) · [根文件系统初始化](../init/rootfs.c) · [用户态启动](../user/init.S)
 
-RISC-V 默认无盘启动。`make run DISK=路径` 可接入已有的 virtio-blk 镜像。发现设备后，`mxfs_probe()` 只读校验块 0 的超级块和根 inode 并打印布局。探测失败仍继续初始化 ramfs，接入磁盘不会触发格式化或自动挂载。v6.6 提供按 inode 编号读写普通文件的内核接口，尚未接入路径查找和 VFS 挂载。 [MXFS v1 磁盘格式与文件读写](MXFS.md)
+RISC-V 默认无盘启动。`make run DISK=路径` 可接入已有的 virtio-blk 镜像。根路径发布后，`mxfs_probe()` 只读校验超级块和根 inode。正式内核再通过 `mxfs_mount()` 校验位图与根目录，成功后把可写实例挂到 `/disk`。无盘或挂载失败时继续启动，`/disk` 保留为易失的 ramfs 目录。启动不格式化磁盘。[MXFS 格式、使用与限制](MXFS.md)
 
 | 路径 | 来源和用途 |
 |---|---|
@@ -12,6 +12,7 @@ RISC-V 默认无盘启动。`make run DISK=路径` 可接入已有的 virtio-blk
 | `/bin` | initramfs 中的原生命令目录（`hello`、`echo`、`cat`、`pwd`、`ls`、`sh`、`wc`、`cksum`、`mkdir`、`rm`、`cp`、`mv`、`head`、`tail`、`grep`、`tee`） |
 | `/tmp` | 可写 ramfs，保存本次启动创建的文件 |
 | `/dev/console` | 串口 TTY，连接初始进程的标准输入、输出和错误 |
+| `/disk` | RISC-V 正式内核的 MXFS 挂载点。只有挂载成功后，目录下的写入才会持久化 |
 | `/disk/bin/child` | RISC-V 自测专用，来自挂在 `/disk` 的第二个 ramfs 实例 |
 
 ## VFS 路径、工作目录与目录枚举
@@ -23,7 +24,7 @@ RISC-V 默认无盘启动。`make run DISK=路径` 可接入已有的 virtio-blk
 - `struct vfsmount` 表示一次挂载，记录该实例的根 `dentry`、父挂载、挂载点 `dentry` 及子挂载链表；`struct path { mnt, dentry }` 表示名字空间中的具体位置。
 - `task_struct` 持有 `struct fs_struct { root, pwd }`。初始用户任务将两者都设为 `vfs_root`（`/`），`fork` 按值复制给子进程，`execve` 保持不变。
 
-`vfs_path_at()` 与 `user_path_at()` 统一服务 `openat`、`chdir` 和 `execve`：绝对路径从任务的 `root` 开始并忽略 `dirfd`；相对路径在 `AT_FDCWD` 时从 `pwd` 开始，否则从 `dirfd` 对应的已打开目录 `file->path` 开始（无效 `fd` 返回 `-EBADF`，非目录 `fd` 返回 `-ENOTDIR`）。`..` 不会越过任务的 `root`。`execve` 仅接受可读普通文件，目录或流设备返回 `-EACCES`。
+`chdir` 与按路径查询的 `newfstatat` 使用 `user_path_at()` 或 `vfs_path_at()` 取得路径引用，使用后调用 `vfs_path_put()`。它们与 `openat` 采用相同的路径起点规则。绝对路径从任务的 `root` 开始并忽略 `dirfd`。相对路径在 `AT_FDCWD` 时从 `pwd` 开始，否则从 `dirfd` 对应的已打开目录 `file->path` 开始（无效 `fd` 返回 `-EBADF`，非目录 `fd` 返回 `-ENOTDIR`）。`..` 不会越过任务的 `root`。`execve` 仅接受可读普通文件，目录或流设备返回 `-EACCES`。
 
 系统调用继续沿用 Linux RV64 编号与负错误码约定：[fd 表与目录系统调用](../fs/fdtable.c)
 
@@ -36,6 +37,20 @@ RISC-V 默认无盘启动。`make run DISK=路径` 可接入已有的 virtio-blk
 - `mkdirat(dirfd, pathname, mode)`（34）、`unlinkat(dirfd, pathname, flags)`（35，含 `AT_REMOVEDIR`）与 `renameat2(olddirfd, oldpath, newdirfd, newpath, flags)`（276，含 `RENAME_NOREPLACE`）：统一在 VFS 层完成父目录解析、挂载点 `-EBUSY`、跨挂载 `-EXDEV`、`.`/`..` 拦截、目录移入自身子树 `-EINVAL`、目录/非目录覆盖规则与非空目录 `-ENOTEMPTY` 校验；删除仍有活跃打开句柄或工作目录引用的文件/目录时先摘除名字项，待最后一个引用关闭后经 `vfs_close()` / `path_put_locked()` 触发底层 `evict()` 回收。
 
 普通文件的 `read` 和 `write` 按实际传输量推进偏移；对已打开目录调用 `read` 返回 `-EISDIR`。独立打开各有自己的位置，`fork` 继承的 `fd` 共享位置，`execve` 保留 `fd`，`close` 和进程退出释放引用。归档文件首次写入时复制到可写内存，重启后恢复归档内容。当前 `VFS_PATH_MAX`（128 字节，含结尾 `NUL`）同时约束传入路径和 `getcwd` 输出长度；`fs_lock` 为关本地中断自旋锁。
+
+## 磁盘文件的锁与引用
+
+v6.7 允许 MXFS 的查找、创建、枚举和读写回调睡眠。嵌套时按以下顺序取锁，未涉及的位置可以跳过。
+
+1. `file->pos_lock` 保护一次普通文件读写、定位或目录枚举的共享偏移。所有 512 B 分块都在同一次加锁内，`fork` 和 `dup` 保留同一打开对象。管道和套接字沿用各自的流操作。
+2. `mnt->op_lock` 指向 MXFS 已有的实例互斥锁。一次系统调用内，选择追加位置与写入全部分块共同持锁，独立打开的 `O_APPEND` 文件也不会在分块边界互相穿插。回调只调用已持锁的 MXFS 接口。
+3. 短暂取得 `fs_lock` 检查或更新 dentry、挂载关系、路径引用和公开的 inode 大小。设备 I/O 在释放这把自旋锁后进行。运行期设备互斥锁只保护单个扇区或 Flush 请求，不嵌套获取 `fs_lock`。
+
+查找先检查 dentry 缓存。未命中时在 `fs_lock` 内增加父路径引用，释放自旋锁后再等待实例锁。持有实例锁期间重新检查父目录与缓存，完成磁盘操作，成功后在 `fs_lock` 内发布 dentry。只有普通任务走这条可睡眠路径，磁盘操作允许时钟抢占，返回时恢复原中断状态。启动期仅访问尚未发布的私有实例。
+
+MXFS 的已发布目录项在当前版本只增加。普通文件的 `st_blocks` 沿用 VFS 按逻辑长度向上取整的 512 B 扇区数，不能据此计算稀疏文件的实际占用。已有文件的截断、创建子目录、删除与同盘改名返回 `-EROFS`，跨挂载改名仍返回 `-EXDEV`。没有动态卸载接口，测试在所有路径和文件引用释放后才能销毁挂载树。常规 RISC-V 自测继续使用第二个 ramfs，专用 MXFS 测试单独占用设备及挂载点。
+
+[路径和挂载](../fs/vfs.c) · [文件描述符](../fs/fdtable.c) · [MXFS 回调](../fs/mxfs/vfs.c)
 
 ## 标准流、复制与管道
 
@@ -102,7 +117,7 @@ Minux libc 提供带缓冲的 `FILE` 标准流（`stdin`/`stdout`/`stderr`、`fo
 
 ## 块设备与自测
 
-通用层提供直接读 `blk_read`、缓存读 `blk_read_cached` 和扇区写 `blk_write`，参数为起始扇区、扇区数和内核缓冲区。每台设备持有自旋锁与 8 个直接映射的扇区读缓存槽。整个范围在发出 I/O 前检查，对只读设备或未提供写回调的设备调用 `blk_write` 返回 `-EROFS`。零长度读写可从盘尾开始，后端在多扇区传输中途出错时，前面的扇区可能已完成。写入命中缓存槽时，先将槽位标为失效再调用后端写回调；成功则同步更新槽内数据并恢复有效，失败则保持失效以迫使后续缓存读重新向后端取数，未命中的同槽其他扇区不会被驱逐。[块设备实现](../block/block.c)
+通用层提供直接读 `blk_read`、缓存读 `blk_read_cached` 和扇区写 `blk_write`，参数为起始扇区、扇区数和内核缓冲区。每台设备有一把互斥锁与 8 个直接映射的扇区读缓存槽。单核启动和自测的 idle 上下文不等待互斥锁，在关本地中断后检查设备是否独占可用，忙时返回 `-EBUSY`。整个范围在发出 I/O 前检查，对只读设备或未提供写回调的设备调用 `blk_write` 返回 `-EROFS`。零长度读写可从盘尾开始，后端在多扇区传输中途出错时，前面的扇区可能已完成。写入命中缓存槽时，先将槽位标为失效再调用后端写回调；成功则同步更新槽内数据并恢复有效，失败则保持失效以迫使后续缓存读重新向后端取数，未命中的同槽其他扇区不会被驱逐。[块设备实现](../block/block.c)
 
 `blk_write()` 等待写请求完成。文件系统可在一批写入成功后调用 `blk_flush(dev)`，等待设备确认此前已完成的写入持久化。缺少刷新回调时返回 `-ENOTSUP`，后端错误原样传给调用者。
 

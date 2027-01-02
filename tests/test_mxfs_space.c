@@ -90,7 +90,7 @@ static void make_super(const u64 fields[7])
 
 static void write_root_inode(u64 table_block)
 {
-	struct mxfs_inode root;
+	struct mxfs_disk_inode root;
 
 	mxfs_inode_init(&root, MXFS_ROOT_MODE);
 	mxfs_inode_encode(disk.metadata[table_block], &root);

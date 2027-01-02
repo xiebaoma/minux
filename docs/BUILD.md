@@ -17,7 +17,7 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 make run
 ```
 
-构建 `build/minux.elf`，默认从内置 initramfs 启动。`/init` 直接启动 shell。根文件系统使用 ramfs，写入的文件只在本次运行期间有效。可用 `DISK` 将已有镜像接入 QEMU，内核会探测 virtio-blk 设备并只读校验 MXFS 超级块和根 inode。启动不会格式化或挂载该镜像。 [创建并格式化 MXFS 镜像](MXFS.md#创建格式化和探测)
+构建 `build/minux.elf`，默认从内置 initramfs 启动。`/init` 直接启动 shell。根文件系统使用 ramfs。通过 `DISK` 接入有效、可写的 MXFS 镜像后，正式内核会自动挂载到 `/disk`。请确认启动日志出现 `vfs: mounted MXFS on /disk (read-write)`。无盘或挂载失败时 `/disk` 中的文件仅本次运行有效。启动不会格式化镜像。 [创建并格式化 MXFS 镜像](MXFS.md#创建格式化和探测)
 
 常用命令：
 
@@ -73,7 +73,7 @@ make test
 
 依次运行构建检查、MXFS 格式和启动回归、内核自测、串口回归和 QEMU 用户网络测试。块设备测试使用独立的原始扇区镜像。串口回归使用 QEMU 的指令计数时钟验证亚毫秒定时等待。传入 `V=1` 可查看完整日志。
 
-使用 `make test-mxfs` 单独运行格式化、正式内核只读探测、空间管理、inode 和普通文件读写测试。三组持久化测试各用一张临时镜像启动两次，由宿主机独立解析镜像。格式测试还会创建超过 512 MiB 的临时稀疏文件。整个过程不使用开发者的 `DISK`。只有自测内核的专用 MXFS 测试模式会写入临时 MXFS 镜像。详见 [MXFS 回归验证](MXFS.md#回归验证)。
+使用 `make test-mxfs` 单独运行格式化、探测、挂载、空间管理、inode、文件读写、目录与 shell 测试。持久化测试在同一临时镜像上分两次启动，由宿主机独立解析原始数据。格式测试还会创建超过 512 MiB 的临时稀疏文件。正式内核 shell 和自测内核均只写入测试临时镜像，不使用开发者的 `DISK`。详见 [MXFS 回归验证](MXFS.md#回归验证)。
 
 使用 `make test-network` 单独运行网络测试，可传入 `PCAP=build/eth0.pcap` 保存抓包。
 
