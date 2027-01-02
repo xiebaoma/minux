@@ -4,7 +4,7 @@
 
 两种架构都从内置 initramfs 启动。`kernel_init_rootfs()` 调用 `platform_probe_boot_disk()`，将探测结果保存在 `boot_disk`。随后 `rootfs_init()` 将 newc 归档展开为 ramfs，用 `vfs_mount_root()` 建立根挂载，注册 `/dev/console`，挂载 `/proc` 并发布根路径。RISC-V 的 `/init` 带着 `PATH=/bin` 启动 `/bin/sh`。[内核启动](../init/main.c) · [根文件系统初始化](../init/rootfs.c) · [用户态启动](../user/init.S)
 
-RISC-V 默认无盘启动。`make run DISK=路径` 可接入已有的 virtio-blk 镜像。根路径发布后，`mxfs_probe()` 只读校验超级块和根 inode。正式内核再通过 `mxfs_mount()` 校验位图与根目录，成功后把可写实例挂到 `/disk`。无盘或挂载失败时继续启动，`/disk` 保留为易失的 ramfs 目录。启动不格式化磁盘。[MXFS 格式、使用与限制](MXFS.md)
+RISC-V 执行 `make run` 默认挂载 `build/mxfs.img`（首次运行自动创建并格式化 64 MiB MXFS 镜像，后续重启与重编译自动复用）；也可通过 `make run DISK=路径` 接入指定镜像，或通过 `make run DISK=` 无盘启动。根路径发布后，`mxfs_probe()` 只读校验超级块和根 inode。正式内核再通过 `mxfs_mount()` 校验位图与根目录，成功后把可写实例挂到 `/disk`。无盘或挂载失败时继续启动，`/disk` 保留为易失的 ramfs 目录。内核启动不格式化磁盘。[MXFS 格式、使用与限制](MXFS.md)
 
 | 路径 | 来源和用途 |
 |---|---|

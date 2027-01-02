@@ -139,8 +139,15 @@ class BuildSelectionTest(unittest.TestCase):
 
     def test_riscv_disk_child_is_selftest_only(self):
         normal = plan("ARCH=riscv").stdout
+        debug = plan("ARCH=riscv", goal="debug").stdout
+        diskless = plan("ARCH=riscv", "DISK=").stdout
         selftest = plan("ARCH=riscv", "TEST=1").stdout
-        for build in (normal, selftest, plan(goal="all").stdout, plan(goal="debug").stdout):
+        for attached in (normal, debug):
+            self.assertIn('-drive if=none,id=vd0,format=raw,file="build/mxfs.img"', attached)
+            self.assertIn("-device virtio-blk-device,drive=vd0", attached)
+            self.assertIn('tools/mkblankdisk.py --size-mib 64 "build/mxfs.img.tmp"', attached)
+            self.assertIn('build/mkfs.mxfs "build/mxfs.img.tmp"', attached)
+        for build in (diskless, selftest, plan(goal="all").stdout):
             self.assertNotIn("virtio-blk-device", build)
         self.assertIn(" -c user/init.S ", normal)
         self.assertIn(" -c tests/user/init.S ", selftest)
@@ -157,6 +164,7 @@ class BuildSelectionTest(unittest.TestCase):
             self.assertEqual(disk.read_bytes(), bytes(1024 * 1024))
             attached = plan(f"DISK={disk}").stdout
             self.assertIn(f'-drive if=none,id=vd0,format=raw,file="{directory}/blank disk,,1.img"', attached)
+            self.assertNotIn("build/mxfs.img", attached)
 
             disk.write_bytes(b"keep")
             self.assertNotEqual(subprocess.run(create, capture_output=True).returncode, 0)

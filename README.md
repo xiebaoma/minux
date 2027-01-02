@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 Minux is a small Unix-like operating system with a monolithic kernel. It began as a hands-on project to study operating system internals. As Minux grew from a bootable kernel into a system with its own user space, automated regression tests, subsystem design notes, and release checks became part of its development.
 
-The RISC-V port runs in QEMU with an interactive shell, its own libc, a ramfs root, and IPv4 networking with UDP and ICMP Echo. The x86-64 port boots via UEFI to a COM1 shell with an embedded initramfs. On the G31XC-N100, Minux uses an Intel I226-V port for IPv4 networking.
+The RISC-V port runs in QEMU with an interactive shell, its own libc, a ramfs root, a persistent MXFS filesystem mounted on `/disk`, and IPv4 networking with UDP and ICMP Echo. The x86-64 port boots via UEFI to a COM1 shell with an embedded initramfs. On the G31XC-N100, Minux uses an Intel I226-V port for IPv4 networking.
 
 ![Minux x86-64 running on the G31XC-N100 via COM1 serial console](docs/images/g31xc-n100-serial-shell.jpg)
 

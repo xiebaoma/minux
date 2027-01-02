@@ -4,7 +4,9 @@
 
 ## 创建、格式化和探测
 
-在仓库根目录执行以下命令。选用尚不存在的路径，避免和已有镜像混淆。
+直接执行 `make run` 时，若 `build/mxfs.img` 尚不存在，构建脚本会自动创建并格式化一张 64 MiB 默认镜像并挂载到 `/disk`，后续关机、重启和重新编译均原样复用该镜像。
+
+如需单独创建和管理自定义路径的镜像，可在仓库根目录执行以下命令（选用尚不存在的路径，避免和已有镜像混淆）：
 
 ```sh
 make mkfs.mxfs
@@ -13,7 +15,7 @@ build/mkfs.mxfs demo.img
 make run DISK=demo.img
 ```
 
-`make mkfs.mxfs` 使用宿主机 C 编译器构建工具。创建镜像、格式化和启动是三个独立操作。`make`、`make run` 及重启都不会格式化镜像。上例启动成功时会打印布局和挂载结果。
+`make mkfs.mxfs` 使用宿主机 C 编译器构建工具。对已有镜像而言，`make`、`make run` 及重启都不会重新格式化或覆盖已有数据。上例启动成功时会打印布局和挂载结果。
 
 ```text
 mxfs: v1 blocks=16384 inodes=4096 block_size=4096 inode_size=256 root_ino=1

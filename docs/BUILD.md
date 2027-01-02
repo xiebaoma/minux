@@ -17,16 +17,17 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 make run
 ```
 
-构建 `build/minux.elf`，默认从内置 initramfs 启动。`/init` 直接启动 shell。根文件系统使用 ramfs。通过 `DISK` 接入有效、可写的 MXFS 镜像后，正式内核会自动挂载到 `/disk`。请确认启动日志出现 `vfs: mounted MXFS on /disk (read-write)`。无盘或挂载失败时 `/disk` 中的文件仅本次运行有效。启动不会格式化镜像。 [创建并格式化 MXFS 镜像](MXFS.md#创建格式化和探测)
+构建 `build/minux.elf` 并在 QEMU 中启动。首次运行时若未指定 `DISK`，构建脚本会自动在 `build/mxfs.img` 创建并格式化一张 64 MiB 的 MXFS 数据盘，正式内核自动将其可写挂载到 `/disk`（启动日志显示 `vfs: mounted MXFS on /disk (read-write)`）；后续重启、关机再启动及修改代码重新构建均会直接复用已有 `build/mxfs.img`，不会覆盖盘上数据（执行 `make clean` 会随 `build/` 一并清理）。若传入 `DISK=/path/to/data.img` 则使用指定镜像；传入空值 `DISK=` 则无盘启动，此时 `/disk` 为仅本次运行有效的 `ramfs`。 [MXFS 磁盘格式与使用](MXFS.md#创建格式化和探测)
 
 常用命令：
 
 | 命令 | 说明 |
 |---|---|
 | `make` | 构建带 initramfs 的内核 |
+| `make run` | 启动 RISC-V QEMU，默认创建/复用 `build/mxfs.img` 并挂载到 `/disk` |
 | `make mkfs.mxfs` | 单独构建宿主机格式化工具 `build/mkfs.mxfs` |
 | `make fsck.mxfs` | 单独构建宿主机只读一致性检查工具 `build/fsck.mxfs` |
-| `make run DISK=/path/to/data.img` | 接入指定的原始块设备镜像 |
+| `make run DISK=/path/to/data.img` | 接入指定的原始块设备镜像替代默认 `build/mxfs.img` |
 | `make run DISK=` | 不挂数据盘，仅使用内存文件系统启动 |
 | `make run NET=1` | 启用 QEMU 用户网络（`eth0`：`10.0.2.15/24`，网关 `10.0.2.2`） |
 | `make run UDP_PORT=42001` | 启用网络，将宿主机 `127.0.0.1:42001` UDP 转发到 Minux 同端口 |

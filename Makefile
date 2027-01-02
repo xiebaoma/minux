@@ -74,7 +74,16 @@ OBJS := $(patsubst %,$(BUILD)/%.o,$(basename $(SRCS)))
 $(BUILD)/$(ARCH_DIR)/tests/%.o: CPPFLAGS += -Itests
 
 BLOCK_FIXTURE := $(BUILD)/block-test.img
+MXFS_DISK := $(ARCH_BUILD_DIR)/mxfs.img
+MXFS_DISK_MIB ?= 64
+ifeq ($(TEST),1)
 DISK ?=
+else
+DISK ?= $(MXFS_DISK)
+endif
+ifeq ($(DISK),$(MXFS_DISK))
+DEFAULT_DISK_PREREQ := $(MXFS_DISK)
+endif
 COMMA := ,
 NET ?= 0
 PCAP ?=
@@ -258,13 +267,23 @@ $(BUILD)/%.o: %.S Makefile $(ARCH_CONFIG)
 
 $(OBJS): $(KERNEL_CONFIG_HEADER)
 
-# DISK 只作为 QEMU 的输入路径，避免 make 把它当作构建目标。
-run: $(KERNEL)
+# 默认数据盘只在缺失时自动创建并格式化，后续重编译、关机与重启均原样复用。
+$(MXFS_DISK): | $(MKFS_MXFS) tools/mkblankdisk.py
+	@if [ ! -f "$@" ]; then \
+		mkdir -p "$(@D)"; \
+		rm -f "$@.tmp"; \
+		python3 tools/mkblankdisk.py --size-mib $(MXFS_DISK_MIB) "$@.tmp"; \
+		$(MKFS_MXFS) "$@.tmp"; \
+		mv "$@.tmp" "$@"; \
+	fi
+
+# 自定义 DISK 只作为 QEMU 的输入路径，避免带空格或特殊前缀的路径被当作构建目标。
+run: $(KERNEL) $(DEFAULT_DISK_PREREQ)
 	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS)
 
 # 启动后暂停，等待 GDB 连接 localhost:1234
-debug: $(KERNEL)
+debug: $(KERNEL) $(DEFAULT_DISK_PREREQ)
 	$(PREPARE_PCAP)
 	$(QEMU) $(QEMUFLAGS) $(QEMU_DEBUG_FLAGS)
 

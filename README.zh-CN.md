@@ -6,7 +6,7 @@
 
 Minux 是一个采用宏内核设计的小型类 Unix 操作系统。项目最初是为了动手学习和研究操作系统的内部机制。随着 Minux 从一个能启动的内核发展成自带用户态环境的系统，开发也逐步走向工程化，建立了自动化回归测试，编写了设计文档，并为各版本记录了验收标准和结果。
 
-RISC-V 版本可以在 QEMU 中进入交互式 shell，提供自带的 libc、ramfs 根文件系统，以及支持 UDP 和 ICMP Echo 的 IPv4 网络。x86-64 版本通过 UEFI 启动，从内置 initramfs 进入 COM1 串口 shell。在 G31XC-N100 工控机上，Minux 可以通过 Intel I226-V 网口与 Mac 双向 `ping`，用 `udpcat` 收发 UDP 数据报。
+RISC-V 版本可以在 QEMU 中进入交互式 shell，提供自带的 libc、ramfs 根文件系统、默认挂载在 `/disk` 的持久化 MXFS 文件系统，以及支持 UDP 和 ICMP Echo 的 IPv4 网络。x86-64 版本通过 UEFI 启动，从内置 initramfs 进入 COM1 串口 shell。在 G31XC-N100 工控机上，Minux 可以通过 Intel I226-V 网口与 Mac 双向 `ping`，用 `udpcat` 收发 UDP 数据报。
 
 ![Minux x86-64 在 G31XC-N100 实机上运行并通过 COM1 串口连接 macOS](docs/images/g31xc-n100-serial-shell.jpg)
 
