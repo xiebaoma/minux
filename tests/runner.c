@@ -71,6 +71,14 @@ static void parse_bootargs(void)
 		mxfs_test = test_mxfs_lifecycle;
 	else if (strcmp(mode, "mxfs-shutdown") == 0)
 		mxfs_test = test_mxfs_shutdown;
+	else if (strcmp(mode, "mxfs-persist-boot1") == 0)
+		mxfs_test = test_mxfs_persist_boot1;
+	else if (strcmp(mode, "mxfs-persist-boot2") == 0)
+		mxfs_test = test_mxfs_persist_boot2;
+	else if (strcmp(mode, "mxfs-shutdown-flush-fail") == 0)
+		mxfs_test = test_mxfs_shutdown_flush_fail;
+	else if (strcmp(mode, "mxfs-reboot-flush-fail") == 0)
+		mxfs_test = test_mxfs_reboot_flush_fail;
 	else if (strcmp(mode, "mxfs-vfs-write") == 0)
 		mxfs_test = test_mxfs_vfs_write;
 	else if (strcmp(mode, "mxfs-vfs-readback") == 0)

@@ -6,7 +6,7 @@ Minux 支持 RISC-V（默认）和 x86-64 两种架构，均内置带 shell 的 
 
 通用工具：GNU Make、`cpio`（支持 `-o -H newc`）、Python 3。
 
-- **RISC-V**：RISC-V 交叉编译工具链、`qemu-system-riscv64`。构建 `mkfs.mxfs` 或运行完整回归还需宿主机 C 编译器（默认 `cc`，可用 `HOSTCC` 指定）。
+- **RISC-V**：RISC-V 交叉编译工具链、`qemu-system-riscv64`。构建 `mkfs.mxfs`、`fsck.mxfs` 或运行完整回归还需宿主机 C 编译器（默认 `cc`，可用 `HOSTCC` 指定）。
 - **x86-64**：`clang`、`zig`（使用 `zig lld-link`、`zig ld.lld`、`zig ar`；也可通过 `UEFI_LD` / `X86_LD` / `X86_AR` 指定独立工具）、`mtools`、`qemu-system-x86_64` 及 OVMF 固件
 
 ## 在 QEMU 上启动
@@ -24,7 +24,8 @@ make run
 | 命令 | 说明 |
 |---|---|
 | `make` | 构建带 initramfs 的内核 |
-| `make mkfs.mxfs` | 单独构建宿主机工具 `build/mkfs.mxfs` |
+| `make mkfs.mxfs` | 单独构建宿主机格式化工具 `build/mkfs.mxfs` |
+| `make fsck.mxfs` | 单独构建宿主机只读一致性检查工具 `build/fsck.mxfs` |
 | `make run DISK=/path/to/data.img` | 接入指定的原始块设备镜像 |
 | `make run DISK=` | 不挂数据盘，仅使用内存文件系统启动 |
 | `make run NET=1` | 启用 QEMU 用户网络（`eth0`：`10.0.2.15/24`，网关 `10.0.2.2`） |
@@ -73,7 +74,7 @@ make test
 
 依次运行构建检查、MXFS 格式和启动回归、内核自测、串口回归和 QEMU 用户网络测试。块设备测试使用独立的原始扇区镜像。串口回归使用 QEMU 的指令计数时钟验证亚毫秒定时等待。传入 `V=1` 可查看完整日志。
 
-使用 `make test-mxfs` 单独运行格式化、探测、挂载、空间管理、inode、文件读写、目录与 shell 测试。持久化测试使用同一临时镜像多次启动，覆盖删除后重建和持有无名文件关机，由宿主机独立解析原始数据。格式测试还会创建超过 512 MiB 的临时稀疏文件。正式内核 shell 和自测内核均只写入测试临时镜像，不使用开发者的 `DISK`。详见 [MXFS 回归验证](MXFS.md#回归验证)。
+使用 `make test-fsck-mxfs` 在宿主机上单独运行 `fsck.mxfs` 合法与损坏镜像自动化测试；使用 `make test-mxfs` 运行包含 `test-fsck-mxfs` 在内的完整 MXFS 回归，覆盖格式化、探测、挂载、空间管理、inode、文件读写、目录、同步与关机故障注入，以及同一临时镜像上的多次冷启动与真实内核 `reboot` 持久化验证（每次 QEMU 退出后执行 `fsck.mxfs` 检查）。格式测试还会创建超过 512 MiB 的临时稀疏文件。正式内核 shell 和自测内核均只写入测试临时镜像，不使用开发者的 `DISK`。详见 [MXFS 回归验证](MXFS.md#回归验证)。
 
 使用 `make test-network` 单独运行网络测试，可传入 `PCAP=build/eth0.pcap` 保存抓包。
 

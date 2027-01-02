@@ -95,6 +95,18 @@ class MxfsTest(unittest.TestCase):
             self.assertIn(error, result.stderr)
         return result.stdout
 
+    def fsck(self, expect_ok=True):
+        before = digest(self.disk)
+        result = subprocess.run([FSCK, self.disk], capture_output=True, text=True)
+        self.assertEqual(digest(self.disk), before, "fsck.mxfs modified the raw image")
+        if expect_ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Filesystem is clean.", result.stdout)
+        else:
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("ERROR:", result.stderr)
+        return result
+
     def boot_command(self, kernel, driver=None):
         filename = (driver or str(self.disk)).replace(",", ",,")
         return [arg.replace("@KERNEL@", kernel).replace("@IMAGE@", filename) for arg in QEMU]
@@ -312,6 +324,7 @@ class MxfsTest(unittest.TestCase):
             self.assertIn("Minux: power off" if phase == "shutdown" else
                           "[       OK ] mxfs persistence", log)
             self.check_lifecycle(self.disk.read_bytes(), phase == "shutdown")
+            self.fsck()
         self.boot(layout_log(256, 64, 2, 3, 7), mounted=True)
 
     def check_lifecycle(self, image, removed):
@@ -382,6 +395,7 @@ class MxfsTest(unittest.TestCase):
             self.assertNotIn("[  FAILED  ]", log, log)
             self.assertIn("[       OK ] mxfs persistence", log)
             files = self.check_namespace(self.disk.read_bytes(), count)
+            self.fsck()
             if before:
                 self.assertEqual(files[:-1], before)
             before = files
@@ -452,7 +466,15 @@ class MxfsTest(unittest.TestCase):
         command = self.boot_command(KERNEL)
         start = command.index("-drive")
         self.assertEqual(command[start + 2:start + 4], ["-device", "virtio-blk-device,drive=vd0"])
-        run_qemu(command[:start] + command[start + 4:], False, check, shutdown=b"poweroff\n")
+        captured = {}
+
+        def wrap(console):
+            check(console)
+            captured["console"] = console
+
+        run_qemu(command[:start] + command[start + 4:], False, wrap, shutdown=b"poweroff\n")
+        self.assertIn(b"Minux: power off", captured["console"].output)
+        self.assertNotIn(b"Filesystem sync failed", captured["console"].output)
 
     def test_shell_mount(self):
         self.blank(256 * BLOCK)
@@ -488,6 +510,7 @@ class MxfsTest(unittest.TestCase):
                     self.assertIn(expected, output)
 
         run_qemu(self.boot_command(KERNEL), False, check, shutdown=b"poweroff\n")
+        self.fsck()
         # A corrupt record must prevent writable mounting even with a valid superblock.
         raw = bytearray(self.disk.read_bytes())
         root = unpack_inode(raw[3 * BLOCK:3 * BLOCK + INODE_SIZE])
@@ -602,7 +625,185 @@ class MxfsTest(unittest.TestCase):
                 self.disk.write_bytes(SUPER.pack(*fields).ljust(16 * BLOCK, b"\0"))
                 self.boot(["mxfs: " + error])
 
+    def test_shutdown_sync_and_faults(self):
+        # 1. Healthy filesystem entering shutdown, then final Flush itself fails inside vfs_sync_all()
+        #    for both poweroff and reboot: logs clear error and still completes hardware op.
+        for mode, banner, extra in (
+            ("mxfs-shutdown-flush-fail", "Minux: power off", []),
+            ("mxfs-reboot-flush-fail", "Minux: reboot", ["-no-reboot"]),
+        ):
+            with self.subTest(mode=mode):
+                self.blank(64 * BLOCK)
+                self.mkfs()
+                cmd = self.boot_command(TEST_KERNEL) + ["-append", f"minux.test={mode}"] + extra
+                run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+                log = run.stdout.decode(errors="replace")
+                self.assertEqual(run.returncode, 0, log)
+                self.assertIn("mxfs: filesystem sync failed (-5)", log)
+                self.assertIn("Filesystem sync failed (-5), data loss possible", log)
+                self.assertIn(banner, log)
+
+        # 2. Filesystem already frozen before shutdown (one-shot flush error consumed during runtime):
+        #    both poweroff and reboot must NOT report sync success even though device flush recovered.
+        conf = self.disk.with_suffix(".conf")
+        for action, banner, extra in (
+            (b"poweroff\n", b"Minux: power off", []),
+            (b"reboot\n", b"Minux: reboot", ["-no-reboot"]),
+        ):
+            with self.subTest(frozen_action=action):
+                self.blank(64 * BLOCK)
+                self.mkfs()
+                conf.write_text('[inject-error]\nevent = "none"\niotype = "flush"\nerrno = "5"\nonce = "on"\n')
+                holder = {}
+
+                def freeze_before_shutdown(console):
+                    prompt = console.wait_for(PROMPT).end()
+                    self.assertIn(b"vfs: mounted MXFS on /disk (read-write)", console.output)
+                    _, prompt = console.command(b"echo trigger > /disk/bad", prompt)
+                    holder["console"] = console
+
+                cmd = self.boot_command(KERNEL, driver=f"blkdebug:{conf}:{self.disk}") + extra
+                run_qemu(cmd, False, freeze_before_shutdown, shutdown=action)
+                out = holder["console"].output
+                self.assertIn(b"mxfs: filesystem sync failed (-5)", out)
+                self.assertIn(b"Filesystem sync failed (-5), data loss possible", out)
+                self.assertIn(banner, out)
+
+        # 3. Reclamation failure while releasing the last reference to an unlinked file during shutdown.
+        self.blank(64 * BLOCK)
+        self.mkfs()
+
+        def prepare_victim(console):
+            prompt = console.wait_for(PROMPT).end()
+            _, prompt = console.command(b"echo rm /disk/script > /disk/script", prompt)
+            console.command(b"echo poweroff >> /disk/script", prompt)
+
+        run_qemu(self.boot_command(KERNEL), False, prepare_victim, shutdown=b"poweroff\n")
+        self.fsck()
+
+        # Sector 8 is block 1 (block bitmap). Unlinking only updates directory data + inode table;
+        # shutdown delayed reclamation is the first operation to write block 1 to free the data block.
+        conf.write_text('[inject-error]\nevent = "none"\niotype = "write"\nerrno = "5"\nsector = "8"\n')
+        holder = {}
+
+        def fail_shutdown_reclaim(console):
+            console.wait_for(PROMPT)
+            holder["console"] = console
+
+        run_qemu(
+            self.boot_command(KERNEL, driver=f"blkdebug:{conf}:{self.disk}"),
+            False,
+            fail_shutdown_reclaim,
+            shutdown=b"sh < /disk/script\n",
+        )
+        out = holder["console"].output
+        self.assertIn(b"mxfs: cannot reclaim inode 2 (-5), filesystem frozen", out)
+        self.assertIn(b"mxfs: filesystem sync failed (-5)", out)
+        self.assertIn(b"Filesystem sync failed (-5), data loss possible", out)
+        self.assertIn(b"Minux: power off", out)
+
+    def test_cross_boot_persistence(self):
+        # 512 blocks (2 MiB, 128 inodes: bmap=1, imap=2, table=3..10, data_start=11).
+        self.blank(512 * BLOCK)
+        self.mkfs()
+        self.fsck()
+
+        def count_allocated_bits(block_idx, valid_bits):
+            raw = self.disk.read_bytes()[block_idx * BLOCK:(block_idx + 1) * BLOCK]
+            return sum((raw[i // 8] >> (i % 8)) & 1 for i in range(valid_bits))
+
+        # Boot 1: multi-level dirs, multi-block file + overwrite + append, truncate-to-zero,
+        # sparse file, external extent leaf file, deletes, and open unlinked file + deleted dir at poweroff.
+        cmd1 = self.boot_command(TEST_KERNEL) + ["-append", "minux.test=mxfs-persist-boot1"]
+        run1 = subprocess.run(cmd1, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        log1 = run1.stdout.decode(errors="replace")
+        self.assertEqual(run1.returncode, 0, log1)
+        self.assertNotIn("[  FAILED  ]", log1, log1)
+        self.assertNotIn("Filesystem sync failed", log1, log1)
+        self.assertIn("Minux: power off", log1)
+        self.fsck()
+
+        # Verify external extent leaf file actually upgraded to depth=1 on disk.
+        img1 = self.disk.read_bytes()
+        depth1_found = False
+        for ino in range(1, 129):
+            if (img1[2 * BLOCK + (ino - 1) // 8] >> ((ino - 1) % 8)) & 1:
+                parsed = unpack_inode(img1[3 * BLOCK + (ino - 1) * INODE_SIZE:
+                                           3 * BLOCK + ino * INODE_SIZE])
+                if parsed["extent_hdr"][2] == 1:
+                    depth1_found = True
+                    self.assertEqual(parsed["blocks"], 13)
+        self.assertTrue(depth1_found, "expected depth=1 external extent leaf inode")
+
+        used_blocks_1 = count_allocated_bits(1, 512)
+        used_inodes_1 = count_allocated_bits(2, 128)
+
+        # Boot 2: reuse the exact same raw image without reformatting; verify byte-for-byte contents,
+        # sparse holes, deleted visibility, reuse of freed inodes/blocks, modify files, and poweroff.
+        cmd2 = self.boot_command(TEST_KERNEL) + ["-append", "minux.test=mxfs-persist-boot2"]
+        run2 = subprocess.run(cmd2, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        log2 = run2.stdout.decode(errors="replace")
+        self.assertEqual(run2.returncode, 0, log2)
+        self.assertNotIn("[  FAILED  ]", log2, log2)
+        self.assertNotIn("Filesystem sync failed", log2, log2)
+        self.assertIn("Minux: power off", log2)
+        self.fsck()
+
+        # Boot 2 removed 1 empty dir and created 2 files (+1 net inode) and wrote 3 new data blocks.
+        self.assertEqual(count_allocated_bits(2, 128), used_inodes_1 + 1)
+        self.assertEqual(count_allocated_bits(1, 512), used_blocks_1 + 3)
+        # Reclaimed inodes from Boot 1 left holes below the highest allocated inode that remain valid/reusable;
+        # fsck already verified zero duplicate allocations and exact bitmap consistency.
+
+        # Boot 3 -> real kernel `reboot` -> Boot 4 inside the SAME QEMU instance using release KERNEL,
+        # followed by clean poweroff and final host fsck.mxfs verification.
+        def real_reboot_session(console):
+            console.deadline += 20
+            prompt = console.wait_for(PROMPT).end()
+            self.assertIn(b"vfs: mounted MXFS on /disk (read-write)", console.output)
+            out, prompt = console.command(b"cat /disk/app/zeroed.txt", prompt)
+            self.assertIn(b"\r\nboot2-line\r\n", out)
+            ck1, prompt = console.command(b"cksum /disk/app/src/core/multi.bin", prompt)
+            self.assertIn(b" 13321 /disk/app/src/core/multi.bin", ck1)
+
+            for c in (
+                b"mkdir -p /disk/app/after_reboot",
+                b"echo warm-reboot-ok > /disk/app/after_reboot/note.txt",
+                b"echo boot3-append >> /disk/app/zeroed.txt",
+                b"rm /disk/app/reused2.dat",
+            ):
+                _, prompt = console.command(c, prompt)
+
+            # Trigger real kernel reboot (prepare_shutdown -> vfs_sync_all -> sbi_reboot) without restarting QEMU.
+            console.send(b"reboot\n")
+            reboot_mark = console.wait_for(rb"Minux: reboot", prompt).end()
+            self.assertNotIn(b"Filesystem sync failed", console.output[prompt:reboot_mark])
+            remount_mark = console.wait_for(rb"vfs: mounted MXFS on /disk \(read-write\)", reboot_mark).end()
+            prompt = console.wait_for(PROMPT, remount_mark).end()
+
+            out, prompt = console.command(b"cat /disk/app/after_reboot/note.txt", prompt)
+            self.assertIn(b"\r\nwarm-reboot-ok\r\n", out)
+            out, prompt = console.command(b"cat /disk/app/zeroed.txt", prompt)
+            self.assertIn(b"\r\nboot2-line\r\nboot3-append\r\n", out)
+            out, prompt = console.command(b"cat /disk/app/reused2.dat", prompt)
+            self.assertIn(b"cat: /disk/app/reused2.dat: open failed", out)
+            ck2, prompt = console.command(b"cksum /disk/app/src/core/multi.bin", prompt)
+            self.assertEqual(ck1.strip(), ck2.strip())
+            _, prompt = console.command(b"echo post-reboot-final >> /disk/app/after_reboot/note.txt", prompt)
+
+        run_qemu(self.boot_command(KERNEL), False, real_reboot_session, shutdown=b"poweroff\n")
+        self.fsck()
+
+        # Final cold boot readback after poweroff + final fsck.mxfs check.
+        def final_readback(console):
+            prompt = console.wait_for(PROMPT).end()
+            out, _ = console.command(b"cat /disk/app/after_reboot/note.txt", prompt)
+            self.assertIn(b"\r\nwarm-reboot-ok\r\npost-reboot-final\r\n", out)
+
+        run_qemu(self.boot_command(KERNEL), False, final_readback, shutdown=b"poweroff\n")
+        self.fsck()
+
 
 if __name__ == "__main__":
-    MKFS, KERNEL, TEST_KERNEL, *QEMU = sys.argv[1:]
+    MKFS, FSCK, KERNEL, TEST_KERNEL, *QEMU = sys.argv[1:]
     unittest.main(argv=sys.argv[:1], verbosity=2)

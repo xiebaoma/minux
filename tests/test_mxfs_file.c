@@ -448,6 +448,32 @@ static void faults(void)
 	check(mxfs_file_write(fs, 2, 9, data, 1) == -EIO && frozen(fs),
 	      "partial data sector write freezes instance");
 	mxfs_destroy(fs);
+
+	/* 升级外部叶子时的叶子块 Flush 失败：冻结实例，不得盲目释放可能已被引用的块。 */
+	fs = new_file(12);
+	check(sparse_run(fs, 0, 7), "prepare promotion leaf flush failure");
+	disk.bad_flush = disk.flushes + 4;
+	check(mxfs_file_write(fs, 2, AT(14), data, 1) == -ETIMEDOUT && frozen(fs) &&
+	      (disk.blocks[1][(FIRST + 7) / 8] & (1U << ((FIRST + 7) % 8))) &&
+	      (disk.blocks[1][(FIRST + 8) / 8] & (1U << ((FIRST + 8) % 8))),
+	      "failed external leaf flush freezes without freeing blocks");
+	mxfs_destroy(fs);
+
+	/* mxfs_sync：正常刷盘、Flush 失败冻结、已冻结实例保持冻结且不再发 I/O。 */
+	check(mxfs_sync(NULL) == -EINVAL, "reject NULL mxfs_sync");
+	fs = new_file(4);
+	unsigned int writes_before = disk.writes, flushes_before = disk.flushes;
+	check(!mxfs_sync(fs) && disk.writes == writes_before &&
+	      disk.flushes == flushes_before + 1,
+	      "mxfs_sync flushes once without rewriting clean blocks");
+	disk.bad_flush = disk.flushes + 1;
+	check(mxfs_sync(fs) == -ETIMEDOUT && frozen(fs),
+	      "mxfs_sync propagates flush error and freezes filesystem");
+	disk.bad_flush = 0;
+	flushes_before = disk.flushes;
+	check(mxfs_sync(fs) == -EIO && disk.flushes == flushes_before && frozen(fs),
+	      "mxfs_sync keeps frozen state and issues no further flush");
+	mxfs_destroy(fs);
 }
 
 /* 独立字节数组作为参照，覆盖跳写、重复覆盖以及一次请求混合空洞和已有映射。 */
@@ -653,6 +679,27 @@ static void directory_faults(void)
 		mutex_unlock(&fs->lock);
 		mxfs_destroy(fs);
 	}
+
+	/* 目录数据块读取失败：传播 -EIO 且不冻结实例，恢复后仍可正常查找与枚举。 */
+	struct mxfs *fs = new_file(4);
+	if (!fs)
+		return;
+	mutex_lock(&fs->lock);
+	check(!mxfs_dir_open_locked(fs, 1, "item", 4, REG, &e) && e.created,
+	      "create directory entry for directory block read error test");
+	struct dir_context ctx = { .pos = 2 };
+	disk.bad_read = FIRST * SECTORS + 3;
+	check(mxfs_dir_open_locked(fs, 1, "item", 4, 0, &e) == -EIO &&
+	      mxfs_dir_open_locked(fs, 1, "other", 5, REG, &e) == -EIO &&
+	      mxfs_dir_iterate_locked(fs, 1, 1, &ctx) == -EIO &&
+	      mxfs_dir_remove_locked(fs, 1, "item", 4, 3, false) == -EIO &&
+	      !fs->failed,
+	      "directory data block read errors propagate without freezing");
+	disk.bad_read = ULLONG_MAX;
+	check(!mxfs_dir_open_locked(fs, 1, "item", 4, 0, &e) && e.ino == 3,
+	      "directory remains usable after transient data block read failure");
+	mutex_unlock(&fs->lock);
+	mxfs_destroy(fs);
 }
 
 static void reclaim_faults(void)
@@ -967,10 +1014,129 @@ static void failed_reclaim(void *arg)
 	      disk.flushes == disk.bad_flush, "frozen mount rejects warm cache hits after failed evict");
 }
 
+/* 第二块最小 5 块内存盘，用于验证 vfs_sync_all 跨多挂载点同步与错误保留。 */
+static struct {
+	struct block_device dev;
+	u8 blocks[5][B];
+	unsigned int flushes;
+	bool fail_flush;
+} mini_disk;
+
+static int mini_read(struct block_device *dev, u64 sector, void *dst)
+{
+	(void)dev;
+	memcpy(dst, mini_disk.blocks[sector / SECTORS] + sector % SECTORS * BLK_SECTOR_SIZE,
+	       BLK_SECTOR_SIZE);
+	return 0;
+}
+
+static int mini_write(struct block_device *dev, u64 sector, const void *src)
+{
+	(void)dev;
+	memcpy(mini_disk.blocks[sector / SECTORS] + sector % SECTORS * BLK_SECTOR_SIZE,
+	       src, BLK_SECTOR_SIZE);
+	return 0;
+}
+
+static int mini_flush(struct block_device *dev)
+{
+	(void)dev;
+	mini_disk.flushes++;
+	return mini_disk.fail_flush ? -EIO : 0;
+}
+
+static void format_mini_disk(void)
+{
+	struct mxfs_disk_inode root;
+
+	memset(&mini_disk, 0, sizeof(mini_disk));
+	mini_disk.dev.sectors = 5 * SECTORS;
+	mini_disk.dev.read_sector = mini_read;
+	mini_disk.dev.write_sector = mini_write;
+	mini_disk.dev.flush = mini_flush;
+
+	mxfs_put_le32(mini_disk.blocks[0] + MXFS_SB_MAGIC, MXFS_MAGIC);
+	mxfs_put_le32(mini_disk.blocks[0] + MXFS_SB_VERSION, MXFS_VERSION);
+	mxfs_put_le32(mini_disk.blocks[0] + MXFS_SB_BLOCK_SIZE, B);
+	mxfs_put_le32(mini_disk.blocks[0] + MXFS_SB_INODE_SIZE, MXFS_INODE_SIZE);
+	mxfs_put_le64(mini_disk.blocks[0] + MXFS_SB_BLOCK_COUNT, 5);
+	mxfs_put_le64(mini_disk.blocks[0] + MXFS_SB_INODE_COUNT, 1);
+	mxfs_put_le64(mini_disk.blocks[0] + MXFS_SB_BLOCK_BITMAP_START, 1);
+	mxfs_put_le64(mini_disk.blocks[0] + MXFS_SB_INODE_BITMAP_START, 2);
+	mxfs_put_le64(mini_disk.blocks[0] + MXFS_SB_INODE_TABLE_START, 3);
+	mxfs_put_le64(mini_disk.blocks[0] + MXFS_SB_DATA_START, 4);
+	mxfs_put_le64(mini_disk.blocks[0] + MXFS_SB_ROOT_INO, MXFS_ROOT_INO);
+
+	memset(mini_disk.blocks[1], 0xff, B);
+	mini_disk.blocks[1][0] = 0xef;
+	memset(mini_disk.blocks[2], 0xff, B);
+	mxfs_inode_init(&root, MXFS_ROOT_MODE);
+	mxfs_inode_encode(mini_disk.blocks[3], &root);
+}
+
+static void sync_mounts_worker(void *arg)
+{
+	(void)arg;
+	struct path mnt2_pt, mnt2_root;
+
+	/* 1. 当前 /disk 已在 failed_reclaim 中冻结，再挂第二个正常 MXFS 实例：
+	 *    vfs_sync_all 必须返回 -EIO，同时继续刷新第二个正常实例。 */
+	format_mini_disk();
+	check(!vfs_mkdir_path(&vfs_root, &vfs_root, "/tmp/mnt2", 0755) &&
+	      !path_walk(&vfs_root, &vfs_root, "/tmp/mnt2", 0, &mnt2_pt) &&
+	      !mxfs_mount(&mini_disk.dev, &mnt2_pt) &&
+	      !path_walk(&vfs_root, &vfs_root, "/tmp/mnt2", 0, &mnt2_root),
+	      "mount second MXFS instance for multi-mount vfs_sync_all");
+
+	unsigned int d1_flushes = disk.flushes;
+	mini_disk.flushes = 0;
+	check(vfs_sync_all() == -EIO && disk.flushes == d1_flushes && mini_disk.flushes == 1,
+	      "vfs_sync_all preserves frozen mount error and still syncs healthy sibling mount");
+
+	/* 2. 第二个实例自身 Flush 失败时，同样传播错误并进入冻结态。 */
+	mini_disk.fail_flush = true;
+	check(vfs_sync_all() == -EIO && mini_disk.flushes == 2,
+	      "vfs_sync_all propagates flush failure on second mount");
+	mini_disk.fail_flush = false;
+	check(vfs_sync_all() == -EIO && mini_disk.flushes == 2,
+	      "frozen second mount stays frozen on subsequent vfs_sync_all");
+
+	vfs_umount_tree(mnt2_root.mnt);
+	/* 重新挂载健康的第二个实例，后面在卸载冻结的 /disk 后验证正常同步。 */
+	format_mini_disk();
+	check(!mxfs_mount(&mini_disk.dev, &mnt2_pt) &&
+	      !path_walk(&vfs_root, &vfs_root, "/tmp/mnt2", 0, &mnt2_root),
+	      "remount clean MXFS instance");
+	mini_disk.flushes = 0;
+	check(vfs_sync_all() == -EIO && mini_disk.flushes == 1,
+	      "clean mount flushes even when earlier mount is frozen");
+	vfs_umount_tree(mnt2_root.mnt);
+	check(!vfs_unlink_path(&vfs_root, &vfs_root, "/tmp/mnt2", AT_REMOVEDIR) &&
+	      !mini_disk.dev.claimed, "cleanup second MXFS mountpoint");
+}
+
+static void sync_healthy_worker(void *arg)
+{
+	(void)arg;
+	struct path mnt_pt, mnt_root;
+
+	check(!vfs_sync_all(), "vfs_sync_all succeeds with only ramfs and procfs mounted");
+	format_mini_disk();
+	check(!path_walk(&vfs_root, &vfs_root, "/disk", 0, &mnt_pt) &&
+	      !mxfs_mount(&mini_disk.dev, &mnt_pt) &&
+	      !path_walk(&vfs_root, &vfs_root, "/disk", 0, &mnt_root),
+	      "mount healthy MXFS for clean vfs_sync_all");
+	mini_disk.flushes = 0;
+	check(!vfs_sync_all() && mini_disk.flushes == 1,
+	      "vfs_sync_all flushes healthy MXFS mount and returns 0");
+	vfs_umount_tree(mnt_root.mnt);
+}
+
 static void mounted_files(void)
 {
 	struct mount_test test = { 0 };
 
+	workers(sync_healthy_worker, NULL, 1);
 	if (path_walk(&vfs_root, &vfs_root, "/disk", 0, &test.mountpoint)) {
 		check(false, "find memory disk mountpoint");
 		return;
@@ -993,6 +1159,7 @@ static void mounted_files(void)
 	workers(race_truncate, &test, 2);
 	check(test.ok && test.next == 2, "append sees new EOF after concurrent truncate");
 	workers(failed_reclaim, &test, 1);
+	workers(sync_mounts_worker, NULL, 1);
 	vfs_umount_tree(test.root.mnt);
 	check(!disk.dev.claimed, "quiescent teardown releases device");
 }

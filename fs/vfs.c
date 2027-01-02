@@ -173,11 +173,12 @@ int vfs_mount_root(struct inode *root, void (*release)(struct inode *), struct p
 
 int vfs_mount(const struct path *mountpoint, struct inode *root, void (*release)(struct inode *))
 {
-	return vfs_mount_with_lock(mountpoint, root, release, NULL, NULL);
+	return vfs_mount_with_lock(mountpoint, root, NULL, release, NULL, NULL);
 }
 
 int vfs_mount_with_lock(const struct path *mountpoint, struct inode *root,
-			void (*release)(struct inode *), struct mutex *lock, const bool *failed)
+			int (*sync)(struct inode *), void (*release)(struct inode *),
+			struct mutex *lock, const bool *failed)
 {
 	struct vfsmount *mnt, *sub;
 	unsigned long irq;
@@ -203,12 +204,61 @@ int vfs_mount_with_lock(const struct path *mountpoint, struct inode *root,
 	}
 	mnt->op_lock = lock;
 	mnt->failed = failed;
+	mnt->sync = sync;
 	mnt->parent = mountpoint->mnt;
 	mnt->mountpoint = dentry_get_locked(mountpoint->dentry);
 	mountpoint->dentry->mounted++;
 	list_add_tail(&mnt->child, &mountpoint->mnt->mounts);
 	spin_unlock_irqrestore(&fs_lock, irq);
 	return 0;
+}
+
+static struct vfsmount *next_mount_locked(struct vfsmount *top, struct vfsmount *cur)
+{
+	if (!list_empty(&cur->mounts))
+		return list_first_entry(&cur->mounts, struct vfsmount, child);
+	while (cur != top) {
+		if (cur->child.next != &cur->parent->mounts)
+			return list_entry(cur->child.next, struct vfsmount, child);
+		cur = cur->parent;
+	}
+	return NULL;
+}
+
+int vfs_sync_all(void)
+{
+	unsigned long irq = spin_lock_irqsave(&fs_lock);
+	struct vfsmount *top = vfs_root.mnt;
+	int ret = 0;
+
+	if (!top) {
+		spin_unlock_irqrestore(&fs_lock, irq);
+		return 0;
+	}
+	top->users++;
+	for (struct vfsmount *mnt = top; mnt; mnt = next_mount_locked(top, mnt)) {
+		unsigned long op_irq = 0;
+		int err;
+
+		if (!mnt->sync)
+			continue;
+		mnt->users++;
+		spin_unlock_irqrestore(&fs_lock, irq);
+		if (mnt->op_lock)
+			op_irq = op_begin(mnt->op_lock);
+		err = mnt->sync(mnt->root->inode);
+		if (mnt->op_lock)
+			op_end(mnt->op_lock, op_irq);
+		if (err && !ret)
+			ret = err;
+		irq = spin_lock_irqsave(&fs_lock);
+		BUG_ON(!mnt->users);
+		mnt->users--;
+	}
+	BUG_ON(!top->users);
+	top->users--;
+	spin_unlock_irqrestore(&fs_lock, irq);
+	return ret;
 }
 
 static void umount_tree_locked(struct vfsmount *top)
@@ -370,11 +420,15 @@ static int disk_begin_locked(struct path path)
 	struct vfsmount *mnt = path.mnt;
 	int err = 0;
 
+	if (shutting_down)
+		return -EBUSY;
 	path_get_locked(&path);
 	spin_unlock_irqrestore(&fs_lock, 0);
 	op_begin(mnt->op_lock);
 	spin_lock_irqsave(&fs_lock);
-	if (mount_failed(mnt))
+	if (shutting_down)
+		err = -EBUSY;
+	else if (mount_failed(mnt))
 		err = -EIO;
 	else if (!path.dentry->hashed || path.dentry->mounted || !path.dentry->inode->nlink)
 		err = -ENOENT;
@@ -437,6 +491,8 @@ static int walk_locked(const struct path *start, const struct path *root,
 	struct path cur;
 	const char *p = path;
 
+	if (shutting_down)
+		return -EBUSY;
 	if (!root || !root->mnt || !root->dentry || !path || !out)
 		return -EINVAL;
 	if (flags & ~(O_CREAT | O_EXCL))
@@ -798,6 +854,8 @@ static int walk_parent_locked(const struct path *start, const struct path *root,
 	struct path cur;
 	const char *p = path;
 
+	if (shutting_down)
+		return -EBUSY;
 	if (!root || !root->mnt || !root->dentry || !path || !out)
 		return -EINVAL;
 	if (!*p)
@@ -1133,11 +1191,25 @@ static struct mutex *file_op_lock(const struct file *file)
 	return file->path.mnt ? file->path.mnt->op_lock : NULL;
 }
 
-unsigned long vfs_io_begin(const struct file *file)
+int vfs_io_begin(const struct file *file, unsigned long *irq)
 {
 	struct mutex *lock = file_op_lock(file);
+	unsigned long flags = arch_local_irq_save();
 
-	return lock ? op_begin(lock) : 0;
+	if (shutting_down) {
+		arch_local_irq_restore(flags);
+		return -EBUSY;
+	}
+	if (!lock) {
+		*irq = 0;
+		arch_local_irq_restore(flags);
+		return 0;
+	}
+	active_ops++;
+	arch_local_irq_enable();
+	mutex_lock(lock);
+	*irq = flags;
+	return 0;
 }
 
 void vfs_io_end(const struct file *file, unsigned long irq)
@@ -1198,12 +1270,14 @@ int vfs_iterate(struct file *file, struct dir_context *ctx)
 		.inner = ctx,
 	};
 	if (file_op_lock(file)) {
-		irq = vfs_io_begin(file);
+		err = vfs_io_begin(file, &irq);
+		if (err)
+			return err;
 		err = file->inode->iterate(file->inode, &wrap.ctx);
 		vfs_io_end(file, irq);
 	} else {
 		irq = spin_lock_irqsave(&fs_lock);
-		err = file->inode->iterate(file->inode, &wrap.ctx);
+		err = shutting_down ? -EBUSY : file->inode->iterate(file->inode, &wrap.ctx);
 		spin_unlock_irqrestore(&fs_lock, irq);
 	}
 	ctx->pos = wrap.ctx.pos;
@@ -1310,27 +1384,39 @@ ssize_t vfs_write_chunk(struct file *file, size_t *pos, const void *buf, size_t 
 
 ssize_t vfs_read_at(const struct file *file, size_t offset, void *buf, size_t count)
 {
-	unsigned long irq = vfs_io_begin(file);
-	ssize_t n = vfs_read_chunk(file, offset, buf, count);
+	unsigned long irq;
+	int err = vfs_io_begin(file, &irq);
+	ssize_t n;
 
+	if (err)
+		return err;
+	n = vfs_read_chunk(file, offset, buf, count);
 	vfs_io_end(file, irq);
 	return n;
 }
 
 ssize_t vfs_write_at(struct file *file, size_t offset, const void *buf, size_t count)
 {
-	unsigned long irq = vfs_io_begin(file);
-	ssize_t n = write_chunk(file, &offset, buf, count, false);
+	unsigned long irq;
+	int err = vfs_io_begin(file, &irq);
+	ssize_t n;
 
+	if (err)
+		return err;
+	n = write_chunk(file, &offset, buf, count, false);
 	vfs_io_end(file, irq);
 	return n;
 }
 
 ssize_t vfs_file_write(struct file *file, size_t *pos, const void *buf, size_t count)
 {
-	unsigned long irq = vfs_io_begin(file);
-	ssize_t n = vfs_write_chunk(file, pos, buf, count);
+	unsigned long irq;
+	int err = vfs_io_begin(file, &irq);
+	ssize_t n;
 
+	if (err)
+		return err;
+	n = vfs_write_chunk(file, pos, buf, count);
 	vfs_io_end(file, irq);
 	return n;
 }

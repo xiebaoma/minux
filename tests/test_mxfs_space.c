@@ -146,8 +146,17 @@ static void test_bad_images(void)
 	disk.dev.flush = NULL;
 	reject_init(-ENOTSUP, "reject device without flush");
 	format_disk();
+	disk.fail_read = 2;
+	reject_init(-EIO, "propagate superblock read failure");
+	format_disk();
+	disk.fail_read = SECTORS + 2;
+	reject_init(-EIO, "propagate block bitmap read failure");
+	format_disk();
 	disk.fail_read = 4 * SECTORS + 3;
 	reject_init(-EIO, "propagate partial read of the last inode bitmap block");
+	format_disk();
+	disk.fail_read = 5 * SECTORS + 1;
+	reject_init(-EIO, "propagate root inode read failure");
 	for (int i = 1; i <= 4; i++) {
 		format_disk();
 		disk.metadata[i][0] &= i % 2 ? 0xfe : 0xfd;

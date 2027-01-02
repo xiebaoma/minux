@@ -126,6 +126,7 @@ int mxfs_dir_iterate_locked(struct mxfs *fs, u64 dir, u64 parent, struct dir_con
 int mxfs_dir_root(struct mxfs *fs, struct mxfs_disk_inode *root);
 
 int mxfs_flush_locked(struct mxfs *fs);
+int mxfs_sync_locked(struct mxfs *fs);
 int mxfs_write_locked(struct mxfs *fs, u64 block, const void *buf, bool sync);
 int mxfs_load_inode_locked(struct mxfs *fs, u64 ino, struct mxfs_slot *slot,
 			   struct mxfs_disk_inode *inode);

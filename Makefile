@@ -15,12 +15,21 @@ endif
 include $(ARCH_CONFIG)
 
 MKFS_MXFS := $(ARCH_BUILD_DIR)/mkfs.mxfs
-.PHONY: mkfs.mxfs
+FSCK_MXFS := $(ARCH_BUILD_DIR)/fsck.mxfs
+.PHONY: mkfs.mxfs fsck.mxfs test-fsck-mxfs
 mkfs.mxfs: $(MKFS_MXFS)
+fsck.mxfs: $(FSCK_MXFS)
 
 $(MKFS_MXFS): tools/mkfs.mxfs.c include/minux/mxfs_format.h
 	@mkdir -p $(@D)
 	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Iinclude $< -o $@
+
+$(FSCK_MXFS): tools/fsck.mxfs.c include/minux/mxfs_format.h
+	@mkdir -p $(@D)
+	$(HOSTCC) -std=gnu11 -Wall -Wextra -O2 -Iinclude $< -o $@
+
+test-fsck-mxfs: $(MKFS_MXFS) $(FSCK_MXFS)
+	$(if $(filter 1,$(V)),,@)python3 -B tests/test_fsck_mxfs.py $(MKFS_MXFS) $(FSCK_MXFS)
 
 # The x86-64 loader and early kernel have their own build rules.
 ifneq ($(ARCH),x86_64)
@@ -130,9 +139,10 @@ ifeq ($(TEST),1)
 test-mxfs:
 	@$(MAKE) TEST=0 test-mxfs
 else
-test-mxfs: $(MKFS_MXFS) $(KERNEL)
+test-mxfs: $(MKFS_MXFS) $(FSCK_MXFS) $(KERNEL)
+	@$(MAKE) test-fsck-mxfs
 	@$(MAKE) TEST=1 $(TEST_BUILD)/minux.elf
-	$(QUIET_TEST)MAKE="$(MAKE)" python3 -B tests/test_mxfs.py $(MKFS_MXFS) $(KERNEL) $(TEST_BUILD)/minux.elf \
+	$(QUIET_TEST)MAKE="$(MAKE)" python3 -B tests/test_mxfs.py $(MKFS_MXFS) $(FSCK_MXFS) $(KERNEL) $(TEST_BUILD)/minux.elf \
 		$(QEMU) $(call qemu_boot,@KERNEL@,@IMAGE@) -monitor none -serial stdio
 endif
 

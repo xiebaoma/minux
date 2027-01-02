@@ -151,6 +151,15 @@ static struct inode *init_node(struct mxfs *fs, struct mxfs_inode *node, u64 par
 	return inode;
 }
 
+static int sync_mount(struct inode *root)
+{
+	int err = mxfs_sync_locked(mxfs_node(root)->fs);
+
+	if (err)
+		pr_err("mxfs: filesystem sync failed (%d)\n", err);
+	return err;
+}
+
 /* dentry 已全部摘除，挂载没有使用者；只释放内存，不删除盘上的对象。 */
 static void release_mount(struct inode *root)
 {
@@ -183,7 +192,8 @@ int mxfs_mount(struct block_device *dev, const struct path *mountpoint)
 		goto fail;
 	}
 	root = init_node(fs, node, MXFS_ROOT_INO, MXFS_ROOT_INO, &disk);
-	err = vfs_mount_with_lock(mountpoint, root, release_mount, &fs->lock, &fs->failed);
+	err = vfs_mount_with_lock(mountpoint, root, sync_mount, release_mount,
+				  &fs->lock, &fs->failed);
 	if (err)
 		release_mount(root);
 	return err;

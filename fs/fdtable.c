@@ -487,7 +487,11 @@ static long file_io(int fd, uintptr_t addr, size_t count, bool write)
 	}
 	/* fork 后一次系统调用的所有分块共同推进同一个偏移。 */
 	mutex_lock(&file->pos_lock);
-	irq = vfs_io_begin(file);
+	int err = vfs_io_begin(file, &irq);
+	if (err) {
+		mutex_unlock(&file->pos_lock);
+		return err;
+	}
 	while (done < count) {
 		size_t chunk = count - done;
 

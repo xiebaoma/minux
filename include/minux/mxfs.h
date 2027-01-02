@@ -30,6 +30,8 @@ int mxfs_mount(struct block_device *dev, const struct path *mountpoint);
 /* 调用者独占可写设备。销毁前须等待所有使用者退出，destroy(NULL) 安全。 */
 int mxfs_init(struct block_device *dev, struct mxfs **out);
 void mxfs_destroy(struct mxfs *fs);
+/* 实例级同步：已冻结实例保持冻结并返回 -EIO，正常实例执行一次设备 Flush。 */
+int mxfs_sync(struct mxfs *fs);
 
 /* 以下空间位图操作可睡眠。分配失败时输出 0，成功时位图已刷新到设备。 */
 int mxfs_alloc_block(struct mxfs *fs, u64 *block_no);

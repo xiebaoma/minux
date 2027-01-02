@@ -102,6 +102,7 @@ struct vfsmount {
 	struct vfsmount *parent;	/* 根挂载为 NULL。 */
 	struct list_head mounts;	/* 挂载在本实例之下的子挂载。 */
 	struct list_head child;		/* 挂在父挂载 mounts 上的节点。 */
+	int (*sync)(struct inode *root);
 	void (*release)(struct inode *root);
 };
 
@@ -146,7 +147,10 @@ int vfs_mount_root(struct inode *root, void (*release)(struct inode *), struct p
 /* 把 root 挂到 mountpoint 上，所有权约定同 vfs_mount_root。 */
 int vfs_mount(const struct path *mountpoint, struct inode *root, void (*release)(struct inode *));
 int vfs_mount_with_lock(const struct path *mountpoint, struct inode *root,
-			void (*release)(struct inode *), struct mutex *lock, const bool *failed);
+			int (*sync)(struct inode *), void (*release)(struct inode *),
+			struct mutex *lock, const bool *failed);
+/* 遍历已挂载文件系统并执行可选同步回调，不在 VFS 自旋锁内执行 I/O。 */
+int vfs_sync_all(void);
 /* 从挂载根或普通目录中摘除已缓存的动态子树。 */
 void vfs_invalidate_child(const struct path *dir, const char *name, size_t len);
 /* 卸载 mnt 及其下所有挂载，释放目录项并调用各自的 release。 */

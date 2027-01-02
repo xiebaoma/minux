@@ -19,10 +19,15 @@ long sys_getpid(void)
 
 static void prepare_shutdown(const char *message)
 {
+	int err;
+
 	arch_local_irq_save();
 	vfs_shutdown_begin();
 	task_shutdown_files();
+	err = vfs_sync_all();
 	tty_flush_output();
+	if (err)
+		pr_emerg("Filesystem sync failed (%d), data loss possible\n", err);
 	pr_emerg("Minux: %s\n", message);
 }
 

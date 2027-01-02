@@ -40,6 +40,25 @@ int mxfs_flush_locked(struct mxfs *fs)
 	return err;
 }
 
+int mxfs_sync_locked(struct mxfs *fs)
+{
+	if (fs->failed)
+		return -EIO;
+	return mxfs_flush_locked(fs);
+}
+
+int mxfs_sync(struct mxfs *fs)
+{
+	int err;
+
+	if (!fs)
+		return -EINVAL;
+	mutex_lock(&fs->lock);
+	err = mxfs_sync_locked(fs);
+	mutex_unlock(&fs->lock);
+	return err;
+}
+
 int mxfs_write_locked(struct mxfs *fs, u64 block, const void *buf, bool sync)
 {
 	int err = mxfs_write_block(fs->dev, block, buf);

@@ -172,6 +172,209 @@ static void shutdown_with_open_file(void)
 	_exit(1);
 }
 
+#define MULTI_INIT_LEN (3 * 4096 + 333)
+#define MULTI_APPEND_LEN 700
+#define MULTI_TOTAL_LEN (MULTI_INIT_LEN + MULTI_APPEND_LEN)
+#define EXT_LEAVES_BLOCKS 12
+
+static unsigned char multi_byte(int pos)
+{
+	if (pos >= 4090 && pos < 4120)
+		return (unsigned char)('A' + (pos - 4090) % 26);
+	if (pos >= MULTI_INIT_LEN)
+		return (unsigned char)(0x80 + (pos - MULTI_INIT_LEN) % 97);
+	return (unsigned char)((pos * 29 + 17) & 0xff);
+}
+
+static void fill_ext_block(unsigned char *blk, int idx)
+{
+	for (int i = 0; i < 4096; i++)
+		blk[i] = (unsigned char)((idx * 53 + i * 7 + 3) & 0xff);
+}
+
+static void persist_boot1(void)
+{
+	static unsigned char blk[4096];
+	static unsigned char big[MULTI_TOTAL_LEN];
+	struct stat st;
+	int fd, dir_fd;
+
+	/* 1. 多级目录、空目录、删空后保留目录块的目录，以及将被完整删除的目录树。 */
+	REQUIRE(!mkdir("app", 0755) && !mkdir("app/src", 0750) && !mkdir("app/src/core", 0700));
+	REQUIRE(!mkdir("app/empty", 0755) && !mkdir("app/cleared", 0755));
+	REQUIRE(!mkdir("temp_tree", 0755) && !mkdir("temp_tree/sub", 0755));
+
+	for (int i = 0; i < 3; i++) {
+		char path[32];
+
+		snprintf(path, sizeof(path), "app/cleared/tmp%d", i);
+		fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+		REQUIRE(fd >= 0 && write(fd, "slot", 4) == 4 && !close(fd));
+	}
+	for (int i = 0; i < 3; i++) {
+		char path[32];
+
+		snprintf(path, sizeof(path), "app/cleared/tmp%d", i);
+		REQUIRE(!unlink(path));
+	}
+
+	/* 2. 跨多个数据块写入、跨块覆盖与 O_APPEND 追加。 */
+	for (int i = 0; i < MULTI_INIT_LEN; i++)
+		big[i] = (unsigned char)((i * 29 + 17) & 0xff);
+	fd = open("app/src/core/multi.bin", O_CREAT | O_EXCL | O_RDWR, 0644);
+	REQUIRE(fd >= 0 && write(fd, big, MULTI_INIT_LEN) == MULTI_INIT_LEN);
+	for (int i = 0; i < 30; i++)
+		blk[i] = (unsigned char)('A' + i % 26);
+	REQUIRE(lseek(fd, 4090, SEEK_SET) == 4090 && write(fd, blk, 30) == 30 && !close(fd));
+	fd = open("app/src/core/multi.bin", O_WRONLY | O_APPEND);
+	for (int i = 0; i < MULTI_APPEND_LEN; i++)
+		big[i] = (unsigned char)(0x80 + i % 97);
+	REQUIRE(fd >= 0 && write(fd, big, MULTI_APPEND_LEN) == MULTI_APPEND_LEN && !close(fd));
+
+	/* 3. 先写多块再截断至零。 */
+	memset(blk, 'Z', sizeof(blk));
+	fd = open("app/zeroed.txt", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	REQUIRE(fd >= 0 && write(fd, blk, sizeof(blk)) == sizeof(blk) &&
+		write(fd, blk, 904) == 904 && !close(fd));
+	fd = open("app/zeroed.txt", O_WRONLY | O_TRUNC);
+	REQUIRE(fd >= 0 && !fstat(fd, &st) && st.st_size == 0 && !close(fd));
+
+	/* 4. 稀疏文件（含头部与中间多块逻辑空洞，以及跨块尾写入）。 */
+	fd = open("app/sparse.bin", O_CREAT | O_EXCL | O_WRONLY, 0600);
+	REQUIRE(fd >= 0);
+	REQUIRE(lseek(fd, 4 * 4096 + 17, SEEK_SET) == 4 * 4096 + 17 &&
+		write(fd, "SPARSE-MID", 10) == 10);
+	REQUIRE(lseek(fd, 20 * 4096 + 4090, SEEK_SET) == 20 * 4096 + 4090 &&
+		write(fd, "SPARSE-END", 10) == 10 && !close(fd));
+
+	/* 5. 含外部 Extent 叶子的文件（12 个互不相邻的逻辑块，升级为 depth = 1）。 */
+	fd = open("app/extleaf.bin", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	REQUIRE(fd >= 0);
+	for (int i = 0; i < EXT_LEAVES_BLOCKS; i++) {
+		off_t off = (off_t)(i * 2) * 4096;
+
+		fill_ext_block(blk, i);
+		REQUIRE(lseek(fd, off, SEEK_SET) == off &&
+			write(fd, blk, sizeof(blk)) == sizeof(blk));
+	}
+	REQUIRE(!close(fd));
+
+	/* 6. 删除部分文件与多级目录，以及运行期打开后删除的延迟回收。 */
+	fd = open("temp_tree/sub/dead.txt", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	REQUIRE(fd >= 0 && write(fd, blk, sizeof(blk)) == sizeof(blk) && !close(fd));
+	fd = open("app/gone.txt", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	REQUIRE(fd >= 0 && write(fd, "gone", 4) == 4 && !close(fd));
+	REQUIRE(!unlink("temp_tree/sub/dead.txt") && !rmdir("temp_tree/sub") &&
+		!rmdir("temp_tree") && !unlink("app/gone.txt"));
+
+	fd = open("app/reclaim_now", O_CREAT | O_EXCL | O_RDWR, 0644);
+	REQUIRE(fd >= 0 && write(fd, blk, sizeof(blk)) == sizeof(blk) && !unlink("app/reclaim_now"));
+	REQUIRE(!fstat(fd, &st) && st.st_nlink == 0 && lseek(fd, 0, SEEK_SET) == 0 &&
+		read(fd, big, 16) == 16 && !memcmp(big, blk, 16) && !close(fd));
+
+	/* 7. 同时持有已 unlink 的多块文件、已删除目录的 fd 和已删除的 cwd 执行正常关机。 */
+	int held_file = open("hold_file", O_CREAT | O_EXCL | O_RDWR, 0644);
+	REQUIRE(held_file >= 0 && write(held_file, blk, sizeof(blk)) == sizeof(blk) &&
+		write(held_file, blk, sizeof(blk)) == sizeof(blk));
+	REQUIRE(!mkdir("hold_dir", 0755) && !mkdir("hold_dir/inner", 0700));
+	dir_fd = open("hold_dir", O_DIRECTORY);
+	REQUIRE(dir_fd >= 0 && !chdir("/disk/hold_dir/inner"));
+	REQUIRE(!unlink("/disk/hold_file") && !rmdir("/disk/hold_dir/inner") &&
+		!rmdir("/disk/hold_dir"));
+	REQUIRE(!fstat(held_file, &st) && st.st_nlink == 0);
+	reboot(RB_POWER_OFF);
+	_exit(1);
+}
+
+static void persist_boot2(void)
+{
+	static unsigned char blk[4096], expected[4096];
+	static unsigned char big[MULTI_TOTAL_LEN];
+	struct stat st;
+	int fd;
+
+	/* 1. 核对已删除对象全部不可见（包括关机期间延迟回收的无名文件与目录）。 */
+	for (const char * const *p = (const char * const[]){
+		"temp_tree", "temp_tree/sub", "app/gone.txt", "app/reclaim_now",
+		"hold_file", "hold_dir", "hold_dir/inner", "app/cleared/tmp0", NULL
+	}; *p; p++)
+		REQUIRE(stat(*p, &st) == -1 && errno == ENOENT);
+
+	/* 2. 核对目录结构、权限类型与链接计数。 */
+	REQUIRE(!stat("app", &st) && S_ISDIR(st.st_mode) && st.st_nlink == 5);
+	REQUIRE(!stat("app/src", &st) && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0750 &&
+		st.st_nlink == 3);
+	REQUIRE(!stat("app/src/core", &st) && S_ISDIR(st.st_mode) &&
+		(st.st_mode & 0777) == 0700 && st.st_nlink == 2);
+	REQUIRE(!stat("app/empty", &st) && S_ISDIR(st.st_mode) && st.st_size == 0 &&
+		st.st_nlink == 2);
+	REQUIRE(!stat("app/cleared", &st) && S_ISDIR(st.st_mode) && st.st_size == 4096 &&
+		st.st_nlink == 2);
+
+	/* 3. 逐字节核对跨块覆盖+追加文件、截断为零文件、稀疏文件空洞及外部 Extent 叶子文件。 */
+	fd = open("app/src/core/multi.bin", O_RDONLY);
+	REQUIRE(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+		st.st_size == MULTI_TOTAL_LEN && st.st_nlink == 1);
+	REQUIRE(read(fd, big, sizeof(big)) == MULTI_TOTAL_LEN && read(fd, blk, 1) == 0 &&
+		!close(fd));
+	for (int i = 0; i < MULTI_TOTAL_LEN; i++)
+		REQUIRE(big[i] == multi_byte(i));
+
+	fd = open("app/zeroed.txt", O_RDONLY);
+	REQUIRE(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == 0 &&
+		read(fd, blk, 1) == 0 && !close(fd));
+
+	off_t sparse_size = 20 * 4096 + 4100;
+	fd = open("app/sparse.bin", O_RDONLY);
+	REQUIRE(fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+		(st.st_mode & 0777) == 0644 && st.st_size == sparse_size);
+	for (off_t off = 0; off < sparse_size; off += sizeof(blk)) {
+		int want = sparse_size - off < (off_t)sizeof(blk) ?
+			   (int)(sparse_size - off) : (int)sizeof(blk);
+
+		memset(expected, 0, sizeof(expected));
+		if (off == 4 * 4096)
+			memcpy(expected + 17, "SPARSE-MID", 10);
+		if (off == 20 * 4096)
+			memcpy(expected + 4090, "SPARSE-END", 6);
+		if (off == 21 * 4096)
+			memcpy(expected, "-END", 4);
+		REQUIRE(read(fd, blk, sizeof(blk)) == want && !memcmp(blk, expected, want));
+	}
+	REQUIRE(!close(fd));
+
+	struct stat ext_st, reused_st;
+	off_t ext_size = (off_t)((EXT_LEAVES_BLOCKS - 1) * 2 + 1) * 4096;
+	fd = open("app/extleaf.bin", O_RDONLY);
+	REQUIRE(fd >= 0 && !fstat(fd, &ext_st) && S_ISREG(ext_st.st_mode) && ext_st.st_size == ext_size);
+	for (int b = 0; b <= (EXT_LEAVES_BLOCKS - 1) * 2; b++) {
+		if (b % 2 == 0)
+			fill_ext_block(expected, b / 2);
+		else
+			memset(expected, 0, sizeof(expected));
+		REQUIRE(read(fd, blk, sizeof(blk)) == sizeof(blk) &&
+			!memcmp(blk, expected, sizeof(blk)));
+	}
+	REQUIRE(read(fd, blk, 1) == 0 && !close(fd));
+
+	/* 4. 在保留空槽的目录与根目录新建文件以验证已回收 inode/数据块复用，修改已有文件并关机。 */
+	fd = open("app/cleared/reused1.dat", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	memset(blk, 'R', sizeof(blk));
+	REQUIRE(fd >= 0 && write(fd, blk, sizeof(blk)) == sizeof(blk) &&
+		!fstat(fd, &reused_st) && reused_st.st_ino < ext_st.st_ino && !close(fd));
+	REQUIRE(!stat("app/cleared", &st) && st.st_size == 4096); /* 复用了原有空槽，未扩容 */
+
+	fd = open("app/reused2.dat", O_CREAT | O_EXCL | O_WRONLY, 0644);
+	REQUIRE(fd >= 0 && write(fd, "reused2\n", 8) == 8 && !close(fd));
+
+	fd = open("app/zeroed.txt", O_WRONLY | O_APPEND);
+	REQUIRE(fd >= 0 && write(fd, "boot2-line\n", 11) == 11 && !close(fd));
+	REQUIRE(!rmdir("app/empty"));
+
+	reboot(RB_POWER_OFF);
+	_exit(1);
+}
+
 int main(int argc, char **argv)
 {
 	struct stat root, dir;
@@ -187,6 +390,16 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "shutdown"))
 		shutdown_with_open_file();
+	if (!strcmp(argv[1], "persist-boot1"))
+		persist_boot1();
+	if (!strcmp(argv[1], "persist-boot2"))
+		persist_boot2();
+	if (!strcmp(argv[1], "sync-poweroff") || !strcmp(argv[1], "sync-reboot")) {
+		fd = open("touch", O_CREAT | O_EXCL | O_WRONLY, 0644);
+		REQUIRE(fd >= 0 && !close(fd));
+		reboot(!strcmp(argv[1], "sync-reboot") ? RB_AUTOBOOT : RB_POWER_OFF);
+		_exit(1);
+	}
 	if (!strcmp(argv[1], "write")) {
 		REQUIRE(!dir.st_size);
 		for (int i = 0; i < NFILES; i++) {
